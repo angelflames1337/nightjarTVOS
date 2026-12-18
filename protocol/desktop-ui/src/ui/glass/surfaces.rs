@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Flat buttons on Apple TV: plain fills with an even hairline edge, no catchlight sheen, bevelled
+/// rim, glow or drop shadow. Other platforms keep the liquid-glass finish.
+const FLAT: bool = cfg!(target_os = "tvos");
+
 /// The alpha of a rounded rectangle under a Gaussian, `blur` as CSS means it (sigma is half).
 pub(super) fn bake_soft(size: Vec2, r: f32, blur: f32, hollow: bool) -> egui::ColorImage {
     // Half resolution holds a blur this soft, and keeps the bake well under a millisecond each.
@@ -523,6 +527,11 @@ pub fn control(out: &mut Vec<Shape>, ctx: &Context, rect: Rect, r: f32) {
     }
     note_tint(ctx, rect);
     solid(out, ctx, rect, r, shade::TINT_CONTROL_FILL.get());
+      if FLAT {
+        let edge = shade::TINT_CONTROL_RIM_MID.get();
+        rim(out, ctx, rect, r, 1.0, &|_| edge);
+        return;
+    }
     if look() != Look::Day {
         let catchlight = Color32::from_rgba_premultiplied(24, 26, 32, 24);
         let bounce = Color32::from_rgba_premultiplied(10, 12, 16, 10);
@@ -561,6 +570,11 @@ pub fn play(out: &mut Vec<Shape>, ctx: &Context, rect: Rect, r: f32) {
     if high_contrast() {
         solid(out, ctx, rect, r, ob::HC_RUBY_FILL);
         rim(out, ctx, rect, r, 1.5, &|_| ob::HC_RIM);
+        return;
+    }
+    if FLAT {
+        let fill = mix(shade::PLAY_FILL_TOP.get(), shade::PLAY_FILL_BOTTOM.get(), 0.5);
+        solid(out, ctx, rect, r, fill);
         return;
     }
     soft(
