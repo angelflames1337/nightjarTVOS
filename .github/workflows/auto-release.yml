@@ -1,0 +1,43 @@
+name: Auto release tvOS
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+env:
+  UPSTREAM: RamazanKara/nightjar
+  GH_TOKEN: ${{ secrets.PAT }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PAT }}
+
+      - name: Sync, build, release
+        run: |
+          SRC=$(gh release view -R "$UPSTREAM" --json tagName -q .tagName)
+          TAG=${SRC#v}
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG already released"; exit 0
+          fi
+
+          gh api "repos/$GH_REPO/merge-upstream" -f branch=main
+
+          git fetch "https://github.com/$UPSTREAM" "refs/tags/$SRC"
+          git push origin "FETCH_HEAD^{commit}:refs/tags/$TAG"
+
+          gh workflow run ios.yml --ref "$TAG"
+          sleep 30
+          ID=$(gh run list -w ios.yml -b "$TAG" -e workflow_dispatch \
+               -L 1 --json databaseId -q '.[0].databaseId')
+          gh run watch "$ID" --interval 60
+
+          gh run download "$ID" -n nightjar-tvos -D out
+          gh release create "$TAG" out/*.ipa --verify-tag \
+            --title "$TAG" --notes "tvOS build of $UPSTREAM $SRC"
