@@ -191,6 +191,8 @@ pub enum Command {
     SaveHotkeys,
     ImportShortcuts,
     ExportShortcuts,
+    /// Show the folder a saved clip went to in the file manager.
+    ShowFolder(std::path::PathBuf),
     /// Show the folder with Nightjar's log files in the file manager.
     OpenLogs,
     /// Settings → App → Check for updates now: GitHub's latest release, asked once, now.
@@ -246,6 +248,8 @@ pub enum Command {
     OpenWebUi(String),
     /// Open one of Nightjar's guides (a page under [`GUIDES`]) in the default browser.
     OpenGuide(&'static str),
+    /// Open the system's settings page of this app (`crate::device::HAS_APP_SETTINGS`).
+    OpenAppSettings,
     /// Open the details page's browser of the folders a PC shares with this device.
     SharedFolders(u64),
     /// Open the details page's browser of saved Stream DVR clips on this PC.
@@ -265,6 +269,8 @@ pub enum Command {
     AddHost(String),
     /// Add PC from a pairing link on the clipboard.
     AddFromClipboard,
+    /// iPhone and iPad: add PC from a QR code the camera reads. Add PC stays open behind it.
+    ScanQr,
     Unpair(u64),
     Remove(u64),
     Refresh(u64),
@@ -304,6 +310,8 @@ pub enum Command {
     OpenFiles(u64),
     /// Show the system's file dialog for files to send from the open Files page.
     ChooseFiles,
+    /// iPhone and iPad: offer a file saved here to other apps (the system's share sheet).
+    ShareFile(std::path::PathBuf),
     /// The PIN screen let a start through (or unlocked the app): the start that waited goes on.
     PinPassed,
     /// The PIN screen for a stream start was cancelled: the start that waited is dropped.
@@ -505,6 +513,8 @@ pub enum Dialog {
     ConfirmReplace {
         app: String,
         running: String,
+        /// The device `running` plays on, when that is another one.
+        played_on: Option<String>,
     },
     /// `name` runs on `device`: move it here, stream it here too, or neither. `join`: the PC makes
     /// the second stream a guest of `device`, which lets it in first, so the button says Join.
@@ -641,6 +651,8 @@ pub enum Dialog {
     ConfirmUsbGiveBack {
         count: usize,
     },
+    /// Once after an update: frame pacing was Lowest latency when Balanced became the default.
+    BalancedPacing,
     /// How to pair, for a PC that is not paired yet.
     PairingHelp,
     /// Home's View, under its button: layout, grouping and card size, each changed in place.
@@ -660,11 +672,11 @@ pub enum Dialog {
     ConfirmExit,
     /// Shut down, restart or sleep this PC? Asked once more from `ConfirmExit`.
     ConfirmPower(crate::power_types::Offer),
-    /// A start that failed before its first frame: the launch scene's card, with the start's
-    /// stream settings in a line and the network test it offers (`launch_scene`).
+    /// A stream that could not start, or ended with an error: the launch scene's card, with the
+    /// stream's settings in a line and the network test it offers (`launch_scene`).
     ConnectFailed {
         launch: ConnectingView,
-        interrupted: bool,
+        failure: launch_scene::Failure,
         body: String,
         settings: Option<String>,
         test: launch_scene::CardTest,
@@ -697,6 +709,8 @@ pub struct ConnectingView {
     pub app_id: i32,
     /// Optional non-blocking pre-launch warning (such as Steam Performance Overlay off with VRR).
     pub notice: Option<String>,
+    /// How to open the Control Center, until it was opened once on this device.
+    pub hint: Option<String>,
 }
 
 /// The launcher's local Wake action needs both a usable address and permission
@@ -762,7 +776,8 @@ pub enum UpdateCheckStatus {
     Checking,
     UpToDate,
     Available(String),
-    Failed(String),
+    /// Why is in the log: GitHub's and the network's own words mean nothing to the player.
+    Failed,
 }
 
 /// What the launcher shows, borrowed from the app each frame.
