@@ -12,7 +12,7 @@ env:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,12 +32,24 @@ jobs:
           git fetch "https://github.com/$UPSTREAM" "refs/tags/$SRC"
           git push origin "FETCH_HEAD^{commit}:refs/tags/$TAG"
 
-          gh workflow run ios.yml --ref "$TAG"
-          sleep 30
-          ID=$(gh run list -w ios.yml -b "$TAG" -e workflow_dispatch \
-               -L 1 --json databaseId -q '.[0].databaseId')
-          gh run watch "$ID" --interval 60
+          find_run() {
+            gh run list -w ios.yml -b "$TAG" -e workflow_dispatch \
+              -L 1 --json databaseId -q '.[].databaseId'
+          }
+          ID=$(find_run)
+          if [ -z "$ID" ]; then
+            gh workflow run ios.yml --ref "$TAG"
+            sleep 30
+            ID=$(find_run)
+          fi
 
-          gh run download "$ID" -n nightjar-tvos -D out
+          for TRY in 1 2 3 4; do
+            gh run watch "$ID" --interval 60
+            gh run download "$ID" -n nightjar-tvos -D out && break
+            [ "$TRY" = 4 ] && exit 1
+            gh run rerun "$ID" --failed
+            sleep 60
+          done
+
           gh release create "$TAG" out/*.ipa --verify-tag \
             --title "$TAG" --notes "tvOS build of $UPSTREAM $SRC"
