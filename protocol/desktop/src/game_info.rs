@@ -40,6 +40,22 @@ pub struct Https(pub crate::update_net::Native);
 
 impl Http for Https {
     fn send(&self, request: &Request) -> Answer {
+        self.carry(request, request.service == Service::Image)
+    }
+}
+
+/// The same, but no redirect is followed: what somebody picks from comes from SteamGridDB's own
+/// servers or not at all ([`crate::pictures`]).
+pub struct Direct(pub Https);
+
+impl Http for Direct {
+    fn send(&self, request: &Request) -> Answer {
+        self.0.carry(request, false)
+    }
+}
+
+impl Https {
+    fn carry(&self, request: &Request, follow: bool) -> Answer {
         let Some(url) = crate::update_net::Url::parse(&request.url).filter(|u| u.secure) else {
             return Answer {
                 status: 0,
@@ -47,7 +63,6 @@ impl Http for Https {
                 body: Vec::new(),
             };
         };
-        let follow = request.service == Service::Image;
         match self.0.exchange(
             &request.method,
             &url,
@@ -307,10 +322,16 @@ impl GameInfo {
         Some(decoded)
     }
 
+    /// Whether SteamGridDB's art is for `game`: with its key, and only for a game. What an older version found
+    /// for a PC's "Desktop" is some game with that word in its name.
+    fn art_for(&self, game: &Game) -> bool {
+        self.keys().art() && !game.is_no_game()
+    }
+
     /// SteamGridDB's decoded cover for `game`, for one the PC has none for. None without its key,
     /// or when there is none.
     pub fn cover(&self, game: &Game) -> Option<image::DynamicImage> {
-        if !self.keys().art() {
+        if !self.art_for(game) {
             return None;
         }
         let record = self.record(game, true)?;
@@ -319,7 +340,7 @@ impl GameInfo {
 
     /// SteamGridDB's decoded wide hero banner for `game`. None without its key, or when there is none.
     pub fn hero(&self, game: &Game) -> Option<image::DynamicImage> {
-        if !self.keys().art() {
+        if !self.art_for(game) {
             return None;
         }
         let record = self.record(game, true)?;
@@ -328,7 +349,7 @@ impl GameInfo {
 
     /// SteamGridDB's cover for `game` when its record and image are already on disk; asks nothing.
     pub fn kept_cover(&self, game: &Game) -> Option<Vec<u8>> {
-        if !self.keys().art() {
+        if !self.art_for(game) {
             return None;
         }
         let record = self.kept(&names::key(&game.name, game.steam))?;
@@ -342,7 +363,7 @@ impl GameInfo {
 
     /// SteamGridDB's cached hero banner for `game` when its record and image are already on disk; asks nothing.
     pub fn kept_hero(&self, game: &Game) -> Option<Vec<u8>> {
-        if !self.keys().art() {
+        if !self.art_for(game) {
             return None;
         }
         let record = self.kept(&names::key(&game.name, game.steam))?;

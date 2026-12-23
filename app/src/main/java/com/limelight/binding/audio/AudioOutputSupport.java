@@ -56,6 +56,16 @@ final class AudioOutputSupport {
     private AudioOutputSupport() {
     }
 
+    /** Has a playing track use {@code device}, or Android's own choice with null. */
+    static void moveTrack(AudioTrack track, AudioDeviceInfo device) {
+        if (track == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+        try {
+            track.setPreferredDevice(device);
+        } catch (RuntimeException released) {
+            LimeLog.warning("Audio output: the track could not move: " + released.getMessage());
+        }
+    }
+
     /** Normalizes a stored {@code audio_output_device} preference value to one of the supported modes. */
     static String normalizeOutputPreference(String value) {
         if (value == null) return OUTPUT_AUTO;
@@ -357,7 +367,17 @@ final class AudioOutputSupport {
         }
     }
 
-    static AudioAttributes pcmAttributes(boolean passthroughPcm, boolean legacyLowLatency) {
+    /**
+     * What Android is told the stream's sound is. {@code asMedia}: for Bluetooth LE Audio earbuds ("Play sound as
+     * media", nightjar#441). Android may open their microphone channel for game sound, on some versions only once the
+     * app has recorded since the phone started, and lowers all sound to 32 kHz for it. The microphone permission plays no
+     * part. Media sound doesn't ask for that channel, but a recording from the earbuds does, and newer versions may still
+     * see a game in an app of that category in front.
+     *
+     * <p>The content type keeps Android from moving a media track with 100 ms or more of buffer to its power-saving
+     * output, which plays later ({@code AudioTrack.shouldEnablePowerSaving}). For media nothing else reads it.
+     */
+    static AudioAttributes pcmAttributes(boolean passthroughPcm, boolean legacyLowLatency, boolean asMedia) {
         if (passthroughPcm && !legacyLowLatency) {
             return AudioPassthrough.attributes();
         }
@@ -365,6 +385,9 @@ final class AudioOutputSupport {
         if (passthroughPcm) {
             builder.setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE);
+        } else if (asMedia) {
+            builder.setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION);
         } else {
             builder.setUsage(AudioAttributes.USAGE_GAME);
         }
@@ -375,11 +398,11 @@ final class AudioOutputSupport {
     }
 
     static AudioTrack createPcmTrack(int channelConfig, int sampleRate, int bufferSize, boolean lowLatency) {
-        return createPcmTrack(channelConfig, sampleRate, bufferSize, lowLatency, false, false);
+        return createPcmTrack(channelConfig, sampleRate, bufferSize, lowLatency, false, false, false);
     }
 
     static AudioTrack createPcmTrack(int channelConfig, int sampleRate, int bufferSize,
-                                     boolean lowLatency, boolean passthroughPcm, boolean placed) {
+                                     boolean lowLatency, boolean passthroughPcm, boolean placed, boolean asMedia) {
         // Android's fast mixer is stereo-only; never request low latency on multichannel tracks.
         boolean useLowLatency = lowLatency && channelConfig == AudioFormat.CHANNEL_OUT_STEREO;
         AudioFormat format = new AudioFormat.Builder()
@@ -389,10 +412,10 @@ final class AudioOutputSupport {
                 .build();
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return new AudioTrack(pcmAttributes(passthroughPcm, useLowLatency), format, bufferSize,
+            return new AudioTrack(pcmAttributes(passthroughPcm, useLowLatency, asMedia), format, bufferSize,
                     AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
         }
-        AudioAttributes attributes = pcmAttributes(passthroughPcm, false);
+        AudioAttributes attributes = pcmAttributes(passthroughPcm, false, asMedia);
         if (placed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
             attributes = new AudioAttributes.Builder(attributes).setIsContentSpatialized(true)
                     .setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER).build();

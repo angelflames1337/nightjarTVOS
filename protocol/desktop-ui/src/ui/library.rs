@@ -291,20 +291,19 @@ impl Launcher {
         first: bool,
         commands: &mut Vec<Command>,
     ) {
-        let cover = entry.cover();
-        let art = cover.and_then(|c| shown_art(view, c.host, c.app_id));
+        let cover = home::cover_of(view.hosts, entry);
+        let art = cover.and_then(|c| shown_art(view, c.host, c.app));
         let badge = home::badge_of(entry);
-        let cover_id = cover.map_or_else(
-            || Id::unique(("cover-in", &entry.key)),
-            |c| Id::unique(("cover-in", c.host, c.app_id)),
-        );
-        let response = list_row(ui, cover_id, &entry.title, line, art, badge);
-        if let Some(c) = cover {
-            request_cover(ui, view, c.host, c.app_id, &response, commands);
-        }
-        let key = format!("{row}:game:{}", entry.key);
-        self.focus_card(&response, &key, &entry.key, first);
         let best = entry.best();
+        let (host, app) = cover.map_or((best.host, best.app_id), |c| (c.host, c.app));
+        let cover_id = Id::unique(("cover-in", host, app));
+        let key = format!("{row}:game:{}", entry.key);
+        let response = list_row(ui, &key, cover_id, &entry.title, line, art, badge);
+        if ui.is_rect_visible(response.rect) {
+            let own = cover.is_some_and(|c| c.own);
+            request_listed_cover(ui, view, host, app, own, commands);
+        }
+        self.focus_card(&response, &key, &entry.key, first);
         if response.clicked() {
             self.open(Screen::Game {
                 host: best.host,
@@ -371,6 +370,7 @@ mod helpers;
 mod nothing;
 mod pc;
 mod play;
+pub use play::quit_question;
 
 pub(super) use availability::has_list_access;
 use helpers::count_chips;

@@ -18,6 +18,7 @@ import android.text.TextPaint;
 import android.text.TextUtils;
 
 
+import com.limelight.grid.assets.ChosenPictures;
 import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.grid.assets.PlaceholderArt;
 import com.limelight.utils.ShortcutHelper;
@@ -88,11 +89,13 @@ public class PosterContentProvider extends ContentProvider {
         if (poster.isFile()) {
             return ParcelFileDescriptor.open(poster, ParcelFileDescriptor.MODE_READ_ONLY);
         }
-        // A card keeps the key it was made with until the game is started again, which can be longer than an
-        // earlier version of the cover is kept.
-        File current = file.isFile() ? null : mDiskAssetLoader.findCoverOfSameGame(uuid, appId);
-        if (current != null) {
-            return ParcelFileDescriptor.open(current, ParcelFileDescriptor.MODE_READ_ONLY);
+        // A card is only written anew when its game is started again. Until then one from before has no poster,
+        // where the PC's own picture was its cover (its desktop, up to 8.1.0), and keeps that picture. And it
+        // keeps its key, which can be longer than an earlier version of the cover is kept. Nightjar's tile was
+        // chosen over that cover: once Android has cleared the tile's poster away, the card stays empty.
+        File shown = file.isFile() ? file : ChosenPictures.isOwnTile(appId) ? null : mDiskAssetLoader.findCoverOfSameGame(uuid, appId);
+        if (shown != null) {
+            return ParcelFileDescriptor.open(shown, ParcelFileDescriptor.MODE_READ_ONLY);
         }
         throw new FileNotFoundException();
     }

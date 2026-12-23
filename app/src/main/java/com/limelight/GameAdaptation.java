@@ -253,6 +253,12 @@ final class GameAdaptation {
         }
     }
 
+    /** The PC runs at the Stream Doctor's {@code kbps}: a late answer to an earlier request doesn't change what is shown. */
+    void doctorsBitrate(int kbps) {
+        game.currentBitrate = kbps;
+        if (game.rateChanges != null) game.rateChanges.bitrateSet();
+    }
+
     void applyHealthBitrate(boolean undo) {
         if (!game.foreground || !game.connected || game.hostActionInProgress || !supportsAdaptiveBitrate() ||
                 !Game.healthTrialAllowed(isAdaptiveBitrateEnabled(), isRateChangeBitrateOn(), game.adaptiveQuality != null)) return;
@@ -271,7 +277,7 @@ final class GameAdaptation {
                 if ((undo && previous != expectedTrial) || (!undo && previous <= 500)) {
                     game.runOnUiThread(() -> {
                         if (!game.connected || game.conn != connection || game.isFinishing() || isAdaptiveBitrateEnabled() || game.adaptiveQuality != null) return;
-                        game.currentBitrate = previous;
+                        doctorsBitrate(previous);
                         game.healthOriginalBitrate = game.healthTrialBitrate = 0;
                         if (game.foreground && generation == game.foregroundGeneration) {
                             game.messages.alert(undo ? R.string.health_trial_replaced : R.string.health_bitrate_minimum, Toast.LENGTH_LONG);
@@ -286,7 +292,7 @@ final class GameAdaptation {
                     if (!game.connected || game.conn != connection || game.isFinishing()) return;
                     clientTookBitrate = true;
                     if (isAdaptiveBitrateEnabled() || game.adaptiveQuality != null) return;
-                    game.currentBitrate = applied;
+                    doctorsBitrate(applied);
                     game.healthOriginalBitrate = undo ? 0 : previous;
                     game.healthTrialBitrate = undo ? 0 : applied;
                     if (game.foreground && generation == game.foregroundGeneration) {
@@ -336,7 +342,7 @@ final class GameAdaptation {
                     throw new NumberFormatException();
                 }
             } catch (NumberFormatException | ArithmeticException e) {
-                field.setError(game.getString(R.string.stream_bitrate_invalid));
+                field.setError(game.getString(R.string.stream_bitrate_invalid, StreamConfiguration.maxBitrateKbps(pyrowave) / 1000));
                 return;
             }
             if (game.hostActionInProgress) {
@@ -380,12 +386,12 @@ final class GameAdaptation {
     /**
      * What stands under the slider once the player set the bitrate, as desktop's {@code Streaming::start_bitrate}: the offer
      * to keep it for the next streams, or that they start with it. Null without a set one, or where a start would not take it
-     * or would take it for something else.
+     * or would take it for something else: a split screen side's is its share of the whole screen's.
      */
     CharSequence startBitrateText() {
         int kbps = game.sessionManualBitrate;
         if (kbps <= 0 || kbps != game.currentBitrate || !rateChange.countsAsStart()
-                || DualScreen.isSecond(game.getIntent())) return null;
+                || DualScreen.isSecond(game.getIntent()) || SplitScreen.isSide(game.getIntent())) return null;
         PreferenceConfiguration next = nextStart();
         if (!StartBitrate.keepable(next, pyroWave())) return null;
         return next.bitrate == kbps ? game.getString(R.string.stream_bitrate_kept, BitrateSlider.text(game, kbps))

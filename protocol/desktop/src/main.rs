@@ -42,6 +42,7 @@ mod network_test;
 mod one_pass;
 mod open_play;
 mod page_hosts;
+mod pictures;
 mod pin_clock;
 mod play_link;
 mod power;
@@ -63,6 +64,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use nightjar_core::console::pictures::ChosenPictures;
 use nightjar_core::http::ClientIdentity;
 use nightjar_core::http::native_api::session::ActionId;
 use sdl3_sys::everything::*;
@@ -173,6 +175,8 @@ struct App {
     )>,
     /// A folder to download into, or a file to upload, being chosen for the shared folder browser.
     folder_pick: Option<(FolderPick, sdl::FileChoice)>,
+    /// A picture being chosen for a game, or loading.
+    choosing: pictures::Choosing,
     /// The network read for a start, which waits for it.
     network_query: Option<Receiver<network::Network>>,
     /// The network as the launcher shows and uses it between starts.
@@ -244,6 +248,13 @@ struct App {
     game_shortcut: Option<game_shortcut::Pending>,
     /// Dual screen mode: the second screen's process, for as long as this stream runs.
     second_screen: Option<second_screen::Companion>,
+    /// Split screen: two PCs' streams sharing the window (`app::split`), from its start until
+    /// one side is left.
+    split: Option<app::SplitScreen>,
+    /// When a split screen side ended for good and the other took the whole screen: for a moment,
+    /// input left from ending the side (a held Start, Escape, B) acts on neither the side left nor
+    /// its reconnect (`App::split_takeover_exit`).
+    split_takeover: Option<std::time::Instant>,
     /// The 4:4:4 and 10-bit decoder check for a decoder and the formats it checked, done at the
     /// first launch that asks: the decoder stays the same while Nightjar runs, and a renderer
     /// switch drops it.
@@ -1168,15 +1179,21 @@ fn init_app_inner(
         hosts.load_wake_relay_keys(store.dir());
     }
     hosts.load_cached_hubs(&store);
+    hosts.set_chosen(ChosenPictures::open(store.dir()).list());
+    let choosing = pictures::Choosing::new();
     // SteamGridDB and IGDB with the player's keys; the demo and the second screen stay offline.
     if !cfg!(feature = "demo-library") && !second_screen::this_process() {
         let agent = "Nightjar".to_string();
         let keys = game_info::load_keys(store.dir());
-        hosts.set_game_info(std::sync::Arc::new(game_info::GameInfo::new(
+        let info = Arc::new(game_info::GameInfo::new(
             store.dir(),
             keys,
             Box::new(game_info::Https(update_net::Native::new(agent))),
-        )));
+        ));
+        hosts.set_game_info(info.clone());
+        if !store.is_read_only() {
+            launcher.covers = Some(choosing.service(info, waker.clone()));
+        }
     }
     launcher.game_info_keys = hosts.game_info_keys();
     if !second_screen::this_process() && !store.is_read_only() {
@@ -1355,6 +1372,7 @@ fn init_app_inner(
         game_shortcut: None,
         color_lut_file: None,
         folder_pick: None,
+        choosing,
         network_query: None,
         network_watch: network::Watch::start(waker.clone()),
         power_probe: Some(power::probe(waker.clone())),
@@ -1398,6 +1416,8 @@ fn init_app_inner(
         open_play,
         cli,
         second_screen: None,
+        split: None,
+        split_takeover: None,
         color_probed: None,
         base_probed: None,
         base_probe_retried: None,

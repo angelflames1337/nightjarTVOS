@@ -176,7 +176,9 @@ final class GameConnection {
                 game,
                 text -> game.messages.alert(text, Toast.LENGTH_LONG),
                 conn.hasImageClipboard(),
-                transport);
+                transport,
+                // Also for the side that is left when the other ends: what that PC copied may still be here.
+                game instanceof GameSplitSide);
         game.clipboardSync.connectionStarted(game.hasWindowFocus());
     }
 
@@ -232,11 +234,17 @@ final class GameConnection {
         return showConnecting(word, null);
     }
 
-    ConnectingScreen showConnecting(String word, String detail) {
+    /** Puts the connecting screen away, or the last picture a reconnect holds in its place. */
+    void dismissConnecting() {
         if (game.spinner != null) {
             game.spinner.dismiss();
             game.spinner = null;
         }
+        game.streamRecovery.endHold();
+    }
+
+    ConnectingScreen showConnecting(String word, String detail) {
+        dismissConnecting();
         Intent intent = game.getIntent();
         ConnectingScreen screen = ConnectingScreen.show(game, intent.getStringExtra(Game.EXTRA_APP_NAME),
                 intent.getStringExtra(Game.EXTRA_PC_NAME), word,
@@ -246,6 +254,8 @@ final class GameConnection {
                     game.finish();
                 });
         if (screen == null) return null;
+        // While its window has the focus, it gets the other side's controllers too.
+        if (game instanceof GameSplitSide) ((GameSplitSide) game).split.watch(screen.dialog());
         if (game.streamRecovery.isReconnect()) screen.followsLostStream();
         GameStreamUiSetup.readCoverInto(game, this, screen);
         return screen;
@@ -447,7 +457,7 @@ final class GameConnection {
         game.displayCapsReporter = null;
         game.touchInput.stopHostCursorShapes();
         final java.util.concurrent.CountDownLatch pendingSleepSuspend = game.takePendingSleepSuspend();
-        game.menuActions.resetQuickSuspend();
+        game.menuActions.forgetPcStates();
         if (game.clipboardSync != null) { game.clipboardSync.stop(); game.clipboardSync = null; }
         if (game.streamGuests != null) { game.streamGuests.stop(); game.streamGuests = null; }
         if (game.audioHapticsEngine != null) { game.audioHapticsEngine.stop(); game.audioHapticsEngine = null; }
@@ -644,6 +654,13 @@ final class GameConnection {
                 game.spinner.setDetail(null);
                 game.spinner.setOnMenuListener(game::showStreamMenuFromController);
                 launchCurtain.hold(game.spinner);
+            } else {
+                // A reconnect under its last picture has no connecting screen: the curtain takes the picture's place.
+                launchCurtain.hold(() -> {
+                    game.spinner = showConnecting(game.getString(R.string.launch_curtain_starting));
+                    if (game.spinner != null) game.spinner.setOnMenuListener(game::showStreamMenuFromController);
+                    return game.spinner;
+                });
             }
             game.videoOutput.startDecoderWarmup();
             game.videoOutput.updatePlaybackState();
@@ -768,6 +785,7 @@ final class GameConnection {
         game.runOnUiThread(() -> {
             game.pendingConfirmation = null;
             if (launchConfirmationDialog != null) { launchConfirmationDialog.dismiss(); launchConfirmationDialog = null; }
+            if (game instanceof GameSplitSide) ((GameSplitSide) game).split.answered();
         });
     }
 
@@ -796,7 +814,7 @@ final class GameConnection {
                 long remaining = NightjarPolicyJni.RECOVERY_WINDOW_MS - (SystemClock.elapsedRealtime() - deadlineFrom);
                 if (remaining <= 0) {
                     game.attemptedConnection = true;
-                    if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+                    dismissConnecting();
                     game.streamRecovery.showReconnectDialog(
                             R.string.conn_terminated_title, game.getString(R.string.stream_recovery_exhausted));
                     return;
@@ -814,7 +832,7 @@ final class GameConnection {
             Renderers renderers = renderers(game.app.isSmallStreamInputOnly(), game.prefConfig.muteAudio,
                     game.decoderRenderer, game, game.prefConfig.enableAudioFx,
                     game.prefConfig.usbDualSenseHaptics ? game.controllerHandler.headphoneAudioSink() : null,
-                    game.prefConfig.audioOutputDevice);
+                    game.prefConfig.audioOutputDevice, game.prefConfig.soundAsMedia);
             AndroidAudioRenderer androidAudio = renderers.audio instanceof AndroidAudioRenderer
                     ? (AndroidAudioRenderer) renderers.audio : null;
             if (androidAudio != null) {
@@ -834,14 +852,15 @@ final class GameConnection {
 
     static Renderers renderers(boolean inputOnly, boolean muteAudio, VideoDecoderRenderer decoder,
             Context context, boolean audioFx, AndroidAudioRenderer.HeadphoneSink headphones) {
-        return renderers(inputOnly, muteAudio, decoder, context, audioFx, headphones, "auto");
+        return renderers(inputOnly, muteAudio, decoder, context, audioFx, headphones, "auto", false);
     }
 
     static Renderers renderers(boolean inputOnly, boolean muteAudio, VideoDecoderRenderer decoder,
-            Context context, boolean audioFx, AndroidAudioRenderer.HeadphoneSink headphones, String audioOutputDevice) {
+            Context context, boolean audioFx, AndroidAudioRenderer.HeadphoneSink headphones, String audioOutputDevice,
+            boolean soundAsMedia) {
         if (inputOnly) return new Renderers(new SilentAudioRenderer(), new DiscardingDecoderRenderer());
         if (muteAudio) return new Renderers(new SilentAudioRenderer(), decoder);
-        return new Renderers(new AndroidAudioRenderer(context, audioFx, headphones, audioOutputDevice), decoder);
+        return new Renderers(new AndroidAudioRenderer(context, audioFx, headphones, audioOutputDevice, soundAsMedia), decoder);
     }
 
     void configureVideoSurface(Surface surface) {

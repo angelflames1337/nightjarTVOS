@@ -229,6 +229,46 @@ public class WorkHostStateTest {
         assertEquals("opaque-attachment", body(2).getString("attachment"));
     }
 
+    /** The PC counts each program start and display change, and refuses to end Work for a device behind it. */
+    @Test
+    public void endNamesTheStateThePcAnsweredWithLast() {
+        transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
+        WorkHostState state = state();
+        state.applyStatusJson(Json.parseObject(STATUS_JSON));
+        state.start();
+
+        transport.reply("pc", "workstation.apps",
+                NativeApiFixtures.ok(APPS_JSON.replace("\"revision\":4", "\"revision\":9")));
+        state.launchApp(101);
+        state.end(true);
+        assertEquals("a program was started", 9, body(2).getUnsignedLong("expected_revision"));
+
+        state.applyDisplaysJson(Json.parseObject(
+                DISPLAYS_JSON.replace("\"revision\":5", "\"revision\":11")));
+        assertEquals("a display was changed", 11, state.revision());
+
+        state.applyAppsJson(Json.parseObject(APPS_JSON));
+        state.applyDisplaysJson(Json.parseObject(DISPLAYS_JSON));
+        assertEquals("an older answer counts nothing back", 11, state.revision());
+    }
+
+    @Test
+    public void applyDisplaysNamesTheStateThePcAnsweredWithLast() {
+        transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
+        WorkHostState state = state();
+        state.applyStatusJson(Json.parseObject(STATUS_JSON));
+        state.start();
+        state.applyDisplaysJson(Json.parseObject(
+                DISPLAYS_JSON.replace("\"revision\":5", "\"revision\":8")));
+
+        transport.reply("pc", "workstation.apps",
+                NativeApiFixtures.ok(APPS_JSON.replace("\"revision\":4", "\"revision\":9")));
+        state.launchApp(101);
+        state.applyDisplays(Collections.singletonList(state.displays().get(0)));
+        assertEquals("a program was started since the displays were read", 9,
+                operation(2).getUnsignedLong("expected_revision"));
+    }
+
     @Test
     public void actionsNeedingAnAttachmentFailLocallyWithoutContactingTheHost() {
         WorkHostState state = state();
@@ -359,7 +399,7 @@ public class WorkHostStateTest {
         assertTrue(state.lastError().contains("one virtual monitor"));
         state.applyDisplays(Collections.singletonList(state.displays().get(0)));
         assertEquals("apply", operation(4).getString("op"));
-        assertEquals(5, operation(4).getUnsignedLong("expected_revision"));
+        assertEquals("the newest number, from the viewers", 8, operation(4).getUnsignedLong("expected_revision"));
         assertEquals(1, operation(4).getArray("displays").length());
         // Rubylight 8.0 single virtual display rejects HDR locally before hitting the wire.
         state.matchClientDisplay(1920, 1080, 60000, true);
@@ -1739,6 +1779,17 @@ public class WorkHostStateTest {
         state.resume();
         assertTrue(state.transfers().isEmpty());
         assertFalse(state.hasRetainedResumeState());
+    }
+
+    @Test
+    public void aLockedPcIsTheReasonForTheEndOfTheVisit() {
+        WorkHostState state = state();
+        String away = STATUS_JSON.replace("\"phase\":\"active\"", "\"phase\":\"detached\"");
+        state.applyStatusJson(Json.parseObject(away));
+        assertFalse("The PC was locked.".equals(state.lastMessage()));
+        state.applyStatusJson(Json.parseObject(away.replace("\"revision\":7",
+                "\"revision\":8,\"disconnected\":\"pc_locked\"")));
+        assertEquals("The PC was locked.", state.lastMessage());
     }
 
     @Test

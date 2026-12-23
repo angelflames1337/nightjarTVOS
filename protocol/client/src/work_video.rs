@@ -19,11 +19,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
+mod front;
+pub use front::Front;
+
 /// Shortest and longest wait between two requests for a new keyframe or layout.
 const KEYFRAME_REQUEST_MIN: Duration = Duration::from_secs(1);
 const KEYFRAME_REQUEST_MAX: Duration = Duration::from_secs(30);
 /// A window that the host stops again within this time after it came back keeps failing.
 const WINDOW_KEEPS_FAILING: Duration = Duration::from_secs(120);
+/// After this long without a stopped window none of them keeps failing any more.
+const WINDOWS_GO_ON: Duration = Duration::from_secs(10);
 /// A program often closes its splash window a moment before its main window opens.
 const LAST_WINDOW_SETTLE: Duration = Duration::from_millis(250);
 /// How often to ask for a window while none is open.
@@ -108,11 +113,35 @@ impl LayoutRenewal {
     /// The host sent a new layout. True if the player has to hear that its only window
     /// keeps failing.
     #[must_use]
-    pub fn accepted(&mut self) -> bool {
+    pub fn accepted(&mut self, controller: &WindowController, now: Instant) -> bool {
+        let windows = controller
+            .snapshot()
+            .map_or(0, |layout| layout.surfaces.len());
+        let last_end = self.last_end.take_if(|last| last.windows != windows);
+        if last_end.is_some() {
+            // One came or went, as with a dialog. Nothing fails, so the next one is asked for
+            // at once. Only this once: pictures that get lost later aren't about the dialog.
+            self.asked = None;
+        }
+        if !self.ended.is_empty()
+            && let Some(back) = &mut self.last_end
+        {
+            // It may have been gone for longer than it takes to call it well again.
+            back.at = now;
+        }
         self.ended.clear();
         self.not_before = None;
         self.no_window = false;
         std::mem::take(&mut self.maybe_failing)
+    }
+
+    /// Whether no window keeps failing, so that a message about one is out of date.
+    pub fn windows_go_on(&self, now: Instant) -> bool {
+        self.ended.is_empty()
+            && self
+                .last_end
+                .as_ref()
+                .is_none_or(|last| now.saturating_duration_since(last.at) >= WINDOWS_GO_ON)
     }
 
     /// The host refused a layout. True if no window is left, so Work waits for one.
@@ -148,7 +177,8 @@ impl LayoutRenewal {
         true
     }
 
-    fn none_left(&self, controller: &WindowController) -> bool {
+    /// Whether no window of the current layout goes on.
+    pub fn none_left(&self, controller: &WindowController) -> bool {
         controller.snapshot().is_none_or(|layout| {
             layout
                 .surfaces
@@ -414,13 +444,18 @@ impl Negotiation {
     /// Recheck generation, workspace authorization, the exact current
     /// reservation, and transport ownership before consuming the matching TLS
     /// reply and installing the authenticated video subscription.
+    ///
+    /// Only the PC's own refusal is [`Error::Denied`]. Any other error is an answer that can't be
+    /// used here, although the PC may have said yes.
     pub fn accept(
         self,
         controller: &mut WindowController,
         tls: &mut rubylight_wire::work_bind::Client,
         response: &[u8],
     ) -> Result<(Video, ReleaseReport), Error> {
-        self.pending.check_tls(controller, tls, self.workspace)?;
+        self.pending
+            .check_tls(controller, tls, self.workspace)
+            .map_err(not_the_pcs)?;
         let Self {
             pending,
             wire,
@@ -435,6 +470,16 @@ impl Negotiation {
         } else {
             pending.accept(controller, tls.attachment(), invite)
         }
+        .map_err(not_the_pcs)
+    }
+}
+
+/// What this side's own checks deny belongs to an attachment that is no longer current.
+fn not_the_pcs(error: Error) -> Error {
+    if error == Error::Denied {
+        Error::Stale
+    } else {
+        error
     }
 }
 
@@ -791,7 +836,7 @@ mod tests {
         }
     }
 
-    fn accept_tracks(
+    pub(super) fn accept_tracks(
         controller: &mut WindowController,
         stamp: FrameStamp,
         revision: u64,
@@ -839,12 +884,12 @@ mod tests {
         assert_eq!(next_keyframe_wait(Some(last), after(61 + 120)), secs(1));
     }
 
-    fn shown(window: u64, incarnation: u64) -> SurfaceKey {
+    pub(super) fn shown(window: u64, incarnation: u64) -> SurfaceKey {
         SurfaceKey::new(WindowId::new(window), Incarnation::new(incarnation))
     }
 
     /// The host gives a window new numbers in every layout.
-    fn track_in(layout: u64, window: u64) -> Track {
+    pub(super) fn track_in(layout: u64, window: u64) -> Track {
         Track {
             incarnation: layout,
             ..track(window)
@@ -864,17 +909,47 @@ mod tests {
             !renewal.window_ended(shown(20, 1), &controller, after(1)),
             "the other window of one layout"
         );
-        let mut round = |revision, at| {
+        let mut round = |revision, back, at| {
             let two = [track_in(revision, 10), track_in(revision, 20)];
             let _layout = accept_tracks(&mut controller, stamp, revision, &two);
-            assert!(!renewal.accepted(), "another window is open");
+            let failing = renewal.accepted(&controller, after(back));
+            assert!(!failing, "another window is open");
             renewal.window_ended(shown(10, revision), &controller, after(at))
         };
-        assert!(!round(2, 2), "the closed window is gone");
-        assert!(round(3, 3), "this one came back");
-        assert!(!round(4, 5), "the player knows");
-        assert!(!round(5, 200), "it held for a while");
-        assert!(round(6, 201));
+        assert!(!round(2, 2, 2), "the closed window is gone");
+        assert!(round(3, 3, 3), "this one came back");
+        assert!(!round(4, 4, 5), "the player knows");
+        assert!(!round(5, 6, 200), "it held for a while");
+        assert!(round(6, 201, 201));
+    }
+
+    #[test]
+    fn the_message_about_a_failing_window_is_out_of_date_once_all_go_on() {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let (mut controller, stamp) = attached_windows(7, Role::Control, 11);
+        let mut renewal = LayoutRenewal::default();
+        let two = |layout| [track_in(layout, 10), track_in(layout, 20)];
+        let _first = accept_tracks(&mut controller, stamp, 1, &two(1));
+        let _ = renewal.window_ended(shown(10, 1), &controller, start);
+        assert!(!renewal.windows_go_on(after(60)), "it is still stopped");
+        // The waits between two lists grow, so it can be gone for long.
+        let _back = accept_tracks(&mut controller, stamp, 2, &two(2));
+        assert!(!renewal.accepted(&controller, after(16)));
+        assert!(!renewal.windows_go_on(after(16)), "it may stop again");
+        assert!(!renewal.windows_go_on(after(25)));
+        assert!(renewal.windows_go_on(after(26)));
+
+        // A list in which nothing had stopped says nothing about it.
+        let _same = accept_tracks(&mut controller, stamp, 3, &two(3));
+        assert!(!renewal.accepted(&controller, after(27)));
+        assert!(renewal.windows_go_on(after(27)));
+
+        // It was closed, so nothing fails.
+        let _ = renewal.window_ended(shown(10, 3), &controller, after(40));
+        let _gone = accept_tracks(&mut controller, stamp, 4, &[track_in(4, 20)]);
+        assert!(!renewal.accepted(&controller, after(41)));
+        assert!(renewal.windows_go_on(after(41)));
     }
 
     #[test]
@@ -885,19 +960,69 @@ mod tests {
         let _splash = accept_tracks(&mut controller, stamp, 1, &[track_in(1, 10)]);
         assert!(!renewal.window_ended(shown(10, 1), &controller, now));
         let _main = accept_tracks(&mut controller, stamp, 2, &[track_in(2, 10)]);
-        assert!(!renewal.accepted());
+        assert!(!renewal.accepted(&controller, now));
         assert!(!renewal.window_ended(shown(10, 2), &controller, now));
         // Closed: nothing is said, and the next window starts afresh.
         assert!(renewal.refused(&controller, now));
         let _next = accept_tracks(&mut controller, stamp, 3, &[track_in(3, 10)]);
-        assert!(!renewal.accepted());
+        assert!(!renewal.accepted(&controller, now));
         assert!(!renewal.window_ended(shown(10, 3), &controller, now));
         // It came back and stopped again.
         let _back = accept_tracks(&mut controller, stamp, 4, &[track_in(4, 10)]);
-        assert!(!renewal.accepted());
+        assert!(!renewal.accepted(&controller, now));
         assert!(!renewal.window_ended(shown(10, 4), &controller, now));
         let _again = accept_tracks(&mut controller, stamp, 5, &[track_in(5, 10)]);
-        assert!(renewal.accepted());
+        assert!(renewal.accepted(&controller, now));
+    }
+
+    #[test]
+    fn dialogs_in_a_row_are_shown_without_a_growing_wait() {
+        let start = Instant::now();
+        let (mut controller, stamp) = attached_windows(7, Role::Control, 11);
+        let mut renewal = LayoutRenewal::default();
+        let _main = accept_tracks(&mut controller, stamp, 1, &[track_in(1, 10)]);
+        let mut now = start;
+        for revision in (2..12).step_by(2) {
+            // The dialog stops the picture of its window once.
+            assert!(!renewal.window_ended(shown(10, revision - 1), &controller, now));
+            now += LAST_WINDOW_SETTLE;
+            assert!(renewal.ask(now), "{revision}");
+            let both = [track_in(revision, 10), track_in(revision, 20)];
+            let _both = accept_tracks(&mut controller, stamp, revision, &both);
+            assert!(!renewal.accepted(&controller, now));
+            // Two seconds later it is closed.
+            now += Duration::from_secs(2);
+            assert!(!renewal.window_ended(shown(20, revision), &controller, now));
+            assert!(renewal.ask(now), "{revision}");
+            let main = [track_in(revision + 1, 10)];
+            let _main = accept_tracks(&mut controller, stamp, revision + 1, &main);
+            assert!(!renewal.accepted(&controller, now));
+        }
+    }
+
+    #[test]
+    fn pictures_lost_after_a_dialog_are_asked_for_less_and_less_often() {
+        let start = Instant::now();
+        let (mut controller, stamp) = attached_windows(7, Role::Control, 11);
+        let mut renewal = LayoutRenewal::default();
+        let _main = accept_tracks(&mut controller, stamp, 1, &[track_in(1, 10)]);
+        assert!(!renewal.window_ended(shown(10, 1), &controller, start));
+        let mut now = start + LAST_WINDOW_SETTLE;
+        assert!(renewal.ask(now));
+        let mut waits = vec![];
+        for revision in 2..6 {
+            let both = [track_in(revision, 10), track_in(revision, 20)];
+            let _both = accept_tracks(&mut controller, stamp, revision, &both);
+            assert!(!renewal.accepted(&controller, now));
+            // The network loses the next picture right away.
+            let lost = now;
+            while !renewal.ask(now) {
+                now += Duration::from_millis(100);
+            }
+            waits.push(now - lost);
+        }
+        let seconds = |n| Duration::from_secs(n);
+        assert_eq!(waits, [seconds(0), seconds(1), seconds(2), seconds(4)]);
     }
 
     #[test]
@@ -929,7 +1054,7 @@ mod tests {
             assert!(renewal.ask(now));
         }
         let _video = accept_tracks(&mut controller, stamp, 2, &[track(30)]);
-        assert!(!renewal.accepted() && !renewal.no_window());
+        assert!(!renewal.accepted(&controller, now) && !renewal.no_window());
         assert!(!renewal.refused(&controller, now), "a window is open");
     }
 

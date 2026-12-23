@@ -50,6 +50,9 @@ final class HostCapsule {
         /** Shows only this PC's games on the screen ({@code uuid}), or every PC's (null), and saves the choice. */
         void setHostFilter(String uuid);
 
+        /** Shows this PC's Work in place. */
+        default void switchWork(String uuid) { }
+
         /** The PC to name whichever else answers, or null. */
         default ComputerDetails openWorkPc() { return null; }
 
@@ -122,6 +125,20 @@ final class HostCapsule {
         sheet.show(rowsOf(screen.model()), this::showOptions);
     }
 
+    /** The split screen button beside the capsule: there once two PCs are paired, on a device that can show two streams. */
+    void showSplitScreen(View button) {
+        boolean offered = com.limelight.SplitScreenSetup.offered(activity, screen.allHosts());
+        int shown = offered ? View.VISIBLE : View.GONE;
+        if (button.getVisibility() != shown) {
+            button.setVisibility(shown);
+            com.limelight.ui.ShellBar.onPicker(button);
+        }
+        button.setOnClickListener(v -> {
+            ComputerManagerService.ComputerManagerBinder binder = screen.binder();
+            if (binder != null) com.limelight.SplitScreenSetup.show(activity, screen.allHosts(), binder);
+        });
+    }
+
     /** Opens the existing options sheet for {@code uuid} without starting or resuming any game. */
     void showOptionsFor(String uuid) {
         if (uuid == null || uuid.isEmpty()) return;
@@ -140,8 +157,8 @@ final class HostCapsule {
     }
 
     /**
-     * PC switcher opened from Work: lists all known paired PCs and opens another online PC's
-     * destination remembering its own Games/Work choice, never auto-resuming a running game.
+     * PC switcher opened from Work: lists all known paired PCs and shows the Work of the one picked, or its
+     * library when it offers none. Never auto-resumes a running game.
      */
     void showWorkSwitcher(String activeUuid) {
         if (menu != null) return;
@@ -176,6 +193,10 @@ final class HostCapsule {
         boolean onlinePaired = details != null
                 ? details.state == ComputerDetails.State.ONLINE && details.pairState == PairingManager.PairState.PAIRED
                 : picked.online;
+        if (!picked.uuid.equals(activeUuid) && HomeDestinations.offered(details)) {
+            screen.switchWork(picked.uuid);
+            return;
+        }
         if (!picked.uuid.equals(activeUuid) && onlinePaired) {
             openLibrary(activity, picked.uuid, details != null ? details.displayName() : picked.name);
             return;

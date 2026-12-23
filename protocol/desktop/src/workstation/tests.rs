@@ -8,6 +8,7 @@ use nightjar_core::http::native_api::workstation::{
     WorkRole as WireRole, WorkstationCapabilities,
 };
 use nightjar_core::http::{ClientIdentity, HostCapabilities, NativeCapabilities, ServerInfo};
+use nightjar_core::work_picture::NoPicture;
 use nightjar_desktop_ui::ui::work::{PresentationMode, WorkHostState, WorkIntent};
 
 use crate::config::HostRecord;
@@ -39,6 +40,7 @@ fn work_status(phase: WorkPhase, ready: bool) -> Status {
         peripherals_attached: 0,
         telemetry: None,
         capabilities: WorkstationCapabilities::default(),
+        disconnected: None,
     }
 }
 
@@ -2400,7 +2402,18 @@ fn b1_display_geometry_change_renegotiates_video_and_rejected_video_preserves_de
     assert_eq!(rt.video_negotiation_error(), Some(VideoError::Denied));
     assert_eq!(
         pc.work().unwrap().status_notice.as_deref(),
-        Some("Workstation video negotiation was rejected by the host.")
+        Some(picture_note::words(NoPicture::Refused))
+    );
+    assert_eq!(
+        pc.coord.toolbar_state.picture_note,
+        Some(picture_note::words(NoPicture::Refused)),
+        "nothing shows"
+    );
+    pc.coord.runtime.as_mut().unwrap().note_shown_picture();
+    let _ = pc.drain();
+    assert_eq!(
+        pc.coord.toolbar_state.picture_note, None,
+        "the picture from before goes on, so nothing may cover it"
     );
 
     pc.coord.shutdown();
@@ -2730,7 +2743,7 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
             .coord
             .runtime
             .as_mut()
-            .is_some_and(|rt| !rt.has_in_flight_rwbn() && rt.no_window_open());
+            .is_some_and(|rt| !rt.has_in_flight_rwbn() && rt.no_picture().is_some());
         if settled {
             break;
         }
@@ -3689,6 +3702,328 @@ fn b1_displays_single_renegotiation_preserves_retries_and_no_app_only_perpetual_
     let _ = done_b_tx.send(());
     coord_b.shutdown();
     th_b.join().unwrap();
+}
+
+/// A PC that answers a video request only when the test lets it, with a yes or a refusal. Ends
+/// with the numbers of the video requests it got.
+fn slow_pc(
+    identity: &ClientIdentity,
+    token: &'static str,
+) -> (
+    u16,
+    std::sync::mpsc::Sender<bool>,
+    std::thread::JoinHandle<Vec<u64>>,
+) {
+    use nightjar_core::work_connection::Error as WireError;
+    use std::time::Duration;
+
+    let server = bind_loopback(identity);
+    let port = server.port();
+    let (answer, answers) = std::sync::mpsc::channel::<bool>();
+    let host = std::thread::spawn(move || {
+        let mut transport = server
+            .accept_transport(token, 7, Duration::from_secs(5))
+            .expect("accept");
+        let mut requests = Vec::new();
+        while let Ok(raw) = transport.receive() {
+            if !raw.starts_with(b"RWBN") {
+                continue;
+            }
+            let video = matches!(raw.get(5), Some(5 | 6));
+            if video {
+                requests.push(u64::from_le_bytes(raw[56..64].try_into().unwrap()));
+            }
+            let yes = video && answers.recv().unwrap_or(false);
+            let _ = transport.respond(|srv, request, send| -> Result<(), WireError> {
+                let verified = srv.receive(token, 7, request)?;
+                if !yes {
+                    return Err(WireError::Denied);
+                }
+                let track = nightjar_core::work_video::Track {
+                    window: 0xA11,
+                    incarnation: 0xB22,
+                    base: 1,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_pct: 100,
+                    video_width: 1280,
+                    video_height: 720,
+                    format: 0x0001,
+                    colorspace: 1,
+                    hdr: false,
+                    packing: 0,
+                    full_range: false,
+                };
+                let (_, reply) = verified.video([0xE1; 16], &[track], &[], None)?;
+                if send(&reply) {
+                    Ok(())
+                } else {
+                    Err(WireError::Unavailable)
+                }
+            });
+        }
+        requests
+    });
+    (port, answer, host)
+}
+
+/// The PC lists its screen and a running program, as it does right after connecting.
+fn list_screen_and_program(pc: &mut Pc, revision: u64) {
+    use nightjar_core::http::native_api::workstation::{AppState, Apps, WorkApp, WorkDisplay};
+
+    pc.event(WorkstationEvent::Displays(Ok(Displays {
+        revision,
+        generation: 7,
+        request_id: revision,
+        displays: vec![WorkDisplay {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_pct: 100,
+            orientation: WorkOrientation::Landscape,
+            primary: true,
+        }],
+    })));
+    pc.event(WorkstationEvent::Apps(Ok(Apps {
+        revision: revision + 1,
+        generation: 7,
+        request_id: revision + 1,
+        apps: vec![WorkApp {
+            app_id: 100,
+            state: AppState::Running,
+            presentation: Some(1),
+        }],
+    })));
+}
+
+/// Lets Work go on until `done`, at most five seconds.
+fn work_until(pc: &mut Pc, done: impl Fn(&Pc) -> bool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !done(pc) && Instant::now() < deadline {
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn shows_the_pcs_window(pc: &Pc) -> bool {
+    pc.coord
+        .runtime
+        .as_ref()
+        .is_some_and(WorkSessionRuntime::has_host_video_tracks)
+}
+
+/// nightjar #443: the lists made placeholder windows, which cancelled the waiting video request.
+/// The PC's yes then counted as a refusal and Work stayed black. A PC opens its screen in half a
+/// second and answers the lists meanwhile.
+#[test]
+fn lists_that_arrive_before_the_pcs_video_answer_do_not_cancel_the_request() {
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "slow_tok");
+    let ticket = control_ticket("slow_tok", 7, "desktop", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+
+    list_screen_and_program(&mut pc, 4);
+    let runtime = pc.coord.runtime.as_ref().unwrap();
+    assert!(runtime.pending_video_negotiation());
+    let placeholders = runtime.controller().snapshot().cloned();
+
+    answer.send(true).unwrap();
+    work_until(&mut pc, |pc| {
+        shows_the_pcs_window(pc) || pc.work().unwrap().status_notice.is_some()
+    });
+    let runtime = pc.coord.runtime.as_ref().unwrap();
+    assert_eq!(
+        (
+            pc.work().unwrap().status_notice.as_deref(),
+            runtime.video_negotiation_error()
+        ),
+        (None, None)
+    );
+    assert!(shows_the_pcs_window(&pc));
+    let windows = &runtime.controller().snapshot().unwrap().surfaces;
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].key.window.raw(), 0xA11);
+    assert_eq!(placeholders, None, "only the PC's answer makes windows");
+    assert_eq!(runtime.windows().title(), "Nightjar Work · WorkPC");
+
+    pc.coord.shutdown();
+    drop(answer);
+    assert_eq!(host.join().unwrap(), [1], "one request is enough");
+}
+
+/// A PC always has a desktop, so its no is never "No window open in Work".
+#[test]
+fn a_pc_that_refuses_its_desktop_is_named_until_it_agrees() {
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "refusing_tok");
+    let ticket = control_ticket("refusing_tok", 7, "desktop", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+
+    for _ in 0..3 {
+        answer.send(false).unwrap();
+    }
+    work_until(&mut pc, |pc| pc.work().unwrap().status_notice.is_some());
+    let refused = Some(picture_note::words(NoPicture::Refused));
+    assert_eq!(pc.work().unwrap().status_notice.as_deref(), refused);
+    assert_eq!(pc.coord.toolbar_state.picture_note, refused);
+
+    // Nightjar asks again by itself.
+    answer.send(true).unwrap();
+    work_until(&mut pc, |pc| {
+        shows_the_pcs_window(pc) && pc.work().unwrap().status_notice.is_none()
+    });
+    assert!(shows_the_pcs_window(&pc));
+    assert_eq!(pc.work().unwrap().status_notice, None);
+    assert_eq!(pc.coord.toolbar_state.picture_note, None);
+
+    pc.coord.shutdown();
+    drop(answer);
+    assert_eq!(host.join().unwrap(), [1, 2, 3, 4]);
+}
+
+/// It used to stay on the page until Work ended.
+#[test]
+fn the_note_about_a_failing_window_goes_once_every_window_goes_on() {
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "failing_tok");
+    let ticket = control_ticket("failing_tok", 7, "apps", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+    answer.send(true).unwrap();
+    work_until(&mut pc, shows_the_pcs_window);
+    assert!(shows_the_pcs_window(&pc));
+
+    let id = pc.id;
+    for (notice, stays) in [
+        (picture_note::WINDOW_KEEPS_FAILING, false),
+        ("Something else", true),
+    ] {
+        let work = pc.hosts.get_mut(id).unwrap().native.work.as_mut();
+        work.unwrap().status_notice = Some(notice.to_owned());
+        let _ = pc.drain();
+        assert_eq!(pc.work().unwrap().status_notice.is_some(), stays);
+    }
+
+    pc.coord.shutdown();
+    drop(answer);
+    assert_eq!(host.join().unwrap(), [1]);
+}
+
+/// A letter waits for the window's input, and then the person takes the keyboard back.
+#[test]
+fn the_work_window_says_that_a_letter_did_not_reach_the_pc() {
+    use nightjar_policy::workstation::windows::LostInput;
+    use sdl3_sys::everything::{SDL_KMOD_NONE, SDL_SCANCODE_A};
+
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "letter_tok");
+    let ticket = control_ticket("letter_tok", 7, "apps", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+    answer.send(true).unwrap();
+    work_until(&mut pc, shows_the_pcs_window);
+
+    let mut sink = nightjar_desktop_media::workstation::video::NoopVideoSink::default();
+    let rt = pc.coord.runtime.as_mut().unwrap();
+    let window = rt.controller().focused().unwrap();
+    let _ = rt.handle_sdl_key(SDL_SCANCODE_A, SDL_KMOD_NONE, true, false, &mut sink);
+    let _ = rt.handle_release_input(&mut sink);
+    let _ = pc.drain();
+    assert_eq!(pc.coord.toolbar_state.typing_note, None, "nobody types");
+    pc.coord
+        .runtime
+        .as_mut()
+        .unwrap()
+        .handle_window_focus(window);
+    let _ = pc.drain();
+    let lost = picture_note::lost_input(LostInput::Some);
+    assert_eq!(pc.coord.toolbar_state.typing_note, Some(lost));
+
+    pc.coord.shutdown();
+    let _ = pc.drain();
+    assert_eq!(pc.coord.toolbar_state.typing_note, None);
+    drop(answer);
+    host.join().unwrap();
+}
+
+/// Ctrl+W closes a window while the Ctrl is still down. SDL lets it go then and names that window,
+/// which is gone here. A letter in the next window must not become a shortcut.
+#[test]
+fn a_ctrl_comes_up_although_its_window_is_gone() {
+    use sdl3_sys::everything::{
+        SDL_EVENT_KEY_UP, SDL_KMOD_LCTRL, SDL_KMOD_NONE, SDL_SCANCODE_A, SDL_SCANCODE_LCTRL,
+        SDL_WindowID,
+    };
+
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "ctrl_tok");
+    let ticket = control_ticket("ctrl_tok", 7, "apps", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+    answer.send(true).unwrap();
+    work_until(&mut pc, shows_the_pcs_window);
+
+    let mut sink = nightjar_desktop_media::workstation::video::NoopVideoSink::default();
+    let held = |pc: &Pc| {
+        let keys = pc.coord.runtime.as_ref().unwrap().media_input();
+        keys.held_remote_keys().iter().copied().collect::<Vec<_>>()
+    };
+    let rt = pc.coord.runtime.as_mut().unwrap();
+    let _ = rt.handle_sdl_key(SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL, true, false, &mut sink);
+    let pending = (SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL);
+    pc.coord.pending_panic_modifiers.push(pending);
+    assert_eq!(held(&pc), [0xE0]);
+
+    let mut release = SDL_Event::default();
+    release.key.r#type = SDL_EVENT_KEY_UP;
+    release.key.windowID = SDL_WindowID(4711);
+    release.key.scancode = SDL_SCANCODE_LCTRL;
+    assert!(!pc.coord.handle_sdl_event(&release), "it isn't Work's own");
+    assert!(pc.coord.pending_panic_modifiers.is_empty());
+    let rt = pc.coord.runtime.as_mut().unwrap();
+    let _ = rt.handle_sdl_key(SDL_SCANCODE_A, SDL_KMOD_NONE, true, false, &mut sink);
+    assert_eq!(held(&pc), [0x04]);
+
+    pc.coord.shutdown();
+    drop(answer);
+    host.join().unwrap();
+}
+
+/// Work without a window asks for the next one every second. The lists must not end that.
+#[test]
+fn lists_that_arrive_while_work_has_no_window_do_not_hide_the_next_one() {
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "empty_tok");
+    let ticket = control_ticket("empty_tok", 7, "apps", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+
+    for _ in 0..3 {
+        answer.send(false).unwrap();
+    }
+    work_until(&mut pc, |pc| {
+        pc.coord
+            .runtime
+            .as_ref()
+            .is_some_and(WorkSessionRuntime::no_window_open)
+    });
+    assert!(pc.coord.runtime.as_ref().unwrap().no_window_open());
+
+    list_screen_and_program(&mut pc, 4);
+    answer.send(true).unwrap();
+    work_until(&mut pc, shows_the_pcs_window);
+    assert!(shows_the_pcs_window(&pc), "the next window shows by itself");
+
+    pc.coord.shutdown();
+    drop(answer);
+    assert_eq!(host.join().unwrap(), [1, 2, 3, 4]);
 }
 
 #[test]
@@ -4806,8 +5141,15 @@ fn h4_reset_aborts_on_generation_mismatch_and_fresh_offer_ids_match_by_wire_tupl
         requires_fresh_host_offer: false,
     });
     // A reset revision, a generation gap, or withdrawn control each retire
-    // saved state even when the pending operation still has a file grant.
-    for (generation, revision, control) in [(8, 1, true), (9, 11, true), (8, 11, false)] {
+    // saved state even when the pending operation still has a file grant. A lock of the PC
+    // keeps it for the person who opens Work again, but nothing comes back by itself.
+    let locked = Some(nightjar_core::http::native_api::workstation::Disconnected::PcLocked);
+    for (generation, revision, control, disconnected) in [
+        (8, 1, true, None),
+        (9, 11, true, None),
+        (8, 11, false, None),
+        (8, 11, true, locked),
+    ] {
         pc.coord.hosts.get_mut(&pc.id).unwrap().latest_status = Some((7, 10));
         let mut rt = WorkSessionRuntime::open_from_ticket(
             pc.id,
@@ -4833,9 +5175,13 @@ fn h4_reset_aborts_on_generation_mismatch_and_fresh_offer_ids_match_by_wire_tupl
         status.revision = revision;
         status.caller.control = control;
         status.caller.files_read = true;
+        status.disconnected = disconnected;
         pc.event(WorkstationEvent::Status(Ok(status)));
         assert!(pc.coord.pending_file_transport_reset.is_none());
-        assert!(!pc.coord.detached_sessions.contains_key(&pc.id));
+        assert_eq!(
+            pc.coord.detached_sessions.remove(&pc.id).is_some(),
+            disconnected.is_some()
+        );
         assert!(pc.coord.hosts[&pc.id].pending_session_requests.is_empty());
     }
 
@@ -6724,4 +7070,378 @@ fn clearing_the_clipboard_goes_on_after_work_was_left() {
     event.r#type = SDL_EVENT_CLIPBOARD_UPDATE.0;
     assert!(!coord.handle_sdl_event(&event));
     assert_eq!(calls.lock().unwrap().updates, 1);
+}
+
+/// A form of 624x441 points in a window of its own, on a screen that needs no display.
+#[cfg(not(target_vendor = "apple"))] // There SDL starts its video on the process's main thread only.
+struct Form {
+    coord: WorkCoordinator,
+    window: SDL_WindowID,
+}
+
+#[cfg(not(target_vendor = "apple"))]
+impl Form {
+    const FIRST_FIELD: egui::Pos2 = egui::pos2(300.0, 46.0);
+
+    fn new(presentation: PresentationMode) -> Self {
+        use nightjar_policy::workstation::windows::{
+            Incarnation, Rect, Surface, SurfaceFrame, SurfaceKind, SurfaceSnapshot, WindowId,
+        };
+        let pc = HostRecord {
+            unique_id: "pc-form".into(),
+            address: "127.0.0.1".into(),
+            http_port: 47989,
+            https_port: 47984,
+            server_certificate: Some(test_host_identity().certificate_pem().to_owned()),
+            ..Default::default()
+        };
+        let mut rt = WorkSessionRuntime::open_from_ticket(
+            1,
+            control_ticket("form", 7, "desktop", 47991),
+            &pc,
+            &test_host_identity(),
+            SdlWindowBackend::new(),
+        )
+        .unwrap();
+        let form = Surface {
+            key: SurfaceKey::new(WindowId::new(10), Incarnation::new(1)),
+            kind: SurfaceKind::Application,
+            parent: None,
+            modal: false,
+            bounds: Rect {
+                x: 100,
+                y: 100,
+                width: 624,
+                height: 441,
+            },
+            scale_pct: 100,
+        };
+        let mut coord = WorkCoordinator::new();
+        rt.reconcile_snapshot(
+            SurfaceSnapshot {
+                stamp: rt.stamp(),
+                revision: 1,
+                surfaces: vec![form],
+                focused: Some(form.key),
+            },
+            &mut coord.video_sink,
+        )
+        .unwrap();
+        rt.accept_surface_frame(SurfaceFrame {
+            stamp: rt.stamp(),
+            surface: form.key,
+            revision: 1,
+            snapshot_revision: 1,
+        })
+        .unwrap();
+        rt.handle_window_focus(form.key);
+        let handle = rt.windows().handle_for(form.key).unwrap();
+        let window = rt.windows().backend().raw_window(handle).unwrap();
+        // SAFETY: a live window of this test, on its thread.
+        let window = unsafe { SDL_GetWindowID(window) };
+        coord.active_identity = Some(AttachmentIdentity {
+            host_id: 1,
+            attachment_epoch: 1,
+            generation: 7,
+            role: WorkRole::Control,
+            token_digest: [0x11; 32],
+        });
+        coord.runtime = Some(rt);
+        coord.toolbar_state.presentation = presentation;
+        let mut form = Self { coord, window };
+        form.draw();
+        form
+    }
+
+    fn draw(&mut self) {
+        for _ in 0..3 {
+            assert_eq!(self.coord.render_surfaces(), 1);
+        }
+    }
+
+    fn mouse(&mut self, kind: SDL_EventType, at: egui::Pos2) {
+        self.mouse_again(kind, at, 1);
+    }
+
+    /// `clicks`: how many presses came at this place in quick succession, as SDL counts them.
+    fn mouse_again(&mut self, kind: SDL_EventType, at: egui::Pos2, clicks: u8) {
+        // SAFETY: `SDL_Event` is a plain C union; zeroed, with the member of `kind` filled in.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        if kind == SDL_EVENT_MOUSE_MOTION {
+            event.motion.r#type = kind;
+            event.motion.windowID = self.window;
+            (event.motion.x, event.motion.y) = (at.x, at.y);
+        } else {
+            event.button.r#type = kind;
+            event.button.windowID = self.window;
+            event.button.button = SDL_BUTTON_LEFT as u8;
+            event.button.down = kind == SDL_EVENT_MOUSE_BUTTON_DOWN;
+            event.button.clicks = clicks;
+            (event.button.x, event.button.y) = (at.x, at.y);
+        }
+        assert!(self.coord.handle_sdl_event(&event));
+    }
+
+    /// Releases the input when the toolbar was asked to, as the next round of the app does.
+    fn released(&mut self) -> bool {
+        let asked = std::mem::take(&mut self.coord.pending_toolbar_intents);
+        let rt = self.coord.runtime.as_mut().unwrap();
+        for (_, intent) in asked {
+            assert_eq!(intent, WorkIntent::ReleaseInput);
+            let _ = rt.handle_release_input(&mut self.coord.video_sink);
+        }
+        rt.media_input().is_released_locally()
+    }
+
+    fn key(&mut self, scancode: SDL_Scancode, mods: SDL_Keymod, down: bool) {
+        // SAFETY: as in `mouse`.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        event.key.r#type = if down {
+            SDL_EVENT_KEY_DOWN
+        } else {
+            SDL_EVENT_KEY_UP
+        };
+        event.key.windowID = self.window;
+        event.key.scancode = scancode;
+        // SAFETY: only names the key in the layout of this device.
+        event.key.key = unsafe { SDL_GetKeyFromScancode(scancode, mods, false) };
+        event.key.r#mod = mods;
+        event.key.down = down;
+        assert!(self.coord.handle_sdl_event(&event));
+    }
+
+    fn focus_gained(&mut self) {
+        // SAFETY: as in `mouse`.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        event.window.r#type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        event.window.windowID = self.window;
+        assert!(self.coord.handle_sdl_event(&event));
+    }
+
+    fn pen_down(&mut self, at: egui::Pos2) {
+        // SAFETY: as in `mouse`.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        event.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        event.ptouch.windowID = self.window;
+        event.ptouch.which = SDL_PenID(7);
+        event.ptouch.pen_state = SDL_PEN_INPUT_DOWN;
+        (event.ptouch.x, event.ptouch.y) = (at.x, at.y);
+        event.ptouch.down = true;
+        assert!(self.coord.handle_sdl_event(&event));
+        event.ptouch.r#type = SDL_EVENT_PEN_UP;
+        event.ptouch.down = false;
+        assert!(self.coord.handle_sdl_event(&event));
+        self.draw();
+    }
+
+    /// Whether the program has a key or button down.
+    fn program_holds(&self) -> bool {
+        let rt = self.coord.runtime.as_ref().unwrap();
+        !rt.controller().held_inputs().is_empty()
+    }
+
+    /// Presses and lifts at `at`. Answers whether the program got both.
+    fn click(&mut self, at: egui::Pos2) -> bool {
+        self.mouse(SDL_EVENT_MOUSE_MOTION, at);
+        self.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, at);
+        let pressed = self.program_holds();
+        self.mouse(SDL_EVENT_MOUSE_BUTTON_UP, at);
+        assert!(!self.program_holds(), "the button comes up again");
+        self.draw();
+        pressed
+    }
+
+    fn type_a(&mut self) -> bool {
+        self.key(SDL_SCANCODE_A, SDL_KMOD_NONE, true);
+        let pressed = self.program_holds();
+        self.key(SDL_SCANCODE_A, SDL_KMOD_NONE, false);
+        self.draw();
+        pressed
+    }
+
+    fn place(&self, id: &str) -> egui::Pos2 {
+        let gui = self.coord.toolbar_gui.as_ref().unwrap();
+        let drawn = gui.ctx.read_response(egui::Id::unique(id));
+        drawn.unwrap_or_else(|| panic!("no {id}")).rect.center()
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn on_a_dummy_screen(test: impl FnOnce()) {
+    use nightjar_desktop_media::sdl;
+    let _guard = sdl::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: SDL's video starts and ends here, on one thread.
+    unsafe {
+        assert!(SDL_SetHintWithPriority(
+            SDL_HINT_VIDEO_DRIVER,
+            c"dummy".as_ptr(),
+            SDL_HINT_OVERRIDE
+        ));
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", sdl::error());
+        test();
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+    }
+}
+
+/// The toolbar lay over the first field of a small window and its title bar, and took their clicks.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn a_click_at_the_first_field_of_a_small_window_goes_to_the_program() {
+    use nightjar_desktop_ui::ui::work::toolbar::{TOOLBAR_RELEASE_INPUT_ID, TOOLBAR_REVEAL_ID};
+    on_a_dummy_screen(|| {
+        let mut form = Form::new(PresentationMode::AppWindows);
+        assert!(form.click(Form::FIRST_FIELD));
+        assert!(form.click(egui::pos2(60.0, 6.0)), "the title bar");
+        assert!(form.click(egui::pos2(612.0, 6.0)), "its close button");
+        assert!(form.coord.pending_toolbar_intents.is_empty());
+
+        // The arrow opens the toolbar. The keys stay with the program.
+        let arrow = form.place(TOOLBAR_REVEAL_ID);
+        assert!(!form.click(arrow));
+        let release = form.place(TOOLBAR_RELEASE_INPUT_ID);
+        assert!(form.type_a());
+        assert!(!form.click(release));
+        assert!(matches!(
+            form.coord.pending_toolbar_intents.as_slice(),
+            [(_, WorkIntent::ReleaseInput)]
+        ));
+
+        // A press in the program puts it away at once, also where it lay.
+        assert!(!form.click(arrow));
+        assert!(form.click(egui::pos2(300.0, 300.0)));
+        assert!(form.click(Form::FIRST_FIELD));
+        assert!(form.click(release));
+
+        // What went down in the program comes up there, also on the arrow.
+        form.mouse(SDL_EVENT_MOUSE_MOTION, Form::FIRST_FIELD);
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, Form::FIRST_FIELD);
+        form.mouse(SDL_EVENT_MOUSE_MOTION, arrow);
+        form.draw();
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_UP, arrow);
+        assert!(!form.program_holds());
+        form.draw();
+        assert!(form.click(Form::FIRST_FIELD));
+
+        // A finger is on the arrow and then at once on the field, with no picture in between.
+        form.mouse(SDL_EVENT_MOUSE_MOTION, arrow);
+        form.draw();
+        assert!(form.click(Form::FIRST_FIELD));
+
+        // So does a pen in the program.
+        assert!(!form.click(arrow));
+        assert!(form.coord.toolbar.hit_test_point(release));
+        form.pen_down(egui::pos2(300.0, 300.0));
+        assert!(!form.coord.toolbar.hit_test_point(release));
+        form.coord.shutdown();
+    });
+}
+
+/// The arrow reaches higher than the toolbar it opens. The second press there closed it again.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn a_double_click_on_the_arrow_of_a_single_window_leaves_the_toolbar_open() {
+    use nightjar_desktop_ui::ui::work::toolbar::{TOOLBAR_RELEASE_INPUT_ID, TOOLBAR_REVEAL_ID};
+    on_a_dummy_screen(|| {
+        let mut form = Form::new(PresentationMode::AppWindows);
+
+        // At the very top of the arrow, above the open toolbar.
+        let arrow = egui::pos2(form.place(TOOLBAR_REVEAL_ID).x, 2.0);
+        assert!(!form.click(arrow));
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_DOWN, arrow, 2);
+        assert!(!form.program_holds());
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_UP, arrow, 2);
+        form.draw();
+        let release = form.place(TOOLBAR_RELEASE_INPUT_ID);
+        assert!(form.coord.toolbar.hit_test_point(release), "it stays open");
+        form.coord.shutdown();
+    });
+}
+
+/// The first click closes the toolbar. The second went to the program and took the input up again.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn a_double_click_on_release_input_over_a_single_window_leaves_it_released() {
+    use nightjar_desktop_ui::ui::work::toolbar::{TOOLBAR_RELEASE_INPUT_ID, TOOLBAR_REVEAL_ID};
+    on_a_dummy_screen(|| {
+        let mut form = Form::new(PresentationMode::AppWindows);
+        let arrow = form.place(TOOLBAR_REVEAL_ID);
+        assert!(!form.click(arrow));
+        let release = form.place(TOOLBAR_RELEASE_INPUT_ID);
+        assert!(!form.click(release));
+        assert!(form.released());
+        form.draw();
+        assert!(!form.coord.toolbar.hit_test_point(release), "it was used");
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_DOWN, release, 2);
+        assert!(!form.program_holds());
+        // Off the toolbar's place, with no picture in between.
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_UP, Form::FIRST_FIELD, 2);
+        assert!(form.released(), "the second press doesn't take it up again");
+        form.draw();
+
+        // A click of its own does, also at the same place, and so does a double-click there.
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, release);
+        assert!(!form.released());
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_UP, release);
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_DOWN, release, 2);
+        assert!(form.program_holds(), "the program gets its double-clicks");
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_UP, release, 2);
+        assert!(!form.program_holds());
+
+        // What went down on the toolbar comes up there, also beside it with no picture in between.
+        assert!(!form.click(arrow));
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, release);
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_UP, egui::pos2(300.0, 300.0));
+        form.draw();
+        let gui = form.coord.toolbar_gui.as_ref().unwrap();
+        assert!(!gui.ctx.input(|i| i.pointer.any_down()));
+        form.coord.shutdown();
+    });
+}
+
+/// After the shortcut the keys are the toolbar's until the person goes on in the program.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn the_release_shortcut_gives_the_keys_to_the_toolbar_of_a_single_window() {
+    use nightjar_desktop_ui::ui::work::toolbar::TOOLBAR_RELEASE_INPUT_ID;
+    on_a_dummy_screen(|| {
+        for (presentation, opens) in [
+            (PresentationMode::AppWindows, true),
+            (PresentationMode::Desktop, false),
+        ] {
+            let mut form = Form::new(presentation);
+            assert!(form.type_a());
+            let all = SDL_KMOD_LCTRL | SDL_KMOD_LALT | SDL_KMOD_LSHIFT;
+            form.key(SDL_SCANCODE_R, all, true);
+            form.key(SDL_SCANCODE_R, all, false);
+            form.draw();
+            let focused = |form: &Form| {
+                let gui = form.coord.toolbar_gui.as_ref().unwrap();
+                gui.ctx.memory(|m| m.focused())
+            };
+            let release = egui::Id::unique(TOOLBAR_RELEASE_INPUT_ID);
+            assert_eq!(focused(&form), opens.then_some(release));
+            assert!(!form.type_a(), "the PC gets nothing");
+            form.key(SDL_SCANCODE_TAB, SDL_KMOD_NONE, true);
+            form.key(SDL_SCANCODE_TAB, SDL_KMOD_NONE, false);
+            form.draw();
+            assert_eq!(focused(&form).is_some_and(|at| at != release), opens);
+            // Another program was in front for a while, and the PC has the keys again.
+            form.focus_gained();
+            form.draw();
+            assert_eq!(focused(&form), None);
+            assert!(form.type_a());
+            form.key(SDL_SCANCODE_R, all, true);
+            form.key(SDL_SCANCODE_R, all, false);
+            form.draw();
+            assert_eq!(focused(&form), opens.then_some(release));
+            // The click that takes the input up again.
+            form.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, egui::pos2(300.0, 300.0));
+            form.mouse(SDL_EVENT_MOUSE_BUTTON_UP, egui::pos2(300.0, 300.0));
+            form.draw();
+            assert_eq!(focused(&form), None);
+            assert!(!form.coord.toolbar.is_expanded(f64::MAX));
+            form.coord.shutdown();
+        }
+    });
 }

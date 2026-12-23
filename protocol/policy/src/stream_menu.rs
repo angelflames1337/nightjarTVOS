@@ -158,6 +158,7 @@ pub const TILES: &[Tile] = &[
     more("automatic_quality"),
     more("automatic_bitrate"),
     more("stream_size"),
+    more("frame_generation"),
     more("stream_health"),
     more("monitor_switch"),
     more("stream_volume"),
@@ -173,6 +174,8 @@ pub const TILES: &[Tile] = &[
     more("waveform_haptics"),
     more("controller_settings"),
     more("guests"),
+    // Split screen: who plays where, the bitrate share and each side (`crate::split_screen`).
+    more("split_screen"),
     more("controller_audio"),
     more("files"),
     more("host_web_ui"),

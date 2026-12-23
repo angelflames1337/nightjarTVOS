@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -139,6 +140,10 @@ struct State {
     route_pending: Option<Instant>,
     /// A move left some sockets behind: the route poll moves them all again.
     retry: bool,
+    /// The video and audio bytes received up to the last look, and whether any came since the
+    /// look before it ([`State::media_come`]).
+    media_bytes: u64,
+    media_came: bool,
 }
 
 impl State {
@@ -150,7 +155,18 @@ impl State {
             armed_until: None,
             route_pending: None,
             retry: false,
+            media_bytes: 0,
+            media_came: false,
         }
+    }
+
+    /// Whether video or audio still arrive, asked once a look with all the `bytes` received so
+    /// far: some must have come since the last look, and some between that and the one before.
+    /// One look is not enough: when a dropout ends, the picture can be back a moment before the
+    /// control stream is heard.
+    fn media_come(&mut self, bytes: u64) -> bool {
+        let came = bytes != std::mem::replace(&mut self.media_bytes, bytes);
+        std::mem::replace(&mut self.media_came, came) && came
     }
 
     /// A socket move failed; `retrying` says it was the retry of one that moved only some,
@@ -283,8 +299,16 @@ impl Roamer {
         self.stop.stop();
     }
 
-    /// Looks up the route toward the host and moves the media when it changed.
+    /// Looks up the route toward the host and moves the media when it changed, or to new
+    /// ports when the host stopped answering the stream's own though its video or audio still
+    /// arrive ([`Roamer::rebind`]).
     fn poll(&self, now: Instant) {
+        let bytes = self.shared.wire_bytes.load(Ordering::Relaxed);
+        let media_come = lock(&self.state).media_come(bytes);
+        if media_come && self.control.take_rebind_wanted() {
+            self.rebind();
+            return;
+        }
         // No route at all: nothing to move to yet, and the grace period runs.
         let Ok(route) = net::local_address_toward(self.remote) else {
             return;
@@ -362,6 +386,37 @@ impl Roamer {
             }
         }
         self.control.network_changed(true)
+    }
+
+    /// The host went silent and did not answer roaming from the stream's ports
+    /// ([`crate::control::driver::SILENT_REBIND_AFTER`]): moves the control stream and the
+    /// media to new ports on the same address and starts the roam from there. A firewall on
+    /// the PC that blocked the old connections (Windows Firewall rebuilding its filters when the
+    /// network changes from Public to Private) lets the new ones through, and the host moves
+    /// the session to them. Only while video or audio still arrive: in a dropout nothing does,
+    /// the host goes on sending to the old ports, and those are the quickest way back, while a
+    /// move needs its answer first and counts as a new network on the host. After a move that
+    /// fails the attempt runs on; sockets it left behind move again ([`Roamer::move_all`]).
+    fn rebind(&self) {
+        let mut state = lock(&self.state);
+        if state.held {
+            return;
+        }
+        let local = net::with_port(state.local, 0);
+        match self.move_all(&mut state, local) {
+            Ok(()) => self.shared.log(&format!(
+                "Roaming: the PC did not answer on the stream's ports; moved to new ports on {}",
+                local.ip()
+            )),
+            Err(e) => {
+                self.shared.warn(&format!(
+                    "Roaming: could not move to new ports on {}: {e}",
+                    local.ip()
+                ));
+                return;
+            }
+        }
+        self.control.network_changed(true);
     }
 
     /// [`super::Session::roam_to`].
@@ -608,6 +663,21 @@ mod tests {
             seconds(1) + ROUTE_PENDING_MAX + Duration::from_secs(1),
         ));
         assert!(state.route_pending.is_none());
+    }
+
+    #[test]
+    fn media_come_only_when_some_arrived_before_two_looks_in_a_row() {
+        let mut state = State::new(SocketAddr::from(([10, 0, 0, 1], 0)));
+        let mut look = |bytes| state.media_come(bytes);
+        assert!(!look(0), "none yet");
+        assert!(!look(500), "the first");
+        assert!(look(900));
+        assert!(look(901));
+        // A dropout, and the first picture after it.
+        assert!(!look(901));
+        assert!(!look(901));
+        assert!(!look(1400));
+        assert!(look(1900));
     }
 
     #[test]

@@ -48,8 +48,16 @@ pub(super) struct Host<'a> {
     pub(super) privacy_curtain: &'a mut overlay::PrivacyCurtainControl,
     /// Async in-stream Monitor Switcher control (`Feature::MonitorSwitch`).
     pub(super) monitor_switch: &'a mut overlay::MonitorSwitchControl,
+    /// Generated frames of the running game (`Feature::FrameGeneration`).
+    pub(super) frame_generation: &'a mut nightjar_desktop_ui::ui::frame_generation::Control,
     /// Armed when Screenshot tile is clicked so capture runs on the next clean video frame.
     pub(super) screenshot_after_menu: &'a mut bool,
+    /// Split screen's row (`ui::split_screen::show_section`), while both sides play.
+    pub(super) split_card: Option<&'a ui::split_screen::CardView>,
+    /// The form for adding a second PC, on a stream that is not split.
+    pub(super) split_add: Option<&'a mut ui::split_screen::AddView>,
+    /// What split screen's row asked for this frame.
+    pub(super) split_action: &'a mut Option<ui::split_screen::CardAction>,
     /// The page to show from the next frame on.
     pub(super) next: Option<stream_menu::Page>,
     /// The module to turn to.
@@ -457,6 +465,15 @@ impl Host<'_> {
                 if has_slider_tile {
                     self.quality(ui);
                 }
+                if let Some(request) = self.frame_generation.show(ui)
+                    && let Some(client) = self.s.host_client()
+                {
+                    self.frame_generation.change(
+                        request,
+                        super::ask_frame_generation(client),
+                        self.s.shared.waker(),
+                    );
+                }
                 self.monitors(ui);
                 if let Some(load) = self.s.encoder_load() {
                     cards::status_row(ui, tr("Video encoder"), &load);
@@ -502,11 +519,13 @@ impl Host<'_> {
             _ => {}
         }
         let rows: Vec<&'static str> = dock.page(module).map_or(Vec::new(), |p| {
-            // The volume and the monitors stand above, the curtain and what is done at once among
-            // the tiles.
+            // The volume, the generated frames and the monitors stand above, the curtain and what is
+            // done at once among the tiles.
             let drawn = |id: &str| {
-                matches!(id, "stream_volume" | "monitor_switch" | PRIVACY_CURTAIN)
-                    || stream_menu::row_tile(id).is_some()
+                matches!(
+                    id,
+                    "stream_volume" | "frame_generation" | "monitor_switch" | PRIVACY_CURTAIN
+                ) || stream_menu::row_tile(id).is_some()
             };
             p.rows.iter().copied().filter(|id| !drawn(id)).collect()
         });
@@ -569,16 +588,17 @@ impl Host<'_> {
                     ui,
                     &mut s.bitrate_kbps,
                     ceiling,
-                    !s.adaptive_bitrate && !s.bitrate_busy,
+                    // Usable while the PC answers: greyed out, it would drop the focus and blink at each step.
+                    !s.adaptive_bitrate,
                 )
             {
-                s.set_bitrate();
+                s.set_bitrate(s.bitrate_kbps);
             }
             if let Some(rates) = s.rate_change.as_mut().filter(|_| rate_change) {
-                let (busy, locked) = (rates.menu_busy(), rates.bitrate_locked());
+                let locked = rates.bitrate_locked();
                 let ceiling = slider_ceiling(ui.ctx(), max_kbps, rates.menu_kbps);
                 apply |=
-                    bitrate_slider_bar_for(ui, &mut rates.menu_kbps, ceiling, !busy && !locked);
+                    bitrate_slider_bar_for(ui, &mut rates.menu_kbps, ceiling, !locked);
             }
         });
         // The row stays once pressed and says what it did, so the focus keeps its place.
@@ -1220,6 +1240,16 @@ impl Host<'_> {
             }
             // The page is theirs alone: who waits to join and the guests show without a fold to open.
             "guests" => show_guests_section(ui, s),
+            "split_screen" => {
+                let action = match (self.split_card, self.split_add.as_deref_mut()) {
+                    (Some(view), _) => ui::split_screen::show_section(ui, view),
+                    (None, Some(add)) => ui::split_screen::show_add_section(ui, add),
+                    (None, None) => None,
+                };
+                if let Some(action) = action {
+                    *self.split_action = Some(action);
+                }
+            }
             // Copies need a clipboard and exports a place the player can open the file from: an
             // Apple TV has neither (the file would sit in the app's own container), so it keeps
             // only the diagnostics to read on screen.
@@ -1693,6 +1723,8 @@ mod control_center_80_shots {
                 surface: Surface::Baked,
                 input: input_source::InputSource::Pad(glyphs::Style::Xbox),
                 sub_page: false,
+                side: None,
+                sides: None,
             };
             let mut volume = 0.75_f32;
             let size = egui::vec2(1280.0, 800.0);

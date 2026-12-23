@@ -421,6 +421,31 @@ public class GameRecoveryTest {
         }
     }
 
+    /** The PC answered, so nothing is wrong with the connection: a heading of its own, and no network test. */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void anotherAccountAtThePcReadsAsWhatHappenedNotAsAFault() {
+        for (boolean exhausted : new boolean[] {true, false}) {
+            Game game = recoveryGame();
+            game.conn = new MuteConnection() {
+                @Override public int getStartupFailureMessage() { return R.string.startup_other_account; }
+            };
+            try {
+                game.streamRecovery.showStartupFailure(game.getString(R.string.startup_other_account), false, exhausted);
+                android.app.Dialog dialog = game.streamMenu;
+                assertEquals(game.getString(R.string.startup_other_account_title),
+                        dialog.<android.widget.TextView>findViewById(R.id.conn_error_title).getText().toString());
+                assertEquals(android.view.View.VISIBLE, dialog.findViewById(R.id.conn_retry).getVisibility());
+                assertEquals(game.getString(R.string.pair_try_again),
+                        dialog.<android.widget.TextView>findViewById(R.id.conn_retry).getText().toString());
+                assertEquals(android.view.View.GONE, dialog.findViewById(R.id.conn_test).getVisibility());
+                assertEquals(android.view.View.GONE, dialog.findViewById(R.id.conn_settings).getVisibility());
+            } finally {
+                cleanupRecovery(game);
+            }
+        }
+    }
+
     /** A router may forward another port to the PC, whose stream still uses the ports beside its own. */
     @Test
     @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
@@ -510,6 +535,54 @@ public class GameRecoveryTest {
                 cleanupRecovery(returned);
             }
         }
+    }
+
+    /**
+     * The PC moved to another Windows session, which ended the game: every attempt may start it again until one
+     * shows video. After that the leave is used up: Home and back, another drop or an output change only resumes.
+     */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aSessionSwitchMayStartTheGameAgainOnlyUntilTheStreamIsBack() throws Exception {
+        Game dropped = establishedGame();
+        ReflectionHelpers.setField(dropped, "conn", new MuteConnection());
+        Game early = establishedGame();
+        ReflectionHelpers.setField(ReflectionHelpers.getField(early, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
+        Game back = establishedGame();
+        try {
+            dropped.connectionTerminated(MoonBridge.CLIENT_ERROR_SESSION_SWITCH);
+            startStream(early, awaitRecoveryLaunch(dropped, 1));
+            assertFalse("the reconnect may start the game", early.streamRecovery.isResumeOnlyStream());
+
+            assertTrue(early.streamRecovery.tryAutomaticRecovery(false));
+            startStream(back, awaitRecoveryLaunch(early, 5));
+            assertFalse("so may the next attempt when no video came", back.streamRecovery.isResumeOnlyStream());
+
+            assertTrue("an output change", resumesOnly(back.streamRecovery, true));
+            Game returned = leaveAndReturn(back, 5000);
+            try {
+                assertTrue("Home and back", returned.streamRecovery.isResumeOnlyStream());
+                assertTrue(returned.streamRecovery.tryAutomaticRecovery(false));
+                Game later = Robolectric.buildActivity(Game.class).get();
+                startStream(later, awaitRecoveryLaunch(returned, 5));
+                assertTrue("a later drop", later.streamRecovery.isResumeOnlyStream());
+            } finally {
+                cleanupRecovery(returned);
+            }
+        } finally {
+            cleanupRecovery(dropped);
+            cleanupRecovery(early);
+            cleanupRecovery(back);
+        }
+    }
+
+    /** Whether the stream that {@code recovery}'s own reconnect starts may only resume. */
+    private static boolean resumesOnly(GameRecovery recovery, boolean outputChange) {
+        Intent retry = ReflectionHelpers.callInstanceMethod(recovery, "createReconnectIntent",
+                ReflectionHelpers.ClassParameter.from(boolean.class, outputChange));
+        Game next = Robolectric.buildActivity(Game.class).get();
+        next.setIntent(retry);
+        return next.streamRecovery.isResumeOnlyStream();
     }
 
     @Test
@@ -738,6 +811,8 @@ public class GameRecoveryTest {
         assertTrue(Game.terminationDescription(-1).startsWith("-1 ("));
         assertTrue(Game.terminationDescription(0x80030042).contains("reported by the PC"));
         assertTrue(Game.terminationDescription(MoonBridge.CLIENT_ERROR_VULKAN_RENDERER).contains("Vulkan"));
+        assertEquals("-111 (the PC switched to another Windows session)",
+                Game.terminationDescription(MoonBridge.CLIENT_ERROR_SESSION_SWITCH));
     }
 
     @Test

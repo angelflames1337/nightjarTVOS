@@ -84,6 +84,21 @@ public class LatencyBenchmarkActivityTest {
         }
     }
 
+    /** The results stand over the actions and take keys to scroll them: Android started a remote there, a long way from Share. */
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test public void sharingStartsOnShareNotOnTheResults() {
+        try (ActivityController<LatencyBenchmarkActivity> controller =
+                     Robolectric.buildActivity(LatencyBenchmarkActivity.class).setup()) {
+            controller.get().findViewById(R.id.benchmark_share).performClick();
+            android.app.Dialog dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            com.limelight.ui.TvScreensPreviewTest.leaveTouchMode(dialog.getWindow());
+            View share = dialog.findViewById(R.id.device_results_share);
+            assertSame(share, dialog.getWindow().getDecorView().findFocus());
+            assertNull("and shows it", com.limelight.ui.TvAudit.ringProblem(dialog.getWindow(), share, share));
+        }
+    }
+
     @Test public void exportAddsLatencyResultsOnlyAfterATestRan() {
         try (ActivityController<LatencyBenchmarkActivity> controller =
                      Robolectric.buildActivity(LatencyBenchmarkActivity.class).setup()) {

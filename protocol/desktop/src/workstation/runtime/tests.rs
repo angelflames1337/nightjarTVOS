@@ -1,14 +1,17 @@
 //! Unit tests for the desktop workstation runtime (`workstation::runtime`).
 
 use super::*;
-use crate::workstation::windows::test_backend::FakeWindowBackend;
+use crate::workstation::windows::test_backend::{FakeWindowBackend, picture};
 use nightjar_core::work_clipboard::Item;
 use nightjar_core::work_connection::{ServerTransport, loopback::LoopbackWorkServer};
+use nightjar_core::work_input::Event as WireInputEvent;
 use nightjar_desktop_media::workstation::audio::WORK_PLAYBACK_BLOCK_SAMPLES;
 use nightjar_policy::workstation::windows::{Incarnation, Rect, Surface, SurfaceKind, WindowId};
 use sdl3_sys::everything::*;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+mod typing;
 
 /// Static RSA-2048 host identity fixture (avoids per-test key generation).
 fn test_server_identity() -> ClientIdentity {
@@ -175,6 +178,17 @@ fn server_accept_video_bind_only(
         "expected RWBN video bind (kind 5/6), got {:?}",
         raw.get(..6)
     );
+    answer_video_bind(transport, token, generation, id, tracks)
+}
+
+/// The PC's yes to the request for its windows that it has just received.
+fn answer_video_bind(
+    transport: &mut ServerTransport,
+    token: &str,
+    generation: u64,
+    id: [u8; 16],
+    tracks: &[Track],
+) -> Vec<[u8; 16]> {
     let mut keys = Vec::new();
     transport
         .respond(|srv, req_raw, send| -> Result<(), WireError> {
@@ -199,9 +213,19 @@ fn server_accept_video_bind(
     id: [u8; 16],
     tracks: &[Track],
 ) -> Vec<[u8; 16]> {
+    let keys = server_accept_video_bind_only(transport, token, generation, id, tracks);
+    send_first_pictures(transport, generation, tracks, &keys);
+    keys
+}
+
+fn send_first_pictures(
+    transport: &mut ServerTransport,
+    generation: u64,
+    tracks: &[Track],
+    keys: &[[u8; 16]],
+) {
     const HEVC_IDR: &[u8] =
         include_bytes!("../../../../desktop-media/tests/fixtures/hevc-420-8.bin");
-    let keys = server_accept_video_bind_only(transport, token, generation, id, tracks);
     for (track, key) in tracks.iter().zip(keys.iter()) {
         for rec in test_aes_gcm::build_rwvd_idr_records(
             generation,
@@ -214,7 +238,6 @@ fn server_accept_video_bind(
             transport.send(&rec).expect("send initial RWVD IDR");
         }
     }
-    keys
 }
 
 /// File 501 of the PC's share 7, as its folder lists it.
@@ -1210,7 +1233,7 @@ fn webauthn_handoff_and_focus_loss_abort_ceremony_immediately() {
 #[test]
 fn loopback_wheel_pen_capability_gating_and_focus_loss_pen_lift() {
     use nightjar_core::work_input::{
-        Event as WireInputEvent, PEN_BUTTON_TIP, PEN_FLAG_IN_RANGE, PEN_MAX_PRESSURE, PEN_MAX_TILT,
+        PEN_BUTTON_TIP, PEN_FLAG_IN_RANGE, PEN_MAX_PRESSURE, PEN_MAX_TILT,
     };
     use std::time::Duration;
 
@@ -1387,8 +1410,6 @@ fn loopback_wheel_pen_capability_gating_and_focus_loss_pen_lift() {
 
 #[test]
 fn loopback_multi_window_a_to_b_focus_switch_rebinds_input() {
-    use std::time::Duration;
-
     let (server, ticket, record, client_id) = loopback_pc();
     let token = ticket.attachment_token.clone();
     let generation = ticket.generation;
@@ -1429,27 +1450,542 @@ fn loopback_multi_window_a_to_b_focus_switch_rebinds_input() {
     let app_b = sample_surface(102, SurfaceKind::Application, None);
     runtime.switch_presentation(PresentationMode::AppWindows);
     assert_eq!(runtime.windows().surface_count(), 2);
+    // The second one opens with its first picture.
+    assert!(
+        runtime
+            .windows
+            .upload_decoded_frame(app_b.key, &picture(app_b.key))
+    );
 
     // Multi-track video install does not guess focus for 2+ windows; the
     // platform's focus gesture selects window A first.
     runtime.handle_window_focus(app_a.key);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && runtime.input_surface() != Some(app_a.key) {
-        let _ = runtime.poll_channels();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    poll_while(&mut runtime, &mut sink, |rt| rt.input_surface().is_none());
     assert_eq!(runtime.input_surface(), Some(app_a.key));
 
     // Switch focus A -> B: retires A's input route and binds B's live input route!
     runtime.handle_window_focus(app_b.key);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && runtime.input_surface() != Some(app_b.key) {
-        let _ = runtime.poll_channels();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    poll_while(&mut runtime, &mut sink, |rt| {
+        rt.input_surface() != Some(app_b.key)
+    });
     assert_eq!(runtime.input_surface(), Some(app_b.key));
 
     server_thread.join().unwrap();
+}
+
+fn window_key(window: u64, list: u64) -> SurfaceKey {
+    SurfaceKey::new(WindowId::new(window), Incarnation::new(list))
+}
+
+/// These windows as the PC's `list`th list has them.
+fn tracks_of(windows: &[u64], list: u64) -> Vec<Track> {
+    windows
+        .iter()
+        .map(|&window| Track {
+            incarnation: list,
+            ..sample_video_track(window, 1280, 720)
+        })
+        .collect()
+}
+
+fn had_a_picture(rt: &WorkSessionRuntime<FakeWindowBackend>, surface: SurfaceKey) -> bool {
+    rt.windows()
+        .descriptor(surface)
+        .is_some_and(|window| window.presented_revision.is_some())
+}
+
+/// The window here gets a picture of the window as the newest list has it.
+#[track_caller]
+fn draw(rt: &mut WorkSessionRuntime<FakeWindowBackend>, surface: SurfaceKey) {
+    let mut frame = picture(surface);
+    let bounds = rt.windows().descriptor(surface).unwrap().bounds;
+    (frame.window.width, frame.window.height) = (bounds.width, bounds.height);
+    assert!(rt.windows.upload_decoded_frame(surface, &frame));
+}
+
+/// A tenth of a second in which the app could ask for something. On a slow PC a nap of 5 ms can take
+/// many times as long.
+fn poll_a_while(rt: &mut WorkSessionRuntime<FakeWindowBackend>, sink: &mut NoopVideoSink) {
+    let over = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < over {
+        let _ = rt.poll_channels_or_teardown(sink);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn is_input_bind(raw: &[u8]) -> bool {
+    raw.starts_with(b"RWBN") && raw.get(5) == Some(&4)
+}
+
+/// Waits until Nightjar asks for a keyboard, answers, and says for which window that was.
+fn answer_input_bind(
+    transport: &mut ServerTransport,
+    token: &str,
+    generation: u64,
+    route: Option<[u8; 16]>,
+) -> SurfaceKey {
+    let raw = transport.receive().unwrap();
+    assert!(is_input_bind(&raw), "asked for {:?}", raw.get(5));
+    let _ = transport.respond(|srv, raw, send| -> Result<(), WireError> {
+        let bind = srv.receive(token, generation, raw)?;
+        let (_, reply) = bind.input(route.ok_or(WireError::Denied)?)?;
+        send_reply(send, &reply)
+    });
+    let number = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+    window_key(number(40), number(48))
+}
+
+/// The PC refuses while a program is busy or the window just comes to its front. With 8.1.0 and
+/// older that ends the window's picture too, and it comes back with the next list.
+#[test]
+fn a_keyboard_refused_once_comes_by_itself() {
+    for picture_ends in [false, true] {
+        let (server, ticket, record, client_id) = loopback_pc();
+        let token = ticket.attachment_token.clone();
+        let generation = ticket.generation;
+        let lists = 1 + u64::from(picture_ends);
+        let host = std::thread::spawn(move || {
+            let mut transport = accept(server, &token, generation);
+            for list in 1..=lists {
+                let id = [0xb0 + list as u8; 16];
+                let tracks = tracks_of(&[10, 20], list);
+                server_accept_video_bind(&mut transport, &token, generation, id, &tracks);
+                if list == 1 {
+                    let asked = answer_input_bind(&mut transport, &token, generation, None);
+                    assert_eq!(asked, window_key(20, 1));
+                }
+            }
+            let id = Some([0xb5; 16]);
+            let asked = answer_input_bind(&mut transport, &token, generation, id);
+            assert_eq!(asked, window_key(20, lists));
+            assert!(!transport.receive().unwrap().starts_with(b"RWBN"), "a key");
+            while transport.receive().is_ok() {}
+        });
+
+        let mut rt = connect(ticket, &record, &client_id).unwrap();
+        let mut sink = NoopVideoSink::default();
+        drain_video_bind(&mut rt, &mut sink);
+        let window = window_key(20, 1);
+        assert!(rt.windows.upload_decoded_frame(window, &picture(window)));
+        rt.handle_window_focus(window);
+        poll_while(&mut rt, &mut sink, |rt| rt.input_blocked_surface.is_none());
+        assert_eq!(rt.input_surface(), None, "refused");
+        if picture_ends {
+            // The one more try is due before the next list.
+            assert!(rt.layout_renewal.ask(Instant::now()));
+            rt.note_ended_window(window, Instant::now());
+        }
+        poll_while(&mut rt, &mut sink, |rt| !rt.has_input_route());
+        assert_eq!(rt.input_surface(), Some(window_key(20, lists)), "no click");
+        let _ = rt.handle_sdl_key(SDL_SCANCODE_A, SDL_KMOD_NONE, true, false, &mut sink);
+        assert_eq!(rt.controller().held_inputs().len(), 1);
+        drop(rt);
+        host.join().unwrap();
+    }
+}
+
+/// A program opens another window. The PC has it in front already, so nobody may ask for the
+/// keyboard of the one before: the PC would bring that one to its front, and a window that closes
+/// when it loses the focus would be gone before it shows here.
+#[test]
+fn nobody_asks_for_the_window_before_while_a_new_one_opens() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        for (list, windows) in [(1, &[10, 20][..]), (2, &[10, 20, 30])] {
+            let id = [0xc0 + list as u8; 16];
+            let tracks = tracks_of(windows, list);
+            server_accept_video_bind(&mut transport, &token, generation, id, &tracks);
+            let id = Some([0xc5 + list as u8; 16]);
+            let asked = answer_input_bind(&mut transport, &token, generation, id);
+            assert_eq!(asked, window_key(10 + 10 * list, list));
+            if list == 1 {
+                assert!(transport.receive().unwrap().starts_with(b"RWST"));
+            }
+        }
+        while transport.receive().is_ok() {}
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = NoopVideoSink::default();
+    drain_video_bind(&mut rt, &mut sink);
+    let window = window_key(20, 1);
+    assert!(rt.windows.upload_decoded_frame(window, &picture(window)));
+    rt.handle_window_focus(window);
+    poll_while(&mut rt, &mut sink, |rt| !rt.has_input_route());
+    assert_eq!(rt.input_surface(), Some(window));
+
+    rt.request_video_renegotiation();
+    let new = window_key(30, 2);
+    poll_while(&mut rt, &mut sink, |rt| !had_a_picture(rt, new));
+    poll_a_while(&mut rt, &mut sink);
+    assert!(rt.windows().waits_for_a_new_window());
+    assert!(rt.windows.upload_decoded_frame(new, &picture(new)));
+    // It is open, and the system needs a moment to give it the focus.
+    poll_a_while(&mut rt, &mut sink);
+    assert!(!rt.windows().waits_for_a_new_window());
+    assert_eq!(rt.input_surface(), None);
+    rt.handle_window_focus(new);
+    poll_while(&mut rt, &mut sink, |rt| !rt.has_input_route());
+    assert_eq!(rt.input_surface(), Some(new));
+    drop(rt);
+    host.join().unwrap();
+}
+
+/// Every refusal can end the pictures too. With each list after it the window asked again.
+#[test]
+fn a_keyboard_refused_twice_waits_for_a_click_through_the_next_lists() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let clicked = std::sync::Arc::new(AtomicBool::new(false));
+    let refused = std::sync::Arc::new(AtomicU32::new(0));
+    let (there, refuses) = (clicked.clone(), refused.clone());
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        for list in 1..=4 {
+            let id = [0x60 + list as u8; 16];
+            let tracks = tracks_of(&[10, 20], list);
+            server_accept_video_bind(&mut transport, &token, generation, id, &tracks);
+            if list <= 2 {
+                answer_input_bind(&mut transport, &token, generation, None);
+                refuses.fetch_add(1, SeqCst);
+            }
+        }
+        assert!(is_input_bind(&transport.receive().unwrap()));
+        assert!(there.load(SeqCst), "asked without a click");
+        accept_input(&mut transport, &token, generation, [0x65; 16]).unwrap();
+        while transport.receive().is_ok() {}
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = NoopVideoSink::default();
+    drain_video_bind(&mut rt, &mut sink);
+    let window = window_key(20, 1);
+    draw(&mut rt, window);
+    rt.handle_window_focus(window);
+    poll_while(&mut rt, &mut sink, |rt| rt.input_blocked_surface.is_none());
+    assert_eq!(rt.input_blocked_surface, Some(window), "refused");
+    for list in 2..=4 {
+        let window = window_key(20, list);
+        rt.request_video_renegotiation();
+        poll_while(&mut rt, &mut sink, |rt| {
+            !had_a_picture(rt, window)
+                || refused.load(SeqCst) < 2
+                || rt.input_blocked_surface != Some(window)
+        });
+        poll_a_while(&mut rt, &mut sink);
+        assert!(had_a_picture(&rt, window));
+        assert_eq!(rt.input_blocked_surface, Some(window));
+        let _ = rt.handle_sdl_key(SDL_SCANCODE_A, SDL_KMOD_NONE, true, false, &mut sink);
+        let told = rt.lost_input(Instant::now());
+        assert_eq!(told, Some(LostInput::UntilClick));
+        assert_eq!(rt.controller().focused(), Some(window), "still in use");
+        assert_eq!(rt.input_surface(), None);
+    }
+
+    clicked.store(true, SeqCst);
+    rt.handle_sdl_pointer(window_key(20, 4), 10.0, 10.0, PointerAction::Down(1));
+    poll_while(&mut rt, &mut sink, |rt| rt.input_surface().is_none());
+    assert_eq!(rt.input_surface(), Some(window_key(20, 4)));
+    drop(rt);
+    host.join().unwrap();
+}
+
+/// The PC stops the keyboard of a window whose picture ends, as when a dialog opens over it. It says
+/// first that the picture ended. Beside another window Nightjar then asks for the next list at once,
+/// and the PC's stop comes too late.
+#[test]
+fn a_keyboard_that_stopped_with_its_picture_goes_on_with_it_but_not_beside_a_new_window() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    for asked_first in [false, true] {
+        let (server, ticket, record, client_id) = loopback_pc();
+        let token = ticket.attachment_token.clone();
+        let generation = ticket.generation;
+        let asked = std::sync::Arc::new(AtomicBool::new(!asked_first));
+        let there = asked.clone();
+        let host = std::thread::spawn(move || {
+            let mut transport = accept(server, &token, generation);
+            let bind = |transport: &mut ServerTransport, id| {
+                assert!(is_input_bind(&transport.receive().unwrap()));
+                let mut keys = None;
+                transport
+                    .respond(|srv, raw, send| -> Result<(), WireError> {
+                        let (channel, reply) = srv.receive(&token, generation, raw)?.input(id)?;
+                        keys = Some(channel);
+                        send_reply(send, &reply)
+                    })
+                    .unwrap();
+                keys.unwrap()
+            };
+            let show = |transport: &mut ServerTransport, list, windows: &[u64]| {
+                let id = [0x70 + list as u8; 16];
+                let tracks = tracks_of(windows, list);
+                server_accept_video_bind(transport, &token, generation, id, &tracks);
+            };
+            show(&mut transport, 1, &[10, 20]);
+            let _ = bind(&mut transport, [0x75; 16]);
+            let route = transport.route(Service::Input).cloned().unwrap();
+            while !there.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            transport.stop(&route).unwrap();
+            if asked_first {
+                assert!(transport.receive().unwrap().starts_with(b"RWST"));
+            }
+            // The dialog, and the list without it. Nobody may ask for the keyboard in between.
+            show(&mut transport, 2, &[10, 20, 30]);
+            show(&mut transport, 3, &[10, 20]);
+            let mut keys = bind(&mut transport, [0x76; 16]);
+            assert!(keys.open(&transport.receive().unwrap()).is_ok(), "a key");
+            while transport.receive().is_ok() {}
+        });
+
+        let mut rt = connect(ticket, &record, &client_id).unwrap();
+        let mut sink = NoopVideoSink::default();
+        drain_video_bind(&mut rt, &mut sink);
+        let window = window_key(20, 1);
+        // The second one opens with its picture, and this sink draws none.
+        assert!(rt.windows.upload_decoded_frame(window, &picture(window)));
+        poll_a_while(&mut rt, &mut sink);
+        assert!(!rt.windows().waits_for_a_new_window());
+        rt.handle_window_focus(window);
+        poll_while(&mut rt, &mut sink, |rt| !rt.has_input_route());
+        assert!(rt.has_input_route());
+        if asked_first {
+            rt.note_ended_window(window, Instant::now());
+            poll_while(&mut rt, &mut sink, |rt| !rt.pending_video_negotiation());
+            assert!(rt.pending_video_negotiation() && !rt.has_input_route());
+            asked.store(true, SeqCst);
+        } else {
+            poll_while(&mut rt, &mut sink, |rt| rt.has_input_route());
+            assert!(!rt.has_input_route() && rt.input_blocked_surface == Some(window));
+            rt.request_video_renegotiation();
+        }
+
+        let dialog = window_key(30, 2);
+        poll_while(&mut rt, &mut sink, |rt| !had_a_picture(rt, dialog));
+        poll_a_while(&mut rt, &mut sink);
+        assert!(rt.windows().waits_for_a_new_window());
+        assert_eq!(rt.input_surface(), None);
+
+        // The dialog is closed before it showed: the window behind it never lost the focus here.
+        rt.request_video_renegotiation();
+        let window = window_key(20, 3);
+        poll_while(&mut rt, &mut sink, |rt| {
+            rt.input_surface() != Some(window) || !had_a_picture(rt, window)
+        });
+        assert_eq!(rt.input_surface(), Some(window), "without a click");
+        let _ = rt.handle_sdl_key(SDL_SCANCODE_A, SDL_KMOD_NONE, true, false, &mut sink);
+        assert_eq!(rt.controller().held_inputs().len(), 1);
+        drop(rt);
+        host.join().unwrap();
+    }
+}
+
+/// Nightjar blackens Work's windows while the person is in another program.
+#[test]
+fn a_new_window_does_not_open_black_while_work_is_paused() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        for list in 1..=2 {
+            let id = [0x90 + list as u8; 16];
+            let tracks = tracks_of(&[10, 20], list);
+            server_accept_video_bind(&mut transport, &token, generation, id, &tracks);
+        }
+        while transport.receive().is_ok() {}
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = NoopVideoSink::default();
+    drain_video_bind(&mut rt, &mut sink);
+    let draw = |rt: &mut WorkSessionRuntime<FakeWindowBackend>, list| {
+        let window = window_key(20, list);
+        assert!(rt.windows.upload_decoded_frame(window, &picture(window)));
+    };
+    draw(&mut rt, 1);
+    let _ = rt.handle_focus_loss(&mut sink);
+    // Longer than a new window waits for its first picture.
+    let paused = Instant::now();
+    while paused.elapsed() < Duration::from_millis(2100) {
+        poll_a_while(&mut rt, &mut sink);
+    }
+    assert!(rt.windows().waits_for_a_new_window(), "opened black");
+
+    rt.handle_window_focus(window_key(10, 1));
+    poll_while(&mut rt, &mut sink, |rt| {
+        !had_a_picture(rt, window_key(20, 2))
+    });
+    assert!(rt.windows().waits_for_a_new_window());
+    draw(&mut rt, 2);
+    poll_while(&mut rt, &mut sink, |rt| {
+        rt.windows().waits_for_a_new_window()
+    });
+    assert!(!rt.windows().waits_for_a_new_window());
+    drop(rt);
+    host.join().unwrap();
+}
+
+/// Work goes on with a click into one of its windows, so a pause must never be without one. But
+/// the person is in another program, and that one keeps the keyboard.
+#[test]
+fn a_new_window_opens_quietly_during_a_pause_when_it_is_the_only_one_left() {
+    // It waited hidden beside the other one, or it is there for the first time.
+    for (before, left) in [(&[10, 20][..], 20), (&[10], 30)] {
+        let (server, ticket, record, client_id) = loopback_pc();
+        let token = ticket.attachment_token.clone();
+        let generation = ticket.generation;
+        // The only window gets the PC's keyboard with its first picture, and lets go of it before
+        // the next list.
+        let alone = before.len() == 1;
+        let host = std::thread::spawn(move || {
+            let mut transport = accept(server, &token, generation);
+            for (list, windows) in [(1, before), (2, &[left])] {
+                let id = [0xa0 + list as u8; 16];
+                let tracks = tracks_of(windows, list);
+                server_accept_video_bind(&mut transport, &token, generation, id, &tracks);
+                if alone && list == 1 {
+                    assert!(is_input_bind(&transport.receive().unwrap()));
+                    accept_input(&mut transport, &token, generation, [0xa5; 16]).unwrap();
+                    assert!(transport.receive().unwrap().starts_with(b"RWST"));
+                }
+            }
+            // From here on Work is paused, and Nightjar asks for nothing.
+            while let Ok(raw) = transport.receive() {
+                assert!(!raw.starts_with(b"RWBN"), "asked for {:?}", raw.get(5));
+            }
+        });
+
+        let mut rt = connect(ticket, &record, &client_id).unwrap();
+        let mut sink = NoopVideoSink::default();
+        drain_video_bind(&mut rt, &mut sink);
+        assert_eq!(rt.windows().waits_for_a_new_window(), !alone);
+        poll_while(&mut rt, &mut sink, |rt| alone && !rt.has_input_route());
+        assert_eq!(rt.has_input_route(), alone);
+        rt.request_video_renegotiation();
+        let _ = rt.handle_focus_loss(&mut sink);
+        let left = window_key(left, 2);
+        poll_while(&mut rt, &mut sink, |rt| {
+            rt.windows().surface_keys() != [left] || rt.windows().waits_for_a_new_window()
+        });
+        assert_eq!(rt.windows().surface_keys(), [left]);
+        assert!(!rt.windows().waits_for_a_new_window(), "no window to click");
+        let handle = rt.windows().handle_for(left).unwrap();
+        let screen = rt.windows().backend();
+        assert_eq!(screen.opened_in_a_pause, [handle]);
+        assert_eq!(
+            screen.windows[&handle].focus_count, 0,
+            "pulled to the front"
+        );
+        assert!(rt.is_soft_suspended());
+        drop(rt);
+        host.join().unwrap();
+    }
+}
+
+/// Its first picture got lost while it was still hidden. It counts as in view all the same, or
+/// nobody would ask for another picture before it opens black.
+#[test]
+fn a_new_window_that_lost_its_first_picture_gets_another_one_before_it_opens() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        for list in 1..=2 {
+            let id = [0x80 + list as u8; 16];
+            let tracks = tracks_of(&[10, 20], list);
+            server_accept_video_bind(&mut transport, &token, generation, id, &tracks);
+        }
+        while transport.receive().is_ok() {}
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = NoopVideoSink::default();
+    drain_video_bind(&mut rt, &mut sink);
+    assert!(rt.windows().waits_for_a_new_window());
+    let later = Instant::now() + Duration::from_secs(60);
+    assert!(rt.windows_go_on(later));
+    rt.note_lost_picture(window_key(20, 1));
+    assert!(!rt.windows_go_on(later), "the note about it would go");
+    poll_while(&mut rt, &mut sink, |rt| {
+        !had_a_picture(rt, window_key(20, 2))
+    });
+    assert!(had_a_picture(&rt, window_key(20, 2)));
+    assert!(rt.windows().waits_for_a_new_window(), "asked too late");
+    drop(rt);
+    host.join().unwrap();
+}
+
+/// Every list of the PC gives its windows a new incarnation. A PC with 8.1.0 or older gives them new
+/// numbers too, so its windows can't be told from others.
+#[test]
+fn the_window_in_use_keeps_the_input_when_another_one_opens() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        let lists: [&[u64]; 3] = [&[10, 20], &[10, 20, 30], &[110, 120, 130]];
+        for (list, windows) in (1..).zip(lists) {
+            let id = [0x40 + list as u8; 16];
+            let tracks = tracks_of(windows, list);
+            server_accept_video_bind(&mut transport, &token, generation, id, &tracks);
+            if list < 3 {
+                assert!(is_input_bind(&transport.receive().unwrap()));
+                accept_input(&mut transport, &token, generation, [0x50 + list as u8; 16]).unwrap();
+                assert!(transport.receive().unwrap().starts_with(b"RWST"));
+            }
+        }
+        while let Ok(raw) = transport.receive() {
+            assert!(!is_input_bind(&raw), "input for a window nobody chose");
+        }
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = NoopVideoSink::default();
+    let (key, shows) = (window_key, had_a_picture);
+    drain_video_bind(&mut rt, &mut sink);
+    assert_eq!(rt.controller().focused(), None, "a choice of the person");
+    rt.handle_window_focus(key(20, 1));
+    poll_while(&mut rt, &mut sink, |rt| rt.input_surface().is_none());
+    assert_eq!(rt.input_surface(), Some(key(20, 1)));
+    let open = [10, 20].map(|window| rt.windows().handle_for(key(window, 1)));
+
+    rt.request_video_renegotiation();
+    poll_while(&mut rt, &mut sink, |rt| !shows(rt, key(30, 2)));
+    // It opens here without taking the focus.
+    let new = key(30, 2);
+    assert!(rt.windows.upload_decoded_frame(new, &picture(new)));
+    poll_while(&mut rt, &mut sink, |rt| {
+        rt.input_surface() != Some(key(20, 2))
+    });
+    assert_eq!(rt.input_surface(), Some(key(20, 2)), "without a gesture");
+    assert!(shows(&rt, key(30, 2)));
+    assert_eq!(
+        [10, 20].map(|window| rt.windows().handle_for(key(window, 2))),
+        open
+    );
+
+    rt.request_video_renegotiation();
+    poll_while(&mut rt, &mut sink, |rt| !shows(rt, key(120, 3)));
+    poll_a_while(&mut rt, &mut sink);
+    assert!([110, 120, 130].into_iter().all(|w| shows(&rt, key(w, 3))));
+    assert_eq!(rt.windows().surface_count(), 3);
+    assert_eq!(
+        (rt.controller().focused(), rt.input_surface()),
+        (None, None)
+    );
+    drop(rt);
+    host.join().unwrap();
 }
 
 #[test]
@@ -1548,7 +2084,7 @@ fn host_stopped_input_waits_for_explicit_refocus_and_never_loops_on_presented_fr
         rt.controller().held_inputs().is_empty(),
         "host stop must release held input without replay"
     );
-    assert!(rt.media_input().is_released_locally());
+    assert_eq!(rt.input_blocked_surface, Some(surface));
 
     // Every real presented frame re-enters reconcile_channels; none may rebind.
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1608,13 +2144,10 @@ fn host_refused_input_bind_blocks_presented_frame_retries_until_pointer_gesture(
         let mut transport = accept(server, &token, generation);
         let keys = accept_desktop(&mut transport, &token, generation, 0x51);
 
-        // Refuse the first input bind.
-        let raw = transport.receive().expect("initial input bind");
-        assert!(raw.starts_with(b"RWBN") && raw.get(5) == Some(&4));
-        let _ = transport.respond(|srv, raw, _send| -> Result<(), WireError> {
-            let _ = srv.receive(&token, generation, raw)?;
-            Err(WireError::Denied)
-        });
+        // Refuse the first input bind, and the one more try.
+        for _ in 0..2 {
+            answer_input_bind(&mut transport, &token, generation, None);
+        }
         for frame_num in 2..=5 {
             for rec in test_aes_gcm::build_rwvd_idr_records(
                 generation, 10, 1, &keys[0], frame_num, HEVC_IDR,
@@ -1636,10 +2169,19 @@ fn host_refused_input_bind_blocks_presented_frame_retries_until_pointer_gesture(
         // An explicit pointer gesture retries and succeeds.
         let raw = transport.receive().expect("pointer retry input bind");
         assert!(raw.starts_with(b"RWBN") && raw.get(5) == Some(&4));
-        accept_input(&mut transport, &token, generation, [0x52; 16])
+        let mut input = None;
+        transport
+            .respond(|srv, raw, send| -> Result<(), WireError> {
+                let (channel, reply) = srv.receive(&token, generation, raw)?.input([0x52; 16])?;
+                input = Some(channel);
+                send_reply(send, &reply)
+            })
             .expect("accept pointer retry input bind");
 
-        // The retry gesture itself must not be replayed as an input record.
+        // The click reaches the window too, once: letters typed after it are meant for its place.
+        let click = transport.receive().expect("the click");
+        let (_, event) = input.unwrap().open(&click).expect("the click");
+        assert!(matches!(event, WireInputEvent::Button { down: true, .. }));
         post_check_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         match transport.receive_if_ready() {
             Ok(None) => {}
@@ -1653,24 +2195,21 @@ fn host_refused_input_bind_blocks_presented_frame_retries_until_pointer_gesture(
 
     let mut rt = connect(ticket, &record, &client_id).unwrap();
     let mut sink = NoopVideoSink::default();
-    let mut saw_refused = false;
+    let mut refusals = 0;
     let deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && refusals < 2 {
         match rt.poll_channels_or_teardown(&mut sink) {
-            Ok(Some(ChannelEvent::Refused(Service::Input))) => {
-                saw_refused = true;
-                break;
-            }
+            Ok(Some(ChannelEvent::Refused(Service::Input))) => refusals += 1,
             _ => std::thread::sleep(Duration::from_millis(5)),
         }
     }
     refused_rx.recv_timeout(Duration::from_secs(1)).ok();
-    assert!(saw_refused, "client must observe input bind refusal");
+    assert_eq!(refusals, 2, "client must observe both refusals");
     assert!(!rt.has_input_route());
     assert!(rt.desired.input.is_none());
-    assert!(rt.media_input().is_released_locally());
 
     let surface = rt.windows().surface_keys()[0];
+    assert_eq!(rt.input_blocked_surface, Some(surface));
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline
         && rt
@@ -1699,7 +2238,7 @@ fn host_refused_input_bind_blocks_presented_frame_retries_until_pointer_gesture(
     rt.handle_sdl_pointer(surface, 100.0, 100.0, PointerAction::Down(1));
     poll_while(&mut rt, &mut sink, |rt| !rt.has_input_route());
     assert_eq!(rt.input_surface(), Some(surface));
-    assert!(rt.controller().held_inputs().is_empty());
+    assert_eq!(rt.controller().held_inputs().len(), 1, "the button");
     post_check_tx.send(()).unwrap();
     post_check_ok_rx
         .recv_timeout(Duration::from_secs(3))
@@ -5234,6 +5773,233 @@ fn a_refused_picture_requests_a_keyframe_at_most_once_a_second_and_only_for_a_vi
     assert!(requests[1] - requests[0] >= Duration::from_millis(900));
 }
 
+/// nightjar #443: Nightjar gave up for good after an answer it couldn't use.
+#[test]
+fn an_answer_of_no_use_is_asked_for_again_with_a_new_number() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    // Like a real PC, this one refuses a number it has already agreed to.
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        let mut agreed = 0;
+        while let Ok(raw) = transport.receive() {
+            if !raw.starts_with(b"RWBN") {
+                continue;
+            }
+            let number = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+            let video = matches!(raw.get(5), Some(5 | 6));
+            assert!(!video || number > agreed, "{number} after {agreed}");
+            let _ = transport.respond(|srv, req_raw, send| -> Result<(), WireError> {
+                let verified = srv.receive(&token, generation, req_raw)?;
+                if !video {
+                    return Err(WireError::Denied);
+                }
+                agreed = number;
+                let track = sample_video_track(10, 1280, 720);
+                let (_, reply) = verified.video([0xD2; 16], &[track], &[], None)?;
+                send_reply(send, &reply)
+            });
+        }
+        agreed
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = NoopVideoSink::default();
+    for number in 1..=3 {
+        assert_eq!(rt.last_video_request, number);
+        // Another layout comes first, so the PC's answer belongs to nothing any more.
+        let surface = sample_surface(20, SurfaceKind::Application, None);
+        let layout = SurfaceSnapshot {
+            stamp: rt.stamp(),
+            revision: number,
+            surfaces: vec![surface],
+            focused: Some(surface.key),
+        };
+        rt.reconcile_snapshot(layout, &mut sink).unwrap();
+        poll_while(&mut rt, &mut sink, |rt| {
+            rt.last_video_request == number && rt.no_picture().is_none()
+        });
+    }
+    assert_eq!(rt.no_picture(), Some(NoPicture::UselessAnswer));
+    assert!(!rt.has_host_video_tracks());
+
+    poll_while(&mut rt, &mut sink, |rt| !rt.has_host_video_tracks());
+    assert!(rt.has_host_video_tracks(), "the next answer is of use");
+    assert_eq!(rt.no_picture(), None);
+    drop(rt);
+    assert_eq!(host.join().unwrap(), 4);
+}
+
+#[test]
+fn a_picture_that_never_comes_or_never_shows_is_named() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let (send_picture, picture_wanted) = std::sync::mpsc::channel::<()>();
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        let mut tracks = [sample_video_track(10, 1280, 720)];
+        let keys =
+            server_accept_video_bind_only(&mut transport, &token, generation, [0xD3; 16], &tracks);
+        picture_wanted.recv().unwrap();
+        let hevc: &[u8] = include_bytes!("../../../../desktop-media/tests/fixtures/hevc-420-8.bin");
+        for rec in test_aes_gcm::build_rwvd_idr_records(generation, 10, 1, &keys[0], 1, hevc) {
+            transport.send(&rec).unwrap();
+        }
+        // The lost picture is asked for again.
+        tracks[0].incarnation = 2;
+        server_accept_video_bind(&mut transport, &token, generation, [0xD4; 16], &tracks);
+        while transport.receive().is_ok() {}
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = RefusingSink {
+        inner: NoopVideoSink::default(),
+        refuse: 1,
+    };
+    poll_while(&mut rt, &mut sink, |rt| !rt.has_host_video_tracks());
+    let wait = |rt: &mut WorkSessionRuntime<_>, seconds| {
+        let now = Instant::now();
+        for second in 0..=seconds {
+            rt.note_overdue_picture(now + Duration::from_secs(second));
+        }
+        rt.no_picture()
+    };
+    assert_eq!(wait(&mut rt, 5), None, "it is still early");
+    assert_eq!(wait(&mut rt, 20), Some(NoPicture::NoneCame));
+
+    send_picture.send(()).unwrap();
+    poll_while(&mut rt, &mut sink, |rt| rt.lost_pictures.is_empty());
+    assert_eq!(wait(&mut rt, 20), Some(NoPicture::NotShown));
+
+    poll_while(&mut rt, &mut sink, |rt| rt.no_picture().is_some());
+    assert_eq!((rt.no_picture(), sink.inner.presented_count), (None, 1));
+    drop(rt);
+    host.join().unwrap();
+}
+
+/// The PC stops the old windows without a word when it refuses at the subscription itself.
+#[test]
+fn an_old_picture_counts_as_going_on_only_for_a_few_seconds() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        let track = sample_video_track(10, 1280, 720);
+        server_accept_video_bind(&mut transport, &token, generation, [0xD7; 16], &[track]);
+        while let Ok(raw) = transport.receive() {
+            if raw.starts_with(b"RWBN") {
+                let _ = transport.respond(|srv, req_raw, _| -> Result<(), WireError> {
+                    let _ = srv.receive(&token, generation, req_raw)?;
+                    Err(WireError::Denied)
+                });
+            }
+        }
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = NoopVideoSink::default();
+    poll_while(&mut rt, &mut sink, |rt| !rt.has_presented_frame());
+    assert!(rt.has_presented_frame());
+    assert!(!rt.old_layout_goes_on(Instant::now()), "nothing failed");
+
+    rt.request_video_renegotiation();
+    poll_while(&mut rt, &mut sink, |rt| rt.no_picture().is_none());
+    assert_eq!(rt.no_picture(), Some(NoPicture::Refused));
+    let now = Instant::now();
+    assert!(rt.old_layout_goes_on(now));
+    assert!(!rt.old_layout_goes_on(now + Duration::from_secs(5)));
+    drop(rt);
+    host.join().unwrap();
+}
+
+/// A program that had just opened stayed away: the PC refused once, and nobody asked again.
+#[test]
+fn a_refused_layout_is_asked_for_again_while_only_a_hidden_window_lost_a_picture() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        accept_desktop(&mut transport, &token, generation, 0xD8);
+        let mut layout = [10, 20].map(|window| sample_video_track(window, 1280, 720));
+        layout[0].incarnation = 2;
+        let mut asked = 0;
+        while let Ok(raw) = transport.receive() {
+            if !raw.starts_with(b"RWBN") {
+                continue;
+            }
+            let video = matches!(raw.get(5), Some(5 | 6));
+            asked += u32::from(video);
+            let _ = transport.respond(|srv, req_raw, send| -> Result<(), WireError> {
+                let verified = srv.receive(&token, generation, req_raw)?;
+                if !video || asked == 1 {
+                    return Err(WireError::Denied);
+                }
+                let (_, reply) = verified.video([0xD9; 16], &layout, &[], None)?;
+                send_reply(send, &reply)
+            });
+        }
+    });
+
+    let mut rt = connect(ticket, &record, &client_id).unwrap();
+    let mut sink = NoopVideoSink::default();
+    poll_while(&mut rt, &mut sink, |rt| !rt.has_presented_frame());
+    let minimized = rt.windows.surface_keys()[0];
+    rt.windows.set_local_minimized(minimized, true);
+    rt.note_lost_picture(minimized);
+    rt.request_video_renegotiation();
+    poll_while(&mut rt, &mut sink, |rt| rt.windows.surface_count() < 2);
+    assert_eq!(rt.windows.surface_count(), 2);
+    drop(rt);
+    host.join().unwrap();
+}
+
+/// Nobody told the person: without a window there was nothing to watch.
+#[test]
+fn a_window_that_cannot_open_here_is_named_until_one_does() {
+    let (server, ticket, record, client_id) = loopback_pc();
+    let token = ticket.attachment_token.clone();
+    let generation = ticket.generation;
+    let host = std::thread::spawn(move || {
+        let mut transport = accept(server, &token, generation);
+        for (id, incarnation) in [([0xD5; 16], 1), ([0xD6; 16], 2)] {
+            let mut track = sample_video_track(10, 1280, 720);
+            track.incarnation = incarnation;
+            server_accept_video_bind(&mut transport, &token, generation, id, &[track]);
+        }
+        while transport.receive().is_ok() {}
+    });
+
+    let mut backend = FakeWindowBackend::default();
+    backend.refuse = Some("out of windows".to_owned());
+    let mut rt =
+        WorkSessionRuntime::connect_from_ticket(1, ticket, &record, &client_id, backend).unwrap();
+    let mut sink = NoopVideoSink::default();
+    poll_while(&mut rt, &mut sink, |rt| !rt.has_host_video_tracks());
+    assert!(rt.windows.surface_keys().is_empty());
+    assert_eq!(rt.window_did_not_open.as_deref(), Some("out of windows"));
+    let wait = |rt: &mut WorkSessionRuntime<_>| {
+        let now = Instant::now();
+        for second in 0..20 {
+            rt.note_overdue_picture(now + Duration::from_secs(second));
+        }
+        rt.no_picture()
+    };
+    assert!(wait(&mut rt).is_some(), "a missing window shows nothing");
+
+    rt.windows.backend_mut().refuse = None;
+    rt.request_video_renegotiation();
+    poll_while(&mut rt, &mut sink, |rt| {
+        rt.windows.surface_keys().is_empty()
+    });
+    assert_eq!(rt.window_did_not_open, None);
+    drop(rt);
+    host.join().unwrap();
+}
+
 #[test]
 fn work_without_a_window_says_so_and_shows_the_next_one() {
     const HEVC_IDR: &[u8] =
@@ -5319,7 +6085,7 @@ fn work_without_a_window_says_so_and_shows_the_next_one() {
     while sink.presented_count < 2 && Instant::now() < deadline {
         rt.poll_channels_or_teardown(&mut sink)
             .unwrap_or_else(|_| panic!("the connection stays"));
-        notices.extend(rt.take_video_negotiation_notice());
+        notices.extend(rt.take_window_notice());
         if states.last() != Some(&rt.no_window_open()) {
             states.push(rt.no_window_open());
             assert_eq!(
@@ -5427,7 +6193,7 @@ fn a_window_the_host_stopped_is_asked_for_again_and_reported_if_it_keeps_failing
     let deadline = Instant::now() + Duration::from_secs(8);
     while sink.presented_count == 0 && Instant::now() < deadline {
         let _ = rt.poll_channels_or_teardown(&mut sink);
-        if let Some(notice) = rt.take_video_negotiation_notice() {
+        if let Some(notice) = rt.take_window_notice() {
             notices.push((rt.video_revision, notice));
         }
         std::thread::sleep(Duration::from_millis(5));

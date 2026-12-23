@@ -593,6 +593,8 @@ fn quick_suspend_round_trips() {
     assert_eq!(refused.state, SuspendState::Refused);
     // The stable names are the control message's (0x554B, `Reason::as_str`).
     assert_eq!(refused.reason, "anti_cheat_detected");
+    assert_eq!(refused.anti_cheat.as_deref(), Some("Easy Anti-Cheat"));
+    assert_eq!(status.anti_cheat, None);
     assert_eq!(feature::QUICK_SUSPEND, "session.quick_suspend");
 }
 
@@ -695,6 +697,14 @@ fn monitor_switch_round_trips_and_request_stays_strict() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn frame_generation_round_trips() {
+    use rubylight_native_api::frame_generation::{FrameGenerationState, FrameGenerationStatus};
+    let status: FrameGenerationStatus = round_trip("frame_generation");
+    assert_eq!(status.state, FrameGenerationState::On);
+    assert_eq!(feature::FRAME_GENERATION, "session.frame_generation");
 }
 
 #[test]

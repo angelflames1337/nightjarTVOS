@@ -84,7 +84,7 @@ public class GameLifecycleTest {
             field.getEditText().setText("0.1");
             dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick();
             assertTrue(dialog.isShowing());
-            assertEquals(activity.getString(com.limelight.R.string.stream_bitrate_invalid), field.getError().toString());
+            assertEquals(activity.getString(com.limelight.R.string.stream_bitrate_invalid, 2000), field.getError().toString());
         } finally {
             dialog.dismiss();
         }
@@ -883,6 +883,9 @@ public class GameLifecycleTest {
     @Test
     @Config(shadows = PcViewLifecycleTest.NoNativeMoonBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
     public void theDecoderBenchmarkWaitsForTheLastStream() {
+        // Another test's stream screen counts until the garbage collector takes it.
+        ReflectionHelpers.<java.util.Set<?>>getStaticField(
+                com.limelight.binding.video.DecoderBenchmark.class, "streams").clear();
         ActivityController<Game> replaced = openedStream(false);
         ActivityController<Game> successor = openedStream(false);
         assertTrue(com.limelight.binding.video.DecoderBenchmark.isStreamActive());

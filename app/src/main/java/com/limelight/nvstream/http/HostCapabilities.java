@@ -117,6 +117,8 @@ public final class HostCapabilities {
         WIFI_KEEP_AWAKE(0),
         PRIVACY_CURTAIN(0),
         MONITOR_SWITCH(0),
+        /** Native session.frame_generation: the PC has Lossless Scaling and takes the running game's choice. */
+        FRAME_GENERATION(0),
         DVR_DOWNLOAD(0),
         WORKSTATION_AGENT(0),
         GAME_UPDATES(0),
@@ -414,6 +416,11 @@ public final class HostCapabilities {
         } catch (Json.SyntaxException e) {
             return null;
         }
+    }
+
+    /** False for a version that is missing or unreadable, and for the pre-releases of {@code minimum}. */
+    public static boolean rubylightAtLeast(String version, String minimum) {
+        return versionAtLeast(parseRubylightVersion(version), parseRubylightVersion(minimum));
     }
 
     static boolean versionAtLeast(long[] version, long[] minimum) {

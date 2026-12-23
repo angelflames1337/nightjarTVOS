@@ -5,9 +5,14 @@ import android.app.Application;
 import android.graphics.SurfaceTexture;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.opengl.EGL14;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.view.Display;
 import android.view.Surface;
 
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.utils.RecentStreams;
 import com.limelight.utils.WiredLink;
@@ -18,6 +23,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
@@ -56,6 +62,26 @@ public class RecentStreamRowTest {
         }
     }
 
+    /** Vulkan's renderer with HDR10+ on the screen; stopped, it answers nothing any more. */
+    @Implements(value = VulkanRendererBridge.class, isInAndroidSdk = false)
+    public static class StoppingVulkan {
+        private boolean stopped;
+
+        @Implementation protected int getHdr10PlusState() {
+            return stopped ? VulkanRendererBridge.HDR10_PLUS_NONE : VulkanRendererBridge.HDR10_PLUS_PASSED;
+        }
+        @Implementation protected boolean stop() {
+            stopped = true;
+            return true;
+        }
+        @Implementation protected String getDiagnosticsText() {
+            return null;
+        }
+        @Implementation protected int takePresentedFrames() {
+            return 0;
+        }
+    }
+
     private ActivityController<Activity> activity;
     private SurfaceTexture texture;
     private Surface surface;
@@ -65,6 +91,10 @@ public class RecentStreamRowTest {
     @Before
     public void setUp() {
         ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+        // Another test may have left its decoder's vendor parameters here, and these rows name the keys they allow.
+        java.util.Map<String, java.util.List<String>> parameters =
+                ReflectionHelpers.getStaticField(MediaCodecHelper.class, "vendorParameterCache");
+        parameters.clear();
         RecentStreams.clear();
         BufferBridge.info = -1;
         activity = Robolectric.buildActivity(Activity.class).create();
@@ -126,6 +156,274 @@ public class RecentStreamRowTest {
                 "hottest normal, thermal protection off", "link wired 1000 Mbps"}) {
             assertTrue(part + " in " + section, section.contains(part));
         }
+    }
+
+    /** What a row written now says after "picture". */
+    private String picture() {
+        RecentStreams.clear();
+        renderer.streamStartMs = 0;
+        MediaCodecOverlayReport.addRecentStreamRow(renderer);
+        String section = RecentStreams.section();
+        int start = section.indexOf(" | picture ");
+        assertTrue(section, start >= 0);
+        start += " | picture ".length();
+        return section.substring(start, section.indexOf(" | ", start));
+    }
+
+    private void screen(int... hdrTypes) {
+        Display display = renderer.outputDisplay;
+        Shadows.shadowOf(display).setDisplayHdrCapabilities(display.getDisplayId(), 1000, 500, 0.05f, hdrTypes);
+    }
+
+    /** A packed 4:4:4 stream with HDR10+ on both sides, whose presenter hands over with {@code hdr10Plus}. */
+    private void packedStream(PackedHdr10Plus hdr10Plus) throws Exception {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        screen(Display.HdrCapabilities.HDR_TYPE_HDR10, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS);
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
+        renderer.packing = new Packed444(1, 3200, 2880, 2, 0);
+        renderer.packedHdr10Plus = true;
+        renderer.currentHdrMode = true;
+        renderer.upscaler = presenter(hdr10Plus);
+    }
+
+    private static PackedHdr10Plus handOver() {
+        return new PackedHdr10Plus(new PackedHdr10Plus.Window() {
+            @Override public int set(byte[] t35) { return 0; }
+            @Override public void close() { }
+        });
+    }
+
+    /** The presenter without its GPU surface: the row only asks for its HDR10+ state, and it can be closed. */
+    private static GlesUpscaler presenter(PackedHdr10Plus hdr10Plus) throws Exception {
+        HandlerThread thread = new HandlerThread("NoGpuPresenter");
+        thread.start();
+        GlesUpscaler presenter = MediaCodecPhaseReportTest.unconstructed(GlesUpscaler.class);
+        ReflectionHelpers.setField(presenter, "hdr10Plus", hdr10Plus);
+        ReflectionHelpers.setField(presenter, "thread", thread);
+        ReflectionHelpers.setField(presenter, "handler", new Handler(thread.getLooper()));
+        ReflectionHelpers.setField(presenter, "display", EGL14.EGL_NO_DISPLAY);
+        return presenter;
+    }
+
+    private void endPackedStream() {
+        renderer.vulkanHelper.closeUpscaler(true);
+        renderer.cleanup();
+    }
+
+    // nightjar#360: packed 4:4:4 with HDR10+ worked, and the report said "HDR on" and no more.
+    @Test
+    public void theRowSaysPackedFullChromaAndItsHdrFormatOrWhyItHasLess() throws Exception {
+        PackedHdr10Plus handedOver = handOver();
+        packedStream(handedOver);
+        assertEquals("4:4:4 (packed) 10-bit, HDR10, no HDR10+ in the stream", picture());
+        screen(Display.HdrCapabilities.HDR_TYPE_HDR10);
+        assertEquals("4:4:4 (packed) 10-bit, HDR10, this screen reports no HDR10+", picture());
+        renderer.prefs.hdrFormat = HdrFormatChoice.HDR10;
+        assertEquals("4:4:4 (packed) 10-bit, HDR10 (HDR10 only is chosen)", picture());
+
+        renderer.prefs.hdrFormat = HdrFormatChoice.AUTO;
+        screen(Display.HdrCapabilities.HDR_TYPE_HDR10, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS);
+        handedOver.note(1000, new byte[] {1});
+        handedOver.present(1000, true);
+        assertEquals("4:4:4 (packed) 10-bit, HDR10+", picture());
+
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.currentHdrMode = false;
+        renderer.codecSelector.packedHdrDrop = MediaCodecDecoderRenderer.ISSUE_HOST_NO_TEN_BIT;
+        assertEquals("4:4:4 (packed) 8-bit, SDR, HDR off: host doesn't offer 10-bit full chroma", picture());
+        endPackedStream();
+    }
+
+    // The row is written after the last picture, which often is the PC's desktop without any metadata.
+    @Test
+    public void theRowNamesTheHdr10PlusAPackedStreamHadBeforeItsLastPictures() throws Exception {
+        PackedHdr10Plus handedOver = handOver();
+        packedStream(handedOver);
+        handedOver.note(1000, new byte[] {1});
+        handedOver.present(1000, true);
+        handedOver.note(2000, null);
+        handedOver.present(2000, true);
+        assertEquals(PackedHdr10Plus.State.NONE, handedOver.state());
+        assertEquals("4:4:4 (packed) 10-bit, HDR10+", picture());
+        endPackedStream();
+    }
+
+    @Test
+    public void theRowNamesTheHdr10PlusAPackedStreamHadBeforeItsDecoderRestarted() throws Exception {
+        PackedHdr10Plus handedOver = handOver();
+        packedStream(handedOver);
+        handedOver.note(1000, new byte[] {1});
+        handedOver.present(1000, true);
+        // The restart builds a new presenter (MediaCodecRecovery).
+        renderer.vulkanHelper.closeUpscaler(true);
+        renderer.upscaler = presenter(handOver());
+        assertEquals("4:4:4 (packed) 10-bit, HDR10+", picture());
+        endPackedStream();
+    }
+
+    /** A 10-bit stream on the direct way, whose decoder takes the PC's HDR10+. */
+    private void directHdr10PlusStream() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        screen(Display.HdrCapabilities.HDR_TYPE_HDR10, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS);
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
+        renderer.currentHdrMode = true;
+        renderer.directHdr10Plus = true;
+        renderer.directHdr10PlusNoted = new byte[] {1};
+        renderer.directHdr10PlusParamApplied = true;
+    }
+
+    @Test
+    public void theRowNamesTheHdr10PlusAStreamHadBeforeThePcSwitchedHdrOffAndOn() {
+        directHdr10PlusStream();
+        renderer.setHdrMode(false, null);
+        renderer.setHdrMode(true, null);
+        assertNull(renderer.directHdr10PlusNoted);
+        assertEquals("4:2:0 10-bit, HDR10+", picture());
+        // Only of its own stream.
+        assertEquals("4:2:0 10-bit, HDR10, no HDR10+ in the stream", picture());
+        renderer.cleanup();
+    }
+
+    @Test
+    public void theRowNamesTheHdr10PlusAStreamHadBeforeItsDecoderRestarted() {
+        directHdr10PlusStream();
+        configure("c2.mtk.hevc.decoder", true);
+        assertNull(renderer.directHdr10PlusNoted);
+        assertTrue(renderer.directHdr10Plus);
+        assertEquals("4:2:0 10-bit, HDR10+", picture());
+        renderer.cleanup();
+    }
+
+    /** What the row says of a stream whose PC goes back to SDR before it ends, for example once the game is closed. */
+    private String pictureAfterTheSwitchToSdr() {
+        renderer.setHdrMode(false, null);
+        assertEquals(Boolean.FALSE, renderer.currentHdrMode);
+        String picture = picture();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains(" 60 fps HDR on"));
+        return picture;
+    }
+
+    @Test
+    public void theRowNamesTheHdrAStreamHadBeforeThePcEndedItInSdr() {
+        directHdr10PlusStream();
+        assertEquals("4:2:0 10-bit, HDR10+, SDR at the end", pictureAfterTheSwitchToSdr());
+        // Only of its own stream: this one never had HDR.
+        assertEquals("4:2:0 10-bit, SDR (the PC reports SDR)", picture());
+        assertTrue(RecentStreams.section(), RecentStreams.section().contains(" 60 fps HDR off"));
+
+        // The reason why it was not HDR10+ is what a report is read for.
+        renderer.setHdrMode(true, null);
+        assertEquals("4:2:0 10-bit, HDR10, no HDR10+ in the stream, SDR at the end", pictureAfterTheSwitchToSdr());
+
+        // The switch gives the Dolby Vision decoder up; until then the stream had it.
+        renderer.setHdrMode(true, null);
+        renderer.announcedHdrFormat = HdrFormatPolicy.DV_81;
+        renderer.dolbyVisionActive = true;
+        assertEquals("4:2:0 10-bit, Dolby Vision 8.1, SDR at the end", pictureAfterTheSwitchToSdr());
+        assertTrue(renderer.dolbyVisionFailed);
+
+        // A second report of SDR takes nothing back, and HDR again at the end is no SDR at the end.
+        renderer.announcedHdrFormat = HdrFormatPolicy.HLG;
+        renderer.setHdrMode(true, null);
+        renderer.setHdrMode(false, null);
+        renderer.setHdrMode(false, null);
+        assertEquals("4:2:0 10-bit, HLG, SDR at the end", picture());
+        renderer.setHdrMode(true, null);
+        renderer.setHdrMode(false, null);
+        renderer.setHdrMode(true, null);
+        assertEquals("4:2:0 10-bit, HLG", picture());
+        renderer.cleanup();
+    }
+
+    @Test
+    public void theRowNamesTheHdrAPackedStreamHadBeforeThePcEndedItInSdr() throws Exception {
+        PackedHdr10Plus handedOver = handOver();
+        packedStream(handedOver);
+        // No GPU surface behind this presenter that could follow the switch.
+        ReflectionHelpers.setField(renderer.upscaler, "paused", true);
+        handedOver.note(1000, new byte[] {1});
+        handedOver.present(1000, true);
+        assertEquals("4:4:4 (packed) 10-bit, HDR10+, SDR at the end", pictureAfterTheSwitchToSdr());
+        endPackedStream();
+    }
+
+    @Test
+    public void theRowNamesTheHdrAPyroWaveStreamHadBeforeThePcEndedItInSdr() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_PYROWAVE_MAIN10_444;
+        renderer.currentHdrMode = true;
+        assertEquals("4:4:4 10-bit, HDR10, SDR at the end", pictureAfterTheSwitchToSdr());
+        renderer.cleanup();
+    }
+
+    @Test
+    public void theRowSaysWhichHdrFormatAStreamHadAndWhyNotTheOneAskedFor() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        screen(Display.HdrCapabilities.HDR_TYPE_HDR10, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS);
+        assertEquals("4:2:0 8-bit, SDR", picture());
+
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
+        renderer.currentHdrMode = null;
+        assertEquals("4:2:0 10-bit, no HDR report from the PC", picture());
+        renderer.currentHdrMode = false;
+        assertEquals("4:2:0 10-bit, SDR (the PC reports SDR)", picture());
+        renderer.codecSelector.sdr10 = true;
+        assertEquals("10-bit SDR is what was asked for", "4:2:0 10-bit, SDR", picture());
+        renderer.codecSelector.sdr10 = false;
+
+        renderer.currentHdrMode = true;
+        renderer.directHdr10Plus = true;
+        assertEquals("4:2:0 10-bit, HDR10, no HDR10+ in the stream", picture());
+        // The PC sent it, the decoder did not take it: the row's own HDR10+ part says that.
+        renderer.directHdr10PlusNoted = new byte[] {1};
+        assertEquals("4:2:0 10-bit, HDR10", picture());
+        assertTrue(RecentStreams.section(), RecentStreams.section().contains("| hdr10+ direct inactive (sei)"));
+        renderer.directHdr10PlusParamApplied = true;
+        assertEquals("4:2:0 10-bit, HDR10+", picture());
+        renderer.directHdr10Plus = false;
+
+        renderer.announcedHdrFormat = HdrFormatPolicy.HLG;
+        assertEquals("4:2:0 10-bit, HLG", picture());
+        renderer.announcedHdrFormat = 0;
+        screen(Display.HdrCapabilities.HDR_TYPE_HDR10);
+        assertEquals("4:2:0 10-bit, HDR10, this screen reports no HDR10+", picture());
+        renderer.prefs.hdrFormat = HdrFormatChoice.HDR10;
+        assertEquals("4:2:0 10-bit, HDR10 (HDR10 only is chosen)", picture());
+        renderer.cleanup();
+    }
+
+    @Test
+    @Config(shadows = StoppingVulkan.class)
+    public void theRowStillKnowsTheHdr10PlusOfAVulkanRendererThatStopped() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        screen(Display.HdrCapabilities.HDR_TYPE_HDR10, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS);
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
+        renderer.currentHdrMode = true;
+        renderer.vulkanHdr10Plus = true;
+        renderer.vulkanRenderer = new VulkanRendererBridge(0);
+        renderer.prepareForStop();
+        // A second stop asks a renderer that no longer answers.
+        renderer.prepareForStop();
+        assertEquals("4:2:0 10-bit, HDR10+", picture());
+        renderer.vulkanRenderer = null;
+        renderer.cleanup();
+    }
+
+    @Test
+    public void theRowSaysWhy444WasNotUsed() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        renderer.setNative444(false);
+        renderer.setWithout444("this device decodes none");
+        assertEquals("4:2:0 8-bit (4:4:4 not used: this device decodes none), SDR", picture());
+        // Offered to the PC, which chose otherwise.
+        renderer.prefs.enableYuv444 = true;
+        renderer.setNative444(true);
+        renderer.setWithout444(null);
+        assertEquals("4:2:0 8-bit (4:4:4 not used: the PC chose 4:2:0), SDR", picture());
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265_REXT8_444;
+        assertEquals("4:4:4 8-bit, SDR", picture());
+        renderer.cleanup();
     }
 
     // The two things the first report from that TV has to judge the input hold by.
@@ -236,18 +534,43 @@ public class RecentStreamRowTest {
     }
 
     @Test
-    public void pacingDropsOverlayLineFormatsDropsAndSharedSlots() {
+    public void theRowSaysWhichPicturesNobodySawAndWhatTheScreenDid() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        long interval = 8_333_333L, vsync = 5_000_000_000L, lead = 10_000_000L;
+        ReflectionHelpers.setField(renderer, "vsyncIntervalNs", interval);
+        RefreshSlots.Slot slot = new RefreshSlots.Slot();
+        // Three that could make the same refresh, then one after four refreshes without a new one.
+        for (long release : new long[] {vsync, vsync + 100_000L, vsync + 200_000L, vsync + 6 * interval}) {
+            renderer.refreshSlots.plan(release, vsync, interval, lead, true, slot);
+        }
+        for (int i = 0; i < 3; i++) {
+            long output = vsync + i * interval;
+            renderer.frameLatencyStats.onDecoderInput(900 + i, 900L + i, output - 3, output - 2, output - 1, (char) 0);
+            renderer.frameLatencyStats.onDecoderOutput(i, 900L + i, output);
+            renderer.frameLatencyStats.onOutputHandedOff(i, output, output + interval, true);
+            renderer.frameLatencyStats.onFrameRendered(900L + i, output + 2 * interval, output + 3 * interval);
+        }
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains("| planned for the screen 4: 1 nobody saw (the next one took their refresh), " +
+                "0 of them to give a spare refresh back; 1 times no new one was ready, so 4 refreshes showed the one before again |"));
+        assertTrue(section, section.contains("| on the screen 3: stood 1 refresh 2, 2 0, 3 or more 0, a refresh or more after their plan 0 |"));
+        assertFalse("a word everybody read as harmless", section.contains("shared"));
+    }
+
+    @Test
+    public void pacingDropsOverlayLineFormatsDropsAndUnseenPictures() {
         assertNull(MediaCodecOverlayReport.formatPacingDropsLine("none", 0));
         assertNull(MediaCodecOverlayReport.formatPacingDropsLine(null, 0));
         assertNull(MediaCodecOverlayReport.formatPacingDropsLine("", 0));
         assertNull(MediaCodecOverlayReport.formatPacingDropsLine("none", -1));
         assertEquals("Discarded before display: catch_up 4",
                 MediaCodecOverlayReport.formatPacingDropsLine("catch_up 4", 0));
-        assertEquals("Discarded before display: catch_up 4, replaced 1 | shared refresh 2",
+        assertEquals("Discarded before display: catch_up 4, replaced 1 | never seen 2",
                 MediaCodecOverlayReport.formatPacingDropsLine("catch_up 4, replaced 1", 2));
-        assertEquals("Shared refresh slots: 3",
+        assertEquals("Never seen: 3, the next one took their refresh",
                 MediaCodecOverlayReport.formatPacingDropsLine("none", 3));
-        assertEquals("Shared refresh slots: 1",
+        assertEquals("Never seen: 1, the next one took their refresh",
                 MediaCodecOverlayReport.formatPacingDropsLine(null, 1));
     }
 

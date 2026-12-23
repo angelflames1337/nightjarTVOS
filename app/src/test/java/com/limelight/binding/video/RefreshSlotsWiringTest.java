@@ -63,6 +63,86 @@ public class RefreshSlotsWiringTest {
         assertEquals(SLOT - INTERVAL / 2, plan(renderer(120_000, INTERVAL, true)));
     }
 
+    /**
+     * 120 fps on 120 Hz with the outputs a millisecond ahead of the latch, and two that miss it (#291). The ones
+     * after them wait a refresh. After the second one they need that, and none is thrown away to give it back.
+     */
+    @Test public void balancedAndSmoothestKeepTheSpareRefreshTheirOutputsNeed() {
+        for (int pacing : new int[] {FRAME_PACING_BALANCED, PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS}) {
+            MediaCodecDecoderRenderer renderer = renderer(120_000, INTERVAL, true);
+            renderer.prefs.framePacing = pacing;
+            for (int i = 0; i < 240; i++) {
+                long release = release(renderer, i);
+                long stamp = pacing == FRAME_PACING_BALANCED ? renderer.vsyncPacer.planRefreshSlot(release) :
+                        renderer.vsyncPacer.smoothDisplayNs(release);
+                if (i < 10 || i >= 70) {
+                    assertEquals("output " + i, VSYNC + (i + (i < 10 ? 2 : 3)) * INTERVAL - INTERVAL / 2, stamp);
+                }
+            }
+            assertEquals("the first one's reserve", 1, renderer.refreshSlots.givenBack());
+            assertEquals(1, renderer.refreshSlots.shared());
+            assertEquals(2, renderer.refreshSlots.late());
+        }
+    }
+
+    /**
+     * Handed over 0.3 ms before the deadline Android names, an output comes a refresh later than planned (#291). Where
+     * the PC is steered, Smoothest plans it for that one on every screen and Balanced from 120 Hz on. Everybody else
+     * goes by Android's.
+     */
+    @Test public void anOutputAtTheVeryDeadlineIsPlannedForTheRefreshItReaches() {
+        for (int hz : new int[] {120, 60}) {
+            long interval = hz == 120 ? INTERVAL : 2 * INTERVAL, slot = VSYNC + 2 * interval;
+            for (int pacing : new int[] {FRAME_PACING_BALANCED, PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS,
+                    PreferenceConfiguration.FRAME_PACING_MIN_LATENCY}) {
+                for (boolean steered : new boolean[] {true, false}) {
+                    boolean later = steered && (pacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
+                            pacing == FRAME_PACING_BALANCED && hz == 120);
+                    for (long before : new long[] {300_000L, 700_000L}) {
+                        MediaCodecDecoderRenderer renderer = renderer(hz * 1000, interval, true);
+                        renderer.prefs.framePacing = pacing;
+                        ReflectionHelpers.setField(renderer, "hostPhaseLock", steered);
+                        long stamp = renderer.vsyncPacer.planRefreshSlot(slot - LEAD - before);
+                        assertEquals(hz + " Hz, pacing " + pacing + (steered ? ", steered, " : ", not steered, ") + before,
+                                slot + (later && before == 300_000L ? interval : 0) - interval / 2, stamp);
+                    }
+                }
+            }
+        }
+        MediaCodecDecoderRenderer renderer = renderer(120_000, INTERVAL, true);
+        ReflectionHelpers.setField(renderer, "hostPhaseLock", true);
+        renderer.vsyncPacer.planRefreshSlot(RELEASE);
+        assertTrue("an output of a burst is kept for it too",
+                renderer.vsyncPacer.keepsBurstForRefreshSlot(SLOT - LEAD - 300_000L));
+        RefreshSlots.Slot queue = ReflectionHelpers.getField(renderer.vsyncPacer, "vsyncRefreshSlot");
+        long stamp = ReflectionHelpers.callInstanceMethod(renderer.vsyncPacer, "planRefreshSlot",
+                ReflectionHelpers.ClassParameter.from(long.class, SLOT + INTERVAL - LEAD - 300_000L),
+                ReflectionHelpers.ClassParameter.from(RefreshSlots.Slot.class, queue),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false));
+        assertEquals("the vsync queue releases on the display's beat", SLOT + INTERVAL - INTERVAL / 2, stamp);
+    }
+
+    /** The vsync queue (other PCs) always releases as far ahead of the latch: slips must not stay for good (nightjar#7). */
+    @Test public void theVsyncQueueGivesItBackByTheClock() {
+        MediaCodecDecoderRenderer renderer = renderer(120_000, INTERVAL, true);
+        RefreshSlots.Slot slot = ReflectionHelpers.getField(renderer.vsyncPacer, "vsyncRefreshSlot");
+        for (int i = 0; i < 240; i++) {
+            ReflectionHelpers.callInstanceMethod(renderer.vsyncPacer, "planRefreshSlot",
+                    ReflectionHelpers.ClassParameter.from(long.class, release(renderer, i)),
+                    ReflectionHelpers.ClassParameter.from(RefreshSlots.Slot.class, slot),
+                    ReflectionHelpers.ClassParameter.from(boolean.class, false));
+        }
+        assertEquals(2, renderer.refreshSlots.givenBack());
+        assertEquals("back at the first refresh it can make", 0, slot.holdNs);
+    }
+
+    /** One output a refresh, a millisecond ahead of its latch; two of them half a second apart miss it by one. */
+    private static long release(MediaCodecDecoderRenderer renderer, int i) {
+        long tick = VSYNC + i * INTERVAL;
+        ReflectionHelpers.setField(renderer, "vsyncTimeNs", tick);
+        return tick + 2 * INTERVAL - LEAD - 1_000_000L + (i == 10 || i == 70 ? 2_000_000L : 0);
+    }
+
     @Test public void aFasterStreamKeepsTheReleaseTime() {
         // 144 fps on 120 Hz has surplus frames at every refresh: a claimed refresh would only hold
         // them a refresh or more behind.

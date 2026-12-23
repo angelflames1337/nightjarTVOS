@@ -100,6 +100,98 @@ public class GameHostKeyboardTest {
         assertFalse(imeShown(game));
     }
 
+    // The Run window: its field has the focus long before the finger comes, so the host says nothing new.
+    @Test
+    public void aTapOnAFieldThatHasTheFocusAlreadyOpensTheKeyboard() {
+        Game game = game();
+        StreamView stream = stream(game);
+        raiseWithRect(game, HostTextField.KIND_RAISE, 11, 0, 50000, 65535, 55705);
+        assertFalse(imeShown(game));
+
+        tapAndLift(game, stream, 1000, 50);
+        settle();
+        assertFalse("beside the field", imeShown(game));
+        tapAndLift(game, stream, 1900, 700);
+        settle();
+        assertFalse("held, not tapped", imeShown(game));
+
+        tapAndLift(game, stream, 1900, 50);
+        assertFalse("the PC may still move the focus away", imeShown(game));
+        settle();
+        assertTrue(imeShown(game));
+    }
+
+    @Test
+    public void aTapThatMovesTheFocusAwayLeavesTheKeyboardClosed() {
+        Game game = game();
+        StreamView stream = stream(game);
+        raiseWithRect(game, HostTextField.KIND_RAISE, 11, 0, 50000, 65535, 55705);
+        tapAndLift(game, stream, 1900, 50);
+        raise(game, HostTextField.KIND_LOWER);
+        settle();
+        assertFalse(imeShown(game));
+    }
+
+    // Every tap that moves the cursor in the field would bring back a keyboard the user put away to
+    // see the picture. The keyboard button and any other field still open it. The window's insets
+    // tell of the closing from Android 11 on only.
+    @Test
+    @Config(sdk = 36)
+    public void aTapOnAFieldWhoseKeyboardTheUserClosedLeavesItClosed() {
+        Game game = game();
+        StreamView stream = stream(game);
+        HostKeyboard keyboard = ReflectionHelpers.getField(game.keyboardInput, "hostKeyboard");
+        tapAndLift(game, stream, 1900, 50);
+        raiseWithRect(game, HostTextField.KIND_RAISE, 11, 0, 50000, 65535, 55705);
+        assertTrue(keyboard.hostOpened());
+        insets(game, true, 1000);
+        insets(game, false, 0);
+        assertTrue(keyboard.dismissedHere());
+        tapAndLift(game, stream, 1900, 50);
+        settle();
+        assertFalse(keyboard.hostOpened());
+
+        ShadowSystemClock.advanceBy(Duration.ofMillis(HostKeyboard.INPUT_WINDOW_MS + 1));
+        raiseWithRect(game, HostTextField.KIND_UPDATE, 12, 0, 50000, 65535, 55705);
+        assertFalse("another field that takes the focus by itself", keyboard.hostOpened());
+        tapAndLift(game, stream, 1900, 50);
+        settle();
+        assertTrue("and is tapped then", keyboard.hostOpened());
+    }
+
+    // A right click opens the PC's menu over the field, a middle click scrolls or pastes.
+    @Test
+    public void onlyTheLeftMouseButtonOpensTheKeyboard() {
+        for (int button : new int[] {MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY, MotionEvent.BUTTON_PRIMARY}) {
+            Game game = game();
+            StreamView stream = stream(game);
+            raiseWithRect(game, HostTextField.KIND_RAISE, 11, 0, 50000, 65535, 55705);
+            click(game, stream, 1900, button);
+            settle();
+            assertEquals("a field that has the focus, button " + button, button == MotionEvent.BUTTON_PRIMARY, imeShown(game));
+
+            game = game();
+            stream = stream(game);
+            click(game, stream, 1900, button);
+            raise(game, HostTextField.KIND_RAISE);
+            assertEquals("a field that takes it, button " + button, button == MotionEvent.BUTTON_PRIMARY, imeShown(game));
+        }
+    }
+
+    @Test
+    public void aFieldThatTookTheFocusBehindTheStreamMenuOpensWithATapAfterwards() {
+        Game game = game();
+        StreamView stream = stream(game);
+        ReflectionHelpers.setField(game, "streamMenu", new android.app.Dialog(game));
+        raiseWithRect(game, HostTextField.KIND_RAISE, 11, 0, 50000, 65535, 55705);
+        assertNull(stream.getHostTextField());
+        ReflectionHelpers.setField(game, "streamMenu", null);
+        tapAndLift(game, stream, 1900, 50);
+        settle();
+        assertTrue(imeShown(game));
+        assertNotNull("typed as the field asks for", stream.getHostTextField());
+    }
+
     @Test
     public void aKeyOnTheStreamCountsAsTheUsersInput() {
         Game game = game();
@@ -279,6 +371,41 @@ public class GameHostKeyboardTest {
                 ClassParameter.from(View.class, stream), ClassParameter.from(MotionEvent.class, down));
         down.recycle();
         shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static void tapAndLift(Game game, StreamView stream, float y, long held) {
+        long down = SystemClock.uptimeMillis();
+        tap(game, stream, y);
+        ShadowSystemClock.advanceBy(Duration.ofMillis(held));
+        MotionEvent up = MotionEvent.obtain(down, down + held, MotionEvent.ACTION_UP, 500, y, 0);
+        up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        ReflectionHelpers.callInstanceMethod(game.keyboardInput, "noteStreamPress",
+                ClassParameter.from(View.class, stream), ClassParameter.from(MotionEvent.class, up));
+        up.recycle();
+        shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static void click(Game game, StreamView stream, float y, int button) {
+        MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+        pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
+        at.x = 500;
+        at.y = y;
+        long down = SystemClock.uptimeMillis();
+        for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+            MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1,
+                    new MotionEvent.PointerProperties[] {pointer}, new MotionEvent.PointerCoords[] {at}, 0,
+                    action == MotionEvent.ACTION_DOWN ? button : 0, 1, 1, 1, 0, InputDevice.SOURCE_MOUSE, 0);
+            ReflectionHelpers.callInstanceMethod(game.keyboardInput, "noteStreamPress",
+                    ClassParameter.from(View.class, stream), ClassParameter.from(MotionEvent.class, event));
+            event.recycle();
+            ShadowSystemClock.advanceBy(Duration.ofMillis(50));
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static void settle() {
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(HostKeyboard.SETTLED_MS));
     }
 
     private static void raise(Game game, int kind) {

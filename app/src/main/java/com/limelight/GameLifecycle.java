@@ -385,7 +385,10 @@ final class GameLifecycle {
             }
         }
         if (game.controllerHandler != null) {
-            game.controllerHandler.setInputEnabled(hasFocus && game.grabbedInput);
+            boolean play = game.controllersPlay(hasFocus);
+            // Whatever has the focus now may keep the release of what is held.
+            if (play && !hasFocus) game.controllerHandler.releaseInput();
+            game.controllerHandler.setInputEnabled(play && game.grabbedInput);
         }
         if (hasFocus && game.modernController != null) game.modernController.refreshGyro();
         if (game.audioHapticsEngine != null) {
@@ -744,7 +747,7 @@ final class GameLifecycle {
                 .unregisterDisplayListener(game.inputDisplayListener);
         game.videoOutput.unregisterExternalDisplayListener();
         if (game.streamMenu != null) { game.streamMenu.dismiss(); }
-        if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+        game.streamConnection.dismissConnecting();
         SpinnerDialog.closeDialogs(game);
         Dialog.closeDialogs(game);
         game.getWindow().getDecorView().removeCallbacks(game.hideSystemUi);
@@ -794,6 +797,7 @@ final class GameLifecycle {
     }
 
     void onNewIntent(Intent intent) {
+        if (game.streamRecovery.handedOffInPlace) return;
         // singleTask can deliver a new shortcut launch to a stream still visible in PiP.
         game.touchInput.setInputGrabState(false);
         game.streamConnection.stopConnection();
@@ -829,7 +833,7 @@ final class GameLifecycle {
         if (game.recoveryCancelledOnPause && !game.connected && !game.isFinishing()) {
             game.displayedFailureDialog = true;
             game.streamConnection.stopConnection();
-            if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+            game.streamConnection.dismissConnecting();
             game.streamRecovery.showReconnectDialog(R.string.conn_terminated_title,
                     game.getString(R.string.stream_recovery_paused));
         }
@@ -905,7 +909,7 @@ final class GameLifecycle {
             game.streamMenu.dismiss();
         }
 
-        if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+        game.streamConnection.dismissConnecting();
         SpinnerDialog.closeDialogs(game);
         Dialog.closeDialogs(game);
 
@@ -937,12 +941,14 @@ final class GameLifecycle {
     }
 
     /**
-     * Back: leaves the layout editor (confirming when edits are unsaved), per-game touch controls
+     * Back: shows the reconnect screen in place of a held last picture, leaves the layout editor (confirming when edits are unsaved), per-game touch controls
      * move mode, Desktop Controls, the PC keyboard or the system keyboard, else opens the menu,
      * focused when a controller or remote sent it. Returns true if consumed.
      */
     boolean onBack(boolean byController) {
-        if (game.modernController != null && game.modernController.isEditing()) {
+        if (game.streamRecovery.endHoldEarly()) {
+            return true;
+        } else if (game.modernController != null && game.modernController.isEditing()) {
             game.modernController.requestCancelEditing();
         } else if (game.gameTouchControls != null && game.gameTouchControls.isEditing()) {
             game.gameTouchControls.finishEditing(true);

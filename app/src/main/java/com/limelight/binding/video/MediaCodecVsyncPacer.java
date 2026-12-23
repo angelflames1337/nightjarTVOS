@@ -201,6 +201,30 @@ final class MediaCodecVsyncPacer {
     private boolean refreshSlotsActive;
     private boolean previousTargetStamped;
 
+    /**
+     * Balanced and Smoothest at the screen's rate: how much earlier than its deadline the PC is told
+     * to have the outputs ready. The PC aims so that most are ready 1.5 ms before the time it is
+     * told: about 97 in 100 on an even connection, nine in ten on an uneven one. With the real one
+     * enough of the others missed their refresh that a picture stood for two, again and again (#291).
+     * In milliseconds and no share of the refresh, because what makes an output late (network,
+     * encoder, decoder) doesn't get shorter on a faster screen; half a refresh at most. Nothing here
+     * is timed by it.
+     */
+    static final long TURN_ROOM_NS = 2_000_000L;
+    /**
+     * What the way from here to the compositor takes on top of the deadline Android names: handed over
+     * later than that, an output comes a refresh later than planned. At 120 Hz that was so for 98 in 100
+     * up to 0.2 ms before the deadline, 60 up to 0.4, 11 up to 0.6 and 3 up to 0.8 on a handheld (Android
+     * 13), and for 64, 29, 16 and 2 on a phone (Android 17). At 60 Hz the phone needs less, the handheld
+     * about a millisecond in a stream; more than this half would only help there. Android doesn't tell
+     * the app, it reports the time asked for as the time shown. The PC is told of it too, or the reserve
+     * would stand for outputs that only just miss this earlier time. A game at the stream's own speed pays
+     * for it at 60 Hz: 1 to 1.5 ms in Smoothest while it drifts past the deadline, because the reserve
+     * comes earlier, and by a model about half a millisecond over whole passes.
+     */
+    static final long TURN_HANDOFF_NS = 500_000L;
+    private volatile long reportedRoomNs;
+
     private static final long SAFE_LATCH_BOUND = 1L << 59;
 
     MediaCodecVsyncPacer(MediaCodecDecoderRenderer renderer) {
@@ -461,8 +485,8 @@ final class MediaCodecVsyncPacer {
         // The scheduler gives each frame the first vsync its plan allows. With the cluster right at
         // the latch, ordinary jitter flips frames between two refreshes, so the host keeps it a
         // little earlier there.
-        long roomNs = cachedSchedulesFrames() ?
-                MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS : 0;
+        boolean scheduled = cachedSchedulesFrames();
+        long roomNs = scheduled ? MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS : 0;
         long slackNs, intervalNs;
         // Fractional V-Sync: slack to the refresh each frame's turn comes at, over its hold.
         synchronized (r.vsyncMonitor) {
@@ -477,17 +501,26 @@ final class MediaCodecVsyncPacer {
             int refreshes = r.heldAnchorRefreshes;
             if (refreshes <= 1 || anchorNs == 0 || heldAnchorGen != displayTimingGen) {
                 intervalNs = r.vsyncIntervalNs;
+                if (!scheduled && refreshSlotsActive && wantsTurns()) {
+                    roomNs = Math.min(TURN_ROOM_NS + turnHandoffNs(intervalNs), intervalNs / 2);
+                }
                 slackNs = latchSlackNs(readyNs, r.vsyncTimeNs, intervalNs, r.vsyncPresentationDeadlineNs + roomNs);
             } else {
                 FramePacingPolicy.heldReportGrid(r.vsyncTimeNs, r.vsyncIntervalNs, anchorNs, refreshes, heldReportGridOut);
                 intervalNs = heldReportGridOut[1];
                 slackNs = latchSlackNs(readyNs, heldReportGridOut[0], intervalNs, r.vsyncPresentationDeadlineNs + roomNs);
             }
+            reportedRoomNs = roomNs;
             // Submit on the same generation used to compute slack. A reset or ARR release
             // must not be followed by a late sample from the previous grid.
             if (slackNs < 0 || !MoonBridge.reportFrameSlack(slackNs, intervalNs)) return;
         }
         queuePhaseFlush();
+    }
+
+    /** How much earlier than the real deadline the PC was told to have the outputs ready. */
+    long reportedRoomNs() {
+        return reportedRoomNs;
     }
 
     /**
@@ -515,8 +548,8 @@ final class MediaCodecVsyncPacer {
             FramePacingPolicy.heldReportGrid(callbackFrameTimeNs, r.vsyncIntervalNs,
                     callbackFrameTimeNs, refreshes, heldReportGridOut);
             intervalNs = heldReportGridOut[1];
-            slackNs = latchSlackNs(readyNs, heldReportGridOut[0], intervalNs,
-                    MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS);
+            reportedRoomNs = MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS;
+            slackNs = latchSlackNs(readyNs, heldReportGridOut[0], intervalNs, reportedRoomNs);
             if (slackNs < 0 || !MoonBridge.reportFrameSlack(slackNs, intervalNs)) return;
         }
         queuePhaseFlush();
@@ -549,11 +582,12 @@ final class MediaCodecVsyncPacer {
         boolean arrSupported = DisplayFrameRatePolicy.arrDisplay(display);
         float physicalRefreshRate = mode.getRefreshRate();
         r.reconfigure.updateUpscalingFrameRate(physicalRefreshRate);
-        long intervalNs;
+        long intervalNs, oldIntervalNs;
         synchronized (r.vsyncMonitor) {
             r.outputHasArrSupport = arrSupported;
             r.telemetry.phaseLockOff = adaptiveInUse() ? "adaptive screen" : null;
             intervalNs = (long) (1000000000.0 / physicalRefreshRate);
+            oldIntervalNs = r.vsyncIntervalNs;
             r.vsyncIntervalNs = intervalNs;
             r.vsyncPresentationDeadlineNs = display.getPresentationDeadlineNanos();
             reportedPresentationDeadlineNs = r.vsyncPresentationDeadlineNs;
@@ -570,6 +604,7 @@ final class MediaCodecVsyncPacer {
             previousTargetStamped = false;
             r.pyroWaveDisplayClock.reset(r.vsyncIntervalNs);
         }
+        if (oldIntervalNs != intervalNs) r.frameLatencyStats.onRefreshChange(oldIntervalNs);
         ExternalHold hold = externalHold;
         if (hold != null) hold.reset();
         if (arrSupported && r.prefs.vrr) {
@@ -988,7 +1023,7 @@ final class MediaCodecVsyncPacer {
         // claim across jitter, letting the planner shed a sustained offset.
         if (restart) forgetDecoderSlot();
         refreshSlotsActive = true;
-        r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, leadNs, refreshSlot);
+        r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, leadNs, false, refreshSlot);
         if (refreshSlot.vsyncNs == 0) {
             previousTargetStamped = false;
             return releaseNs;
@@ -1127,7 +1162,7 @@ final class MediaCodecVsyncPacer {
                     r.vsyncTimeNs != 0 && r.vsyncIntervalNs > 0;
             vsyncNs = r.vsyncTimeNs;
             intervalNs = r.vsyncIntervalNs;
-            deadlineNs = r.vsyncPresentationDeadlineNs;
+            deadlineNs = r.vsyncPresentationDeadlineNs + turnHandoffNs(intervalNs);
         }
         int fpsMilliHz = r.streamFrameRateMilliHz;
         if (!grid || fpsMilliHz < 1000 || fpsMilliHz > 1_000_000 ||
@@ -1154,7 +1189,7 @@ final class MediaCodecVsyncPacer {
                     r.vsyncTimeNs != 0 && r.vsyncIntervalNs > 0;
             vsyncNs = r.vsyncTimeNs;
             intervalNs = r.vsyncIntervalNs;
-            deadlineNs = r.vsyncPresentationDeadlineNs;
+            deadlineNs = r.vsyncPresentationDeadlineNs + (slot == refreshSlot ? turnHandoffNs(intervalNs) : 0);
         }
         int fpsMilliHz = r.streamFrameRateMilliHz;
         if (!grid || fpsMilliHz < 1000 || fpsMilliHz > 1_000_000 ||
@@ -1175,10 +1210,48 @@ final class MediaCodecVsyncPacer {
         return stampRefreshSlot(releaseNs, vsyncNs, intervalNs, deadlineNs, slot);
     }
 
+    /** Balanced and Smoothest wait for turns of their own, so the PC is asked for their outputs a little earlier. */
+    private boolean wantsTurns() {
+        return r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ||
+                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS;
+    }
+
+    /**
+     * They also keep a refresh of reserve while outputs need it. Smoothest does on every screen: who picks it takes
+     * delay for even motion. So does Balanced from 120 Hz on (119.88 Hz too). The interval is the one the output is
+     * planned with, so a new screen mode counts at once.
+     */
+    private boolean keepsReserve(long intervalNs) {
+        return r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
+                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED &&
+                        intervalNs <= VsyncTimeline.MAX_SHORT_TURN_NS;
+    }
+
+    /**
+     * On a slower screen a refresh is longer, up to 16.7 ms for every output of a game that keeps arriving just before
+     * the latch. There Balanced keeps it until it has cost 2 ms on average, and goes by the clock until that is made up
+     * for.
+     */
+    private boolean keepsReserveWithinLimit() {
+        return r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED && r.refreshSlots.affordsReserve();
+    }
+
+    /**
+     * Where the reserve stays too: a repeat in sight is worth a wait there. In Balanced below 120 Hz it cost a game that
+     * drifts past the latch 2 ms (60 Hz, the reserve by the clock). Only where the PC is steered: it brings the outputs
+     * that much earlier, so that hardly one waits a refresh longer for it.
+     */
+    private long turnHandoffNs(long intervalNs) {
+        return r.hostPhaseLock && keepsReserve(intervalNs) ? TURN_HANDOFF_NS : 0;
+    }
+
     private long stampRefreshSlot(long releaseNs, long vsyncNs, long intervalNs, long deadlineNs,
                                   RefreshSlots.Slot slot) {
         refreshSlotsActive = true;
-        r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, deadlineNs, slot);
+        // The vsync queue has a slot of its own. It releases on the display's own beat, always as far
+        // ahead of the latch, so that distance says nothing about the reserve: it goes by the clock.
+        boolean keepNeeded = slot == refreshSlot && (keepsReserve(intervalNs) || keepsReserveWithinLimit());
+        r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, deadlineNs, keepNeeded, slot);
         if (!slotPlateauLogged) {
             slotPlateauLogged = true;
             LimeLog.info(String.format(Locale.US,

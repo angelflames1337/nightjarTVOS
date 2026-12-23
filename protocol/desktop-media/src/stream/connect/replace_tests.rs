@@ -42,6 +42,7 @@ pub(super) fn launch_plan() -> LaunchPlan {
         gpu_renderer: false,
         gpu_decoder: None,
         packed_modes: 0,
+        without_444: None,
         color_decodable: (0, String::new()),
         base_decodable: color_probe::Base::software(),
         pacing: PacingMode::Immediate,
@@ -65,6 +66,7 @@ pub(super) fn launch_plan() -> LaunchPlan {
         display_id: String::new(),
         display_name: String::new(),
         bitrate_before_manual: None,
+        start_or_resume: false,
         resume_bitrate_kbps: None,
         resume_quality: None,
     }

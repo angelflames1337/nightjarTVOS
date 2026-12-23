@@ -12,7 +12,7 @@ use std::fs::File as FsFile;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nightjar_core::http::native_api::workstation::{
     AttachmentTicket, FileEntrySummary, PreparedUpload, WORK_ALPN, WorkRole as WireRole,
@@ -32,6 +32,7 @@ use nightjar_core::work_files::{
     self, Direction as FileDirection, Pending as PendingFile, Transfer,
 };
 use nightjar_core::work_input::Error as InputError;
+use nightjar_core::work_picture::{NoPicture, PictureWatch};
 use nightjar_core::work_video::{
     self, Error as VideoError, LayoutRenewal, Negotiation as VideoNegotiation, Picture, Track,
     Video,
@@ -45,8 +46,8 @@ use nightjar_desktop_media::workstation::{
         WorkClipboardBackend,
     },
     input::{
-        TranslatedKey, TranslatedPen, WorkInputTranslator, is_release_input_chord,
-        is_sdl_pen_proximity_out,
+        KeySink, TranslatedKey, TranslatedPen, WorkInputTranslator, is_modifier,
+        is_release_input_chord, is_sdl_pen_proximity_out,
     },
     video::{
         DecodeOutcomeKind, NoopVideoSink, PresentedSurfaceFrame, WorkVideoAdapter, WorkVideoSink,
@@ -54,14 +55,14 @@ use nightjar_desktop_media::workstation::{
 };
 use nightjar_desktop_ui::ui::work::{PresentationMode, TransferStatus, WorkFileTransfer};
 #[cfg(test)]
-use nightjar_policy::workstation::windows::SurfaceFrame;
+use nightjar_policy::workstation::windows::{SurfaceFrame, SurfaceSnapshot};
 use nightjar_policy::workstation::{
     AttachmentResponse, AttachmentResult, FrameStamp, InputId, LossReason, Phase, PresentationId,
     Role, Scope, WorkOffer,
     webauthn::CeremonyState,
     windows::{
-        Error as WindowError, Incarnation, PointerAction, ReleaseReport, SurfaceKey,
-        SurfaceSnapshot, WindowController, WindowId,
+        Error as WindowError, Incarnation, InputGap, LocalInput, LostInput, PointerAction,
+        ReleaseReport, SurfaceKey, ViewSize, WindowController, WindowId,
     },
 };
 use sdl3_sys::everything::{SDL_Event, SDL_Keymod, SDL_Scancode};
@@ -75,17 +76,23 @@ use super::files::{
     clipboard_upload_file, create_private_staging_file, direct_download_file, direct_upload_file,
     remove_staging_file,
 };
+use super::picture_note;
 use super::present::WindowedWorkVideoSink;
 #[cfg(test)]
 use super::webauthn::WorkWebAuthnBackend;
 use super::webauthn::{WebAuthnOutbound, WorkWebAuthnBridge, platform_webauthn_backend};
-use super::windows::{
-    MultiWindowManager, NativeWindowBackend, NativeWindowId, ReconcileReport, SdlWindowBackend,
-};
+#[cfg(test)]
+use super::windows::ReconcileReport;
+use super::windows::{MultiWindowManager, NativeWindowBackend, NativeWindowId, SdlWindowBackend};
 
 /// Maximum automatic retries for transient `work_video` negotiation failures (`Denied`/`Conflict`/`Unavailable`)
 /// before surfacing an explicit terminal video negotiation error without starving other channels (B1).
 const MAX_VIDEO_NEGOTIATION_RETRIES: u8 = 2;
+/// How long a window that just opened may take to get the focus, also on a slow computer.
+const NEW_FOCUS_WAIT: Duration = Duration::from_secs(1);
+/// Whoever still types in the window before after this time goes on there. The PC doesn't say which
+/// of its windows is in front.
+const NEW_FOCUS_SOON: Duration = Duration::from_millis(300);
 /// Bounded queue of authenticated stream ids whose RWFC cancellation could
 /// not yet be delivered on the current connection. Survives detach/reattach
 /// for the same controller owner and is flushed before new file activity.
@@ -502,6 +509,8 @@ pub struct WorkSessionRuntime<B: NativeWindowBackend = SdlWindowBackend> {
     /// When to ask for them again, and whether any window is left.
     layout_renewal: LayoutRenewal,
     window_notice: Option<&'static str>,
+    /// Why a window of the current layout is missing here.
+    window_did_not_open: Option<String>,
     has_presented_frame: bool,
     confirmed_clipboard_access: Option<ClipboardAccess>,
     pending_clipboard_bind: Option<(ClipboardAccess, bool)>,
@@ -525,15 +534,24 @@ pub struct WorkSessionRuntime<B: NativeWindowBackend = SdlWindowBackend> {
     pending_input_surface: Option<SurfaceKey>,
     /// Surface whose input bind was refused or whose host input route was
     /// stopped. Reconcile must not automatically retry it on every presented
-    /// frame; an explicit focus or pointer gesture clears this fence.
+    /// frame; an explicit focus or pointer gesture clears this fence, and once
+    /// `gap`. In a new layout [`Self::hand_input_over`] decides.
     input_blocked_surface: Option<SurfaceKey>,
+    /// What the person types and clicks while the window in use has no input.
+    gap: InputGap,
+    /// When the last new window opened here, until one has the focus.
+    new_window_opened: Option<Instant>,
     pending_video: Option<PendingVideoNegotiation>,
     video: Option<Video>,
+    /// Number of the request the live layout answers.
     video_revision: u64,
+    last_video_request: u64,
     video_request_gen: u64,
     video_retry_attempts: u8,
+    /// The quick retries failed too. The next request waits its turn.
     video_terminal_error: Option<VideoError>,
-    pending_video_error_notice: Option<&'static str>,
+    /// Says why no picture shows.
+    picture: PictureWatch,
     video_workspace: bool,
     has_host_video_tracks: bool,
     authenticated_window_apps: BTreeMap<SurfaceKey, u64>,
@@ -635,6 +653,7 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
             lost_pictures: BTreeSet::new(),
             layout_renewal: LayoutRenewal::default(),
             window_notice: None,
+            window_did_not_open: None,
             has_presented_frame: false,
             confirmed_clipboard_access: None,
             pending_clipboard_bind: None,
@@ -648,13 +667,16 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
             pending_service_bind: None,
             pending_input_surface: None,
             input_blocked_surface: None,
+            gap: InputGap::default(),
+            new_window_opened: None,
             pending_video: None,
             video: None,
             video_revision: 0,
+            last_video_request: 0,
             video_request_gen: 0,
             video_retry_attempts: 0,
             video_terminal_error: None,
-            pending_video_error_notice: None,
+            picture: PictureWatch::default(),
             video_workspace: false,
             has_host_video_tracks: false,
             authenticated_window_apps: BTreeMap::new(),
@@ -852,10 +874,10 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         let channels = connect_work_channels(&config, &self.controller, self.stamp)
             .map_err(|err| trf("Work TLS 1.3 connection failed: {}", &[&err.to_string()]))?;
         self.attach_channels(channels);
+        eprintln!("nightjar: Work: connected, asking the PC for its picture");
         self.video_request_gen = self.video_request_gen.saturating_add(1).max(1);
         self.video_retry_attempts = 0;
         self.video_terminal_error = None;
-        self.pending_video_error_notice = None;
         self.desired.video = true;
         self.begin_video_negotiation()
             .map_err(|err| trf("Work video negotiation failed: {}", &[&format!("{err:?}")]))?;
@@ -1015,10 +1037,18 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         self.video_terminal_error
     }
 
-    pub fn take_video_negotiation_notice(&mut self) -> Option<&'static str> {
-        self.pending_video_error_notice
-            .take()
-            .or_else(|| self.window_notice.take())
+    pub fn take_window_notice(&mut self) -> Option<&'static str> {
+        self.window_notice.take()
+    }
+
+    /// Why no picture shows, unless Work only has no window.
+    pub fn no_picture(&self) -> Option<NoPicture> {
+        self.picture.why().filter(|_| self.is_active())
+    }
+
+    /// Whether [`Self::no_picture`] is only about a new layout. The one before goes on.
+    pub fn old_layout_goes_on(&self, now: Instant) -> bool {
+        self.picture.old_one_goes_on(now) && !self.layout_renewal.none_left(&self.controller)
     }
 
     #[cfg(test)]
@@ -1419,7 +1449,8 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         self.pending_clipboard_bind = None;
         self.pending_service_bind = None;
         self.pending_input_surface = None;
-        self.input_blocked_surface = None;
+        self.clear_input_waits();
+        self.gap.left(Instant::now());
         self.pending_video = None;
         self.layout_renewal = LayoutRenewal::default();
         self.abort_pending_file(en("Connection lost; confirm resume after reattaching."));
@@ -1445,8 +1476,11 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         if !self.is_active() || self.routes.input.is_some() || self.has_in_flight_rwbn() {
             return Err(VideoError::Conflict);
         }
-        let next_rev = self.video_revision.saturating_add(1).max(1);
-        let pending = work_video::Pending::new(&mut self.controller, self.stamp, next_rev)?
+        // Never the same number twice: the PC may have agreed to a request whose answer was no
+        // use here, and it refuses that number from then on.
+        self.last_video_request = self.last_video_request.saturating_add(1);
+        let revision = self.last_video_request;
+        let pending = work_video::Pending::new(&mut self.controller, self.stamp, revision)?
             .with_window_end(self.capabilities.window_end);
         let workspace = self.video_workspace;
         let Some(channels) = self.channels.as_mut() else {
@@ -1462,13 +1496,56 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
             return Err(VideoError::Unavailable);
         }
         self.pending_video = Some(PendingVideoNegotiation {
-            revision: next_rev,
+            revision,
             request_gen: self.video_request_gen.max(1),
             negotiation,
         });
         // B1: Keep `self.desired.video = true` until host replies `Ok(...)` so rejected or
         // interrupted video negotiation never silently drops the desired video request!
         Ok(())
+    }
+
+    /// The person chose a window, the PC gave the keyboard, or Work starts anew.
+    fn clear_input_waits(&mut self) {
+        self.input_blocked_surface = None;
+        self.new_window_opened = None;
+    }
+
+    /// A new window is about to open, or did just now and gets the focus in a moment. Asking for
+    /// the keyboard of the one before would bring that one to the PC's front again.
+    fn focus_is_about_to_move(&self) -> bool {
+        self.windows.waits_for_a_new_window()
+            || self
+                .new_window_opened
+                .is_some_and(|at| at.elapsed() < NEW_FOCUS_WAIT)
+    }
+
+    fn ask_again_for_input(&mut self, now: Instant) {
+        // Without its picture the PC refuses in any case. The next list brings both.
+        if let Some(blocked) = self.input_blocked_surface
+            && !self.lost_pictures.contains(&blocked)
+            && self.gap.asks_again(blocked.window, now)
+        {
+            self.input_blocked_surface = None;
+            self.desired.input = Some(blocked);
+        }
+    }
+
+    /// What the person has to hear about keys and clicks that didn't reach the PC.
+    pub fn lost_input(&self, now: Instant) -> Option<LostInput> {
+        let in_use = self.controller.focused().map(|surface| surface.window);
+        self.gap.lost(in_use, now).filter(|_| !self.soft_suspended)
+    }
+
+    fn input_path(&mut self) -> (&mut WorkInputTranslator, InputPath<'_>) {
+        let path = InputPath {
+            controller: &mut self.controller,
+            channels: self.channels.as_mut(),
+            route: self.routes.input.as_ref(),
+            gap: &mut self.gap,
+            now: Instant::now(),
+        };
+        (&mut self.media_input, path)
     }
 
     fn stop_input_route(&mut self) {
@@ -1486,13 +1563,17 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
     /// (`RWBN` kind 5/6) after display geometry, app launch/close/transfer, or presentation
     /// changes (B1). Retires `Service::Input` first to satisfy host `listener.rs:551`.
     pub fn request_video_renegotiation(&mut self) {
+        self.video_retry_attempts = 0;
+        self.ask_for_video();
+    }
+
+    /// Like [`Self::request_video_renegotiation`], without the quick retries if they were used up.
+    fn ask_for_video(&mut self) {
         if !self.is_active() || self.channels.is_none() {
             return;
         }
         self.video_request_gen = self.video_request_gen.saturating_add(1).max(1);
-        self.video_retry_attempts = 0;
         self.video_terminal_error = None;
-        self.pending_video_error_notice = None;
         self.desired.video = true;
         if self.routes.input.is_some() {
             self.stop_input_route();
@@ -1513,6 +1594,11 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
     /// window is gone then. If one comes back and stops again, tell the player.
     fn note_ended_window(&mut self, surface: SurfaceKey, now: Instant) {
         self.note_lost_picture(surface);
+        if self.desired.input == Some(surface) {
+            // The PC stops its keyboard right after. The request for a new layout can overtake that.
+            self.input_blocked_surface = Some(surface);
+            self.gap.picture_ended(surface.window, now);
+        }
         if self
             .layout_renewal
             .window_ended(surface, &self.controller, now)
@@ -1522,38 +1608,151 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
     }
 
     fn tell_window_keeps_failing(&mut self) {
-        self.window_notice = Some(en(
-            "The PC can’t show one of your windows right now. Nightjar keeps trying.",
-        ));
+        self.window_notice = Some(picture_note::WINDOW_KEEPS_FAILING);
+    }
+
+    /// Whether every window shows its picture again and none keeps failing.
+    pub fn windows_go_on(&self, now: Instant) -> bool {
+        self.lost_pictures.is_empty() && self.layout_renewal.windows_go_on(now)
     }
 
     /// Whether Work goes on without a window. The next one that opens shows by itself.
     pub fn no_window_open(&self) -> bool {
-        self.is_active() && self.layout_renewal.no_window()
+        self.is_active() && self.layout_renewal.no_window() && !self.shows_desktop()
+    }
+
+    /// The PC always has a desktop. Without a picture of it, the PC refused.
+    fn shows_desktop(&self) -> bool {
+        self.ticket.scope == "desktop"
+    }
+
+    /// A hidden window can't show a picture.
+    fn is_visible(&self, surface: SurfaceKey) -> bool {
+        self.windows
+            .descriptor(surface)
+            .is_some_and(|window| window.visible && !window.minimized)
+    }
+
+    /// Whether a window in view waits for a keyframe. A hidden one can wait until it is back.
+    fn misses_a_picture(&self) -> bool {
+        self.lost_pictures
+            .iter()
+            .any(|&surface| self.is_visible(surface))
     }
 
     /// The host sends keyframes only on request. After a lost picture, ask for one or the
-    /// window stays frozen until the next focus or layout change.
+    /// window stays frozen until the next focus or layout change. A request that failed is
+    /// repeated the same way.
     fn request_lost_keyframes(&mut self, now: Instant) {
         let media_video = &self.media_video;
         self.lost_pictures
             .retain(|&surface| media_video.needs_idr(surface));
-        // A hidden window can't show a picture. Its keyframe can wait until it is back.
-        let visible = self.lost_pictures.iter().any(|&surface| {
-            self.windows
-                .descriptor(surface)
-                .is_some_and(|window| window.visible && !window.minimized)
-        });
-        if !(visible || self.layout_renewal.no_window())
+        let failed = self.video_terminal_error.is_some();
+        let again = failed || self.layout_renewal.no_window();
+        if !(again || self.misses_a_picture())
             || self.soft_suspended
-            || self.desired.video
-            || self.video_terminal_error.is_some()
+            || (self.desired.video && !failed)
             || self.has_in_flight_rwbn()
+            || !self.layout_renewal.ask(now)
         {
             return;
         }
-        if self.layout_renewal.ask(now) {
+        if again {
+            self.ask_for_video();
+        } else {
             self.request_video_renegotiation();
+        }
+    }
+
+    /// The PC agreed, but nothing shows after a while.
+    fn note_overdue_picture(&mut self, now: Instant) {
+        if !self.picture.is_due() {
+            return;
+        }
+        let visible = !self.soft_suspended
+            && (self.window_did_not_open.is_some()
+                || self
+                    .windows
+                    .surface_keys()
+                    .into_iter()
+                    .any(|surface| self.is_visible(surface)));
+        if let Some(why) = self.picture.overdue(now, visible) {
+            eprintln!("nightjar: Work: {}", why.line());
+        }
+    }
+
+    /// The next layout tries them again. Until then their pictures count as not shown.
+    fn note_windows_that_did_not_open(&mut self, failed: Vec<(SurfaceKey, String)>) {
+        let why = failed.into_iter().next().map(|(_, why)| why);
+        if let Some(why) = &why
+            && self.window_did_not_open.as_ref() != Some(why)
+        {
+            eprintln!("nightjar: Work: a window can't open here ({why})");
+        }
+        self.window_did_not_open = why;
+    }
+
+    pub(super) fn note_shown_picture(&mut self) {
+        self.has_presented_frame = true;
+        if let Some(took) = self.picture.shown(Instant::now()) {
+            eprintln!(
+                "nightjar: Work: first picture {} ms after the PC's yes",
+                took.as_millis()
+            );
+        }
+    }
+
+    /// The PC refused, or its answer was no use, also after a few quick retries.
+    fn note_failed_request(&mut self, error: VideoError) {
+        let why = if error == VideoError::Denied {
+            NoPicture::Refused
+        } else {
+            NoPicture::UselessAnswer
+        };
+        if self.picture.failed(why) {
+            eprintln!(
+                "nightjar: Work: {} (request {}, {error:?})",
+                why.line(),
+                self.last_video_request
+            );
+        }
+    }
+
+    /// In a new layout every window has a new incarnation, and with several windows none has the
+    /// focus. The one in use before keeps it: its window here stays open, so no gesture follows.
+    fn keep_focus(&mut self, in_use: Option<SurfaceKey>) {
+        let Some(layout) = self.controller.snapshot() else {
+            return;
+        };
+        let same = in_use
+            .filter(|_| self.controller.focused().is_none())
+            .and_then(|old| layout.surfaces.iter().find(|s| s.key.window == old.window))
+            .map(|surface| surface.key);
+        if let Some(same) = same {
+            let _ = self.controller.focus_surface(same);
+        }
+    }
+
+    /// Which window asks for the PC's keyboard in a new layout.
+    fn hand_input_over(&mut self, live: &[SurfaceKey]) {
+        let blocked = self
+            .input_blocked_surface
+            .take()
+            .and_then(|old| live.iter().copied().find(|key| key.window == old.window));
+        if blocked.is_some() && self.desired.input.is_none() {
+            // The PC refused it, which may have ended the pictures too. Asking in every layout
+            // would end them again and again, so only the one more try is left, or a click.
+            self.input_blocked_surface = blocked;
+        } else if blocked.is_some() {
+            // It stopped together with the window's picture and goes on with it.
+            self.desired.input = blocked;
+            self.media_input.engage();
+        }
+        if self.endpoint.role == Role::Control
+            && self.desired.input.is_none_or(|key| !live.contains(&key))
+        {
+            let focused = self.controller.focused();
+            self.desired.input = focused.filter(|_| focused != self.input_blocked_surface);
         }
     }
 
@@ -1570,6 +1769,7 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         let Some(pending) = self.pending_video.take() else {
             return false;
         };
+        let in_use = self.controller.focused();
         let accept_result = {
             let Some(channels) = self.channels.as_mut() else {
                 return false;
@@ -1581,15 +1781,18 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         };
         match accept_result {
             Ok((video, _release_report)) => {
+                self.keep_focus(in_use);
                 self.video = Some(video);
                 self.video_revision = pending.revision;
                 self.video_retry_attempts = 0;
                 self.video_terminal_error = None;
-                self.pending_video_error_notice = None;
                 self.video_keyframe_needed_on_resume = false;
                 // The host starts every new subscription with a keyframe.
                 self.lost_pictures.clear();
-                if self.layout_renewal.accepted() {
+                if self
+                    .layout_renewal
+                    .accepted(&self.controller, Instant::now())
+                {
                     self.tell_window_keeps_failing();
                 }
                 if pending.request_gen >= self.video_request_gen {
@@ -1600,9 +1803,22 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                 self.authenticated_apps_video_revision = None;
                 self.authenticated_apps_track_count = 0;
                 self.pending_decode_pictures.clear();
-                let _ = self
-                    .windows
-                    .sync_from_controller_with_hook(&self.controller, before_destroy);
+                let windows = self.windows.sync_from_controller_with_hook(
+                    &self.controller,
+                    self.soft_suspended,
+                    before_destroy,
+                );
+                self.note_windows_that_did_not_open(windows.failed_creations);
+                if self.picture.agreed(Instant::now())
+                    && let Some(layout) = self.controller.snapshot()
+                {
+                    let sizes: Vec<String> = layout
+                        .surfaces
+                        .iter()
+                        .map(|s| format!("{}x{}", s.bounds.width, s.bounds.height))
+                        .collect();
+                    eprintln!("nightjar: Work: the PC shows {}", sizes.join(", "));
+                }
                 if self.soft_suspended {
                     // H2: If a previously in-flight video reply arrived while soft-suspended,
                     // keep windows cleared and mark every surface as needing a fresh keyframe!
@@ -1611,27 +1827,13 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                     self.mark_all_surfaces_idr_needed(None);
                     self.video_keyframe_needed_on_resume = true;
                 } else if let Some(applied) = self.controller.snapshot() {
-                    if applied.surfaces.is_empty() {
+                    let live: Vec<SurfaceKey> = applied.surfaces.iter().map(|s| s.key).collect();
+                    if live.is_empty() {
                         self.media_video.clear_all(sink);
                     } else {
-                        let live: Vec<SurfaceKey> =
-                            applied.surfaces.iter().map(|s| s.key).collect();
                         self.media_video.retain_surfaces(&live, sink);
                     }
-                    if self
-                        .input_blocked_surface
-                        .is_some_and(|blocked| !applied.surfaces.iter().any(|s| s.key == blocked))
-                    {
-                        self.input_blocked_surface = None;
-                    }
-                    if self.endpoint.role == Role::Control
-                        && self
-                            .desired
-                            .input
-                            .is_none_or(|key| !applied.surfaces.iter().any(|s| s.key == key))
-                    {
-                        self.desired.input = applied.focused;
-                    }
+                    self.hand_input_over(&live);
                 } else {
                     self.media_video.clear_all(sink);
                 }
@@ -1647,21 +1849,18 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                 false
             }
             Err(err) => {
-                // B1: Preserve `self.desired.video = true`; retry wire refusals / transient
-                // failures up to MAX_VIDEO_NEGOTIATION_RETRIES (wire REFUSED maps to `Denied`),
-                // then surface explicit terminal error without starving other channels.
+                // B1: Preserve `self.desired.video = true`; ask again at once up to
+                // MAX_VIDEO_NEGOTIATION_RETRIES times, then say why nothing shows and leave the
+                // other channels time between two requests: less and less often while a layout goes
+                // on, once a second while there is none.
                 self.desired.video = true;
-                if matches!(
-                    err,
-                    VideoError::Denied | VideoError::Conflict | VideoError::Unavailable
-                ) && self.video_retry_attempts < MAX_VIDEO_NEGOTIATION_RETRIES
-                {
+                if self.video_retry_attempts < MAX_VIDEO_NEGOTIATION_RETRIES {
                     self.video_retry_attempts = self.video_retry_attempts.saturating_add(1);
                 } else {
                     self.video_terminal_error = Some(err);
-                    self.pending_video_error_notice = Some(en(
-                        "Workstation video negotiation was rejected by the host.",
-                    ));
+                    self.note_failed_request(err);
+                    // The next request waits from now on.
+                    let _ = self.layout_renewal.ask(Instant::now());
                 }
                 self.reconcile_channels();
                 false
@@ -1678,11 +1877,16 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                 .layout_renewal
                 .refused(&self.controller, Instant::now())
         {
-            return !self.lost_pictures.is_empty();
+            return self.misses_a_picture();
         }
         if !self.has_host_video_tracks && self.video_retry_attempts < MAX_VIDEO_NEGOTIATION_RETRIES
         {
             return false;
+        }
+        if self.shows_desktop() {
+            self.note_failed_request(VideoError::Denied);
+        } else {
+            self.picture.no_window();
         }
         if !waited {
             self.pending_decode_pictures.clear();
@@ -1764,6 +1968,8 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
             && let Some(target) = self.desired.input
             && self.input_blocked_surface != Some(target)
             && self.routes.input_surface != Some(target)
+            && !self.focus_is_about_to_move()
+            && self.gap.settle(&self.controller, Instant::now())
         {
             if self.routes.input.is_some() {
                 self.stop_input_route();
@@ -1812,30 +2018,17 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         }
     }
 
-    /// Reconciles a new host [`SurfaceSnapshot`] across `WindowController`,
-    /// `MultiWindowManager`, and `WorkVideoAdapter`. Empty inventories clear
-    /// all previous surfaces and cached video frames cleanly (B1).
+    /// Installs a layout across `WindowController`, `MultiWindowManager`, and `WorkVideoAdapter`
+    /// without a PC. Work itself only shows the windows that the PC answers a request with.
+    #[cfg(test)]
     pub fn reconcile_snapshot<S: WorkVideoSink>(
         &mut self,
         snapshot: SurfaceSnapshot,
         sink: &mut S,
     ) -> Result<ReconcileReport, WindowError> {
-        self.reconcile_snapshot_with_hook(snapshot, sink, |_| {})
-    }
-
-    /// Reconciles a new host [`SurfaceSnapshot`], invoking `before_destroy` STRICTLY BEFORE
-    /// destroying any managed window or SDL renderer (H1).
-    pub fn reconcile_snapshot_with_hook<S: WorkVideoSink>(
-        &mut self,
-        snapshot: SurfaceSnapshot,
-        sink: &mut S,
-        before_destroy: impl FnMut(&[NativeWindowId]),
-    ) -> Result<ReconcileReport, WindowError> {
-        let report = self.windows.reconcile_snapshot_with_hook(
-            &mut self.controller,
-            snapshot,
-            before_destroy,
-        )?;
+        let report = self
+            .windows
+            .reconcile_snapshot(&mut self.controller, snapshot)?;
         if let Some(applied) = self.controller.snapshot() {
             if applied.surfaces.is_empty() {
                 self.pending_decode_pictures.clear();
@@ -1894,7 +2087,7 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                 .present_picture(video, &mut self.controller, picture, &mut bridge)?;
         }
         self.windows.mark_presented_revision(surface, revision);
-        self.has_presented_frame = true;
+        self.note_shown_picture();
         self.refresh_authenticated_window_apps();
         self.reconcile_channels();
         Ok(())
@@ -2152,6 +2345,7 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
             self.note_lost_picture(surface);
         }
         if let Some(picture) = received.picture {
+            self.picture.arrived(Instant::now());
             if sink.supports_async_decode() {
                 return self.enqueue_video_picture_async(picture, sink);
             }
@@ -2291,7 +2485,7 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                         self.media_video.clear_idr_needed(ticket.surface);
                         self.windows
                             .mark_presented_revision(ticket.surface, ticket.revision);
-                        self.has_presented_frame = true;
+                        self.note_shown_picture();
                         self.refresh_authenticated_window_apps();
                         self.reconcile_channels();
                         presented_any += 1;
@@ -2361,7 +2555,9 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                     let stale_bind = self.soft_suspended
                         || match route.service() {
                             Service::Input => {
-                                self.desired.input.is_none() || bound_surface != self.desired.input
+                                self.desired.input.is_none()
+                                    || bound_surface != self.desired.input
+                                    || !self.gap.settle(&self.controller, Instant::now())
                             }
                             Service::Playback => !self.desired.playback,
                             Service::Microphone => !self.desired.microphone,
@@ -2398,7 +2594,14 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                                     self.media_clipboard.set_access(negotiated_access);
                                 }
                             }
-                            Service::Input => self.input_blocked_surface = None,
+                            Service::Input => {
+                                self.clear_input_waits();
+                                let waited = self.gap.arrived(&self.controller);
+                                let (_, mut path) = self.input_path();
+                                for input in waited {
+                                    let _ = path.send(input);
+                                }
+                            }
                             Service::WebAuthn => {}
                         }
                     }
@@ -2422,16 +2625,16 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                         }
                         Service::Input => {
                             self.pending_input_surface = None;
-                            let _ = self.media_input.release_all_held(&mut self.controller);
+                            let _ = self.media_input.let_go(&mut self.controller);
                             // A host-initiated stop (or a locally rejected late
                             // bind for the still-desired surface) must not
                             // immediately rebind from every presented frame.
                             if self.endpoint.role == Role::Control
-                                && self.desired.input.is_some()
-                                && stopped_input_surface
-                                    .is_none_or(|stopped| Some(stopped) == self.desired.input)
+                                && let Some(surface) = self.desired.input
+                                && stopped_input_surface.is_none_or(|stopped| stopped == surface)
                             {
-                                self.input_blocked_surface = self.desired.input;
+                                self.input_blocked_surface = Some(surface);
+                                self.gap.ended(surface.window, Instant::now());
                             }
                         }
                         Service::WebAuthn => self.webauthn.on_channel_stopped(),
@@ -2481,11 +2684,13 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                             if !refused_is_obsolete {
                                 if self.endpoint.role == Role::Control {
                                     self.input_blocked_surface = refused_surface;
+                                    if let Some(surface) = refused_surface {
+                                        self.gap.refused(surface.window, Instant::now());
+                                    }
                                 }
-                                // Clear desired input on refusal so we do not tight-loop
-                                // until an explicit focus or pointer gesture retries it.
+                                // Clear desired input on refusal so we do not tight-loop.
                                 self.desired.input = None;
-                                let _ = self.media_input.release_all_held(&mut self.controller);
+                                let _ = self.media_input.let_go(&mut self.controller);
                             }
                         }
                         Service::WebAuthn => {
@@ -2579,7 +2784,17 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                 }
                 let _ = self.drain_decoded_video(sink);
                 self.flush_pending_file_cancels();
-                self.request_lost_keyframes(Instant::now());
+                let now = Instant::now();
+                self.request_lost_keyframes(now);
+                self.note_overdue_picture(now);
+                let waited = self.windows.waits_for_a_new_window();
+                self.windows.open_new_windows(now, self.soft_suspended);
+                if waited && !self.windows.waits_for_a_new_window() {
+                    // A slow computer needs a while to bring it onto the screen.
+                    self.new_window_opened = Some(Instant::now());
+                }
+                self.ask_again_for_input(now);
+                self.gap.settle(&self.controller, now);
                 self.reconcile_channels();
                 self.pump_file_transfers();
                 if self.transport_failed {
@@ -4032,6 +4247,7 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
     }
 
     /// Dispatches one queued [`InputId`] over the live TLS input route if bound.
+    #[cfg(test)]
     pub fn dispatch_input(&mut self, id: InputId) -> Result<(), InputError> {
         dispatch_over(
             self.channels.as_mut(),
@@ -4052,28 +4268,44 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         repeat: bool,
         sink: &mut S,
     ) -> Option<TeardownReport> {
-        if self.channels.is_some() && self.routes.input.is_none() {
-            if down && !repeat && is_release_input_chord(scancode, modifiers) {
-                return Some(self.handle_release_input(sink));
-            }
-            return None;
+        if down
+            && !repeat
+            && !is_modifier(scancode)
+            && self
+                .new_window_opened
+                .is_some_and(|at| at.elapsed() >= NEW_FOCUS_SOON)
+        {
+            self.new_window_opened = None;
         }
-        let mut channels = self.channels.as_mut();
-        let route = self.routes.input.as_ref();
-        let key = self.media_input.queue_sdl_key(
-            &mut self.controller,
-            scancode,
-            modifiers,
-            down,
-            repeat,
-            |controller, id| {
-                let _ = dispatch_over(channels.as_deref_mut(), route, controller, id);
-            },
-        );
+        // A key that is held down goes on once the window has its input again.
+        if self.waits_for_input() && (repeat || !self.keeps_input()) {
+            let releases = down && !repeat && is_release_input_chord(scancode, modifiers);
+            return releases.then(|| self.handle_release_input(sink));
+        }
+        let (keys, mut path) = self.input_path();
+        let key = keys.queue_sdl_key(&mut path, scancode, modifiers, down, repeat);
         match key {
             Ok(TranslatedKey::ReleaseInput) => Some(self.handle_release_input(sink)),
             _ => None,
         }
+    }
+
+    fn waits_for_input(&self) -> bool {
+        self.channels.is_some() && self.routes.input.is_none()
+    }
+
+    /// Whether the person goes to another window. Letters they still hold don't go on in that one,
+    /// also if the one `before` has no input just now.
+    fn leaves_for(&self, before: Option<SurfaceKey>, next: SurfaceKey) -> bool {
+        match self.routes.input_surface {
+            Some(with_input) => with_input != next,
+            None => before.is_none_or(|before| before.window != next.window),
+        }
+    }
+
+    /// Whether what the person types is meant for the PC.
+    fn keeps_input(&self) -> bool {
+        self.endpoint.role == Role::Control && !self.soft_suspended
     }
 
     /// Handles a pointer event targeting one managed surface window.
@@ -4103,19 +4335,16 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
             } else if let Some((access, _)) = self.desired.clipboard {
                 self.media_clipboard.set_access(access);
             }
-            let switched_surface = self
-                .routes
-                .input_surface
-                .is_some_and(|previous| previous != surface);
+            let switched_surface = self.leaves_for(self.controller.focused(), surface);
             if switched_surface {
                 self.release_active_pen();
-                let _ = self.media_input.release_all_held(&mut self.controller);
-                self.media_input.engage();
+                let _ = self.media_input.let_go(&mut self.controller);
             }
             let _ = self.windows.focus_surface(&mut self.controller, surface);
             let focused = self.controller.focused().unwrap_or(surface);
             let _ = self.webauthn.set_focused(true);
-            self.input_blocked_surface = None;
+            self.clear_input_waits();
+            self.gap.chosen(focused.window, Instant::now());
             if self.endpoint.role == Role::Control {
                 self.desired.input = Some(focused);
             }
@@ -4125,21 +4354,35 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
                 self.routes.input_surface = None;
             }
             self.reconcile_channels();
-            if self.channels.is_some() {
-                // Consume the retry gesture rather than recording a local
-                // event that would conflict with or replay into the new route.
+            if self.routes.input.is_some() {
+                // The PC ends this input in a moment, with the window's picture.
                 return;
             }
         }
-        if self.channels.is_some() && self.routes.input.is_none() {
+        let Some(window) = self.windows.descriptor(surface) else {
+            return;
+        };
+        // A click into a black window only wakes it up. Nobody can aim there.
+        if self.waits_for_input() && (window.frame_cleared || !self.keeps_input()) {
             return;
         }
-        if let Ok(id) = self
-            .windows
-            .queue_pointer(&mut self.controller, surface, x, y, action)
-        {
-            let _ = self.dispatch_input(id);
+        let size = ViewSize {
+            width: window.bounds.width,
+            height: window.bounds.height,
+        };
+        let input = LocalInput::Pointer {
+            surface,
+            seen: self.windows.picture_window(surface).unwrap_or(size),
+            view: window.view_size,
+            x,
+            y,
+            action,
+        };
+        let (keys, mut path) = self.input_path();
+        if down {
+            keys.press_modifiers(&mut path);
         }
+        let _ = path.send(input);
     }
 
     /// Handles a native mouse wheel event (`SDL_EVENT_MOUSE_WHEEL`) targeting one
@@ -4178,6 +4421,8 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         let Some((tick_x, tick_y)) = self.media_input.translate_wheel_ticks(dx, dy, flipped) else {
             return 0;
         };
+        let (keys, mut path) = self.input_path();
+        keys.press_modifiers(&mut path);
         if let (Some(channels), Some(route)) = (self.channels.as_mut(), self.routes.input.as_ref())
         {
             match channels.send_wheel(&mut self.controller, route, px, py, tick_x, tick_y) {
@@ -4313,7 +4558,6 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
             self.video_request_gen = self.video_request_gen.saturating_add(1).max(1);
             self.video_retry_attempts = 0;
             self.video_terminal_error = None;
-            self.pending_video_error_notice = None;
             self.desired.video = true;
         }
     }
@@ -4322,20 +4566,19 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
     /// previous surface on `A -> B` switches, re-engages local input, updates `desired.input`,
     /// retires the previous surface's input route, and reconciles live TLS channels (H2).
     pub fn handle_window_focus(&mut self, surface: SurfaceKey) {
-        self.input_blocked_surface = None;
+        self.clear_input_waits();
+        let before = self.controller.focused();
         let focused = self
             .windows
             .focus_surface(&mut self.controller, surface)
             .ok()
             .and_then(|c| c.current)
             .unwrap_or(surface);
-        let switched_surface = self
-            .routes
-            .input_surface
-            .is_some_and(|prev| prev != focused);
+        self.gap.chosen(focused.window, Instant::now());
+        let switched_surface = self.leaves_for(before, focused);
         if switched_surface {
             self.release_active_pen();
-            let _ = self.media_input.release_all_held(&mut self.controller);
+            let _ = self.media_input.let_go(&mut self.controller);
         }
         self.media_input.engage();
         if self.soft_suspended {
@@ -4495,7 +4738,8 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         self.confirmed_clipboard_access = None;
         self.pending_clipboard_bind = None;
         self.desired.input = None;
-        self.input_blocked_surface = None;
+        self.clear_input_waits();
+        self.gap.left(Instant::now());
         self.sync_channels();
         TeardownReport {
             reason,
@@ -4523,6 +4767,7 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         sink: &mut S,
         before_destroy: impl FnMut(&[NativeWindowId]),
     ) -> TeardownReport {
+        eprintln!("nightjar: Work: ended ({reason:?})");
         self.release_active_pen();
         self.active = false;
         self.soft_suspended = false;
@@ -4565,7 +4810,6 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         self.confirmed_clipboard_access = None;
         self.video_retry_attempts = 0;
         self.video_terminal_error = None;
-        self.pending_video_error_notice = None;
         // M3: Truncate & unlink open verified staging handles BEFORE releasing reservations.
         for job in self.pending_download_publishes.drain(..) {
             cleanup_verified_staging_handle(Some(job.handle), Some(&job.staging_path));
@@ -4600,7 +4844,8 @@ impl<B: NativeWindowBackend> WorkSessionRuntime<B> {
         }
         self.routes.clear();
         self.pending_input_surface = None;
-        self.input_blocked_surface = None;
+        self.clear_input_waits();
+        self.gap.left(Instant::now());
         #[cfg(test)]
         if let Some(trace) = self.drop_trace.as_ref()
             && let Ok(mut guard) = trace.lock()
@@ -4657,6 +4902,58 @@ impl<B: NativeWindowBackend> Drop for WorkSessionRuntime<B> {
         if self.active || self.windows.surface_count() > 0 || self.channels.is_some() {
             self.shutdown_now();
         }
+    }
+}
+
+/// The way of a key or click to the window in use: over its input to the PC, or into what waits for
+/// one.
+struct InputPath<'a> {
+    controller: &'a mut WindowController,
+    channels: Option<&'a mut Channels>,
+    route: Option<&'a Route>,
+    gap: &'a mut InputGap,
+    now: Instant,
+}
+
+impl InputPath<'_> {
+    fn waits(&self) -> bool {
+        self.channels.is_some() && self.route.is_none()
+    }
+
+    fn send(&mut self, input: LocalInput) -> Result<(), WindowError> {
+        if self.waits() {
+            self.gap.keep(self.controller, input, self.now);
+            return Ok(());
+        }
+        let queued = self.controller.queue_local(input);
+        let sent = queued.is_ok_and(|id| {
+            let channels = self.channels.as_deref_mut();
+            dispatch_over(channels, self.route, self.controller, id).is_ok()
+        });
+        if sent {
+            self.gap.sent(self.controller, input, self.now);
+        } else {
+            self.gap.failed(input, self.now);
+        }
+        queued.map(|_| ())
+    }
+}
+
+impl KeySink for InputPath<'_> {
+    fn holds(&self, code: u16) -> bool {
+        let code = u32::from(code);
+        if self.waits() {
+            self.gap.holds_key(code)
+        } else {
+            self.controller.holds_key(code)
+        }
+    }
+
+    fn queue(&mut self, code: u16, down: bool) -> Result<(), WindowError> {
+        self.send(LocalInput::Key {
+            code: u32::from(code),
+            down,
+        })
     }
 }
 

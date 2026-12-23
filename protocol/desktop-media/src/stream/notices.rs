@@ -19,14 +19,18 @@ impl Streaming {
                 notices.push(Notice::HistogramFailed(text));
             }
         }
+        // The bitrate the PC has just taken, as it was asked for.
+        let mut just_set = None;
         for notice in notices {
             match notice {
                 Notice::Terminated(code) => {
                     self.exit.get_or_insert(Exit::Terminated(code));
                 }
                 Notice::DecoderFallback(text) => {
-                    self.decoder_fallback_notice = Some(text.clone());
-                    if !self.settings.hide_connection_warnings {
+                    let hidden = self.settings.hide_connection_warnings;
+                    let toast = self.software_decoding.began(text, hidden, Instant::now());
+                    self.needs_redraw = true;
+                    if let Some(text) = toast {
                         self.show_toast(text);
                     }
                 }
@@ -232,9 +236,13 @@ impl Streaming {
                     self.bitrate_busy = false;
                     match result {
                         Ok(kbps) => {
+                            just_set = Some(requested);
                             self.client_took_bitrate = true;
                             self.facts.bitrate_kbps = i32::try_from(kbps).unwrap_or(i32::MAX);
-                            self.bitrate_kbps = kbps;
+                            // Moved on since: the slider keeps where it stands.
+                            if self.bitrate_kbps == requested {
+                                self.bitrate_kbps = kbps;
+                            }
                             if let Some(rates) = &mut self.rate_change {
                                 rates.bitrate_set(kbps, self.started.elapsed().as_millis() as u64);
                             }
@@ -264,7 +272,12 @@ impl Streaming {
                     if let Some(kbps) = kbps.filter(|kbps| *kbps > 0) {
                         self.client_took_bitrate = true;
                         self.facts.bitrate_kbps = i32::try_from(kbps).unwrap_or(i32::MAX);
-                        self.bitrate_kbps = kbps;
+                        super::adaptation::show_doctors_bitrate(
+                            &mut self.bitrate_kbps,
+                            self.bitrate_again,
+                            self.adaptive_bitrate,
+                            kbps,
+                        );
                         if let Some(rates) = &mut self.rate_change {
                             rates.bitrate_set(kbps, self.started.elapsed().as_millis() as u64);
                         }
@@ -300,6 +313,14 @@ impl Streaming {
                 | Notice::Started => {}
             }
         }
+        if let Some(kbps) = super::adaptation::waiting_bitrate(
+            &mut self.bitrate_again,
+            self.bitrate_busy,
+            self.adaptive_bitrate,
+            just_set,
+        ) {
+            self.set_bitrate(kbps);
+        }
         self.poll_guests();
         self.poll_party_audio();
         self.poll_spatial_sound();
@@ -317,7 +338,7 @@ impl Streaming {
         let sc26_input = (self.settings.controllers && self.facts.role != AppRole::RemoteMonitor)
             .then(|| self.session.input_handle());
         let sc26_send_live = sc26_live_forwarding_allowed(
-            self.menu_visible,
+            (self.menu_visible && !self.split_pads_play()) || self.split_input_held(),
             self.curtain_down(),
             virtual_keyboard_open || self.radial_wheel_visible,
             self.pads_focused(),
@@ -684,11 +705,6 @@ impl Streaming {
     /// same words as its toast, for as long as the stream runs.
     pub fn launch_notice(&self) -> Option<&str> {
         self.launch_notice.as_deref()
-    }
-
-    /// Persistent notice when decoding fell back to software during this stream.
-    pub fn decoder_fallback_notice(&self) -> Option<&str> {
-        self.decoder_fallback_notice.as_deref()
     }
 
     /// The load of the PC's video encoder as last read, for the Control Center's Picture page;

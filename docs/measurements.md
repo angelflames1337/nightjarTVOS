@@ -102,6 +102,83 @@ panel's rate, **Balanced** gives each frame the next free refresh: 0.10 % of dis
 expected at 120 fps on a 120 Hz screen, against 7.73 % without it, for about one refresh more delay
 than **Lowest latency** (25 against 17 ms receive to present, medians).
 
+**Frames shown twice at 120 fps on a 120 Hz screen**
+([#291](https://github.com/RamazanKara/Rubylight/issues/291)). Up to 8.1.0 **Balanced** and **Smoothest
+video** gave the refresh kept in reserve back after 0.3 seconds although frames still needed it, and
+asked the PC to have frames ready right at the moment the screen takes them. A frame that missed it left
+the one before up for two refreshes, and soon afterwards another was never seen. Now the reserve stays
+while frames need it, and the PC is asked for them 2 ms earlier
+([the rule](video-and-latency.md#refresh-rate-and-vrr)). Android names that moment, but of the frames
+handed over less than 0.2 ms before it 98 in 100 came a refresh late on the handheld below and 64 in 100
+on a phone with Android 17, and still 11 and 16 in 100 of those 0.4 to 0.6 ms before it. Where the
+reserve stays, half a millisecond is therefore counted on top.
+
+**Balanced** measured on a Retroid Pocket 6 (Android 13, 120 Hz, **Render through Vulkan** off) with
+test builds that have both rules, about 42 s per run in the order 8.1.0, now, now, 8.1.0. In the first
+row there was no PC, the app played the frames from a file, and the last run is missing. The last three
+rows were measured before the half millisecond was added. The app handed frames from a stock to the
+decoder at recorded arrival times, so that every run got the same connection: once without its frames
+over 3 ms late (even), once with them, up to 32 ms late (uneven).
+
+| Game, connection | Shown twice a minute, 8.1.0 | Now | Decoder to screen, 8.1.0 | Now |
+| --- | --- | --- | --- | --- |
+| The stream's rate, even | 55 | 7, 4 | 16.6 ms | 19.3, 19.5 ms |
+| The stream's rate, uneven | 108, 125 | 68, 68 | 17.8, 17.8 ms | 20.2, 20.4 ms |
+| Twice the stream's rate, uneven | 145, 138 | 82, 78 | 17.0, 17.0 ms | 19.8, 20.1 ms |
+| Twice the stream's rate, even | 63, 98 | 4, 3 | 14.6, 14.9 ms | 15.5, 15.5 ms |
+| 1.55 times the stream's rate, even | 65, 78 | 7, 6 | 15.2, 15.5 ms | 16.1, 15.8 ms |
+| The stream's rate, always 2 ms before the latest moment, even | 94, 118 | 6 (one run) | 15.0, 15.4 ms | 20.5 ms |
+
+On the even connection about as many frames were never seen as were shown twice; on the uneven one 88 to
+115 a minute before and 38 to 59 now. The PC can move its capture only for a game faster than the
+stream. The frames of a game at the stream's rate drift past the latest moment, and its rows count the
+42 s of one such pass, from 3 ms before that moment on. In the last row they were held just before it:
+about one frame in 50 came too late there, so the reserve stayed for all of them, for 5 ms. The first
+three rows cost 2.5 to 3.1 ms, one pair of five 0.1 ms more than the 3 ms set as the limit before the
+runs. The half millisecond alone took the first row's game from 19 and 21 repeats a minute to 9 and 7.
+
+On a screen of 120 Hz or more both modes do all of this, on a slower one **Smoothest video** too and
+**Balanced** within a limit. **Smoothest video** was measured there in the same way, on the same
+handheld at 60 Hz with a game at the stream's rate of 60 fps and the even connection, the first two rows
+without a PC:
+
+| **Smoothest video** at 60 Hz, frames ready | Shown twice a minute, 8.1.0 | Now | Decoder to screen, 8.1.0 | Now |
+| --- | --- | --- | --- | --- |
+| One whole pass through the refresh, 60 s | 27 | 8 | 25.5 ms | 26.7 ms |
+| Drifting past the latest moment, 42 s | 135, 105 | 1, 1 | 28.4, 28.7 ms | 32.9, 32.8 ms |
+| Always 13 ms before it | 1, 3 | 3, 1 | 28.4, 28.3 ms | 28.5, 28.4 ms |
+| Always 1.5 ms before it | 210, 219 | 1, 1 | 28.2, 27.0 ms | 33.8, 33.8 ms |
+
+As many frames were never seen as were shown twice. Such a game drifts through the whole refresh again
+and again, and most of the time its frames are far from that moment: over the whole pass in the first
+row they showed 1.3 ms later than in 8.1.0. While they drift past it, it is 4.5 and 4.0 ms, more than
+the 3 ms set as the limit before the runs. The half millisecond alone took that stretch from 22, 16, 24
+and 20 repeats a minute to 0, 0, 0 and 3, for 1.5, 0.9, 1.4 and 1.1 ms more; its own limit, 1 ms more in
+each pair, was missed in three of four. Both count all the same, because even motion is what this mode
+is for. The last two rows were measured without the half millisecond. The last one is no upper limit: in
+8.1.0 so many frames were late there that the reserve was mostly in use as well. With fewer late ones it
+costs up to one refresh, 16.7 ms at 60 Hz.
+
+A refresh of reserve costs more on a slower screen. There **Balanced** keeps it while frames need it
+until it has added 2 ms to each frame in the long run; at a stretch that is about 11 seconds of reserve
+at 60 Hz. Then it gives it back after 0.3 seconds until half of what it added is made up for. In one
+whole pass through the refresh at 60 Hz, two minutes with a game at the stream's rate, 29 frames a
+minute were shown twice without the reserve and 6 with it, for 0.9 ms more. Frames that keep arriving
+just before the latest moment use the limit up: by a model of the rule, at 1.5 ms before it, still 269 a
+minute are shown twice instead of 319, for 2 ms more. **Balanced** doesn't count the half millisecond
+there: at the stream's rate, without the reserve, that took 133 and 101 repeats a minute to 40 and 36
+for 2 ms more, over the limit of 1 ms set for it before the run. Asking the PC 2 ms earlier helps it all
+the same, in games faster than the stream. The same handheld at 60 Hz, 42 s per run; the first two pairs
+of runs in the first row had a PC, in all others the app played the frames from a file. They were
+measured without the reserve:
+
+| **Balanced** at 60 Hz: game, connection | Shown twice a minute, 8.1.0 | Now | Decoder to screen, 8.1.0 | Now |
+| --- | --- | --- | --- | --- |
+| Twice the stream's rate, even | 69, 60, 76, 80 | 1, 4, 6, 7 | 23.2, 22.7, 23.5, 24.1 ms | 23.2, 23.2, 23.2, 23.3 ms |
+| 1.55 times the stream's rate, even | 109, 95 | 4, 3 | 25.9, 26.2 ms | 24.3, 24.1 ms |
+| Twice the stream's rate, uneven | 102, 82 | 32, 32 | 25.3, 24.6 ms | 25.1, 24.6 ms |
+| 1.55 times the stream's rate, uneven | 96, 108 | 26, 35 | 26.8, 30.1 ms | 25.7, 25.8 ms |
+
 ## A Shield's display queue
 
 On an NVIDIA Shield the display's own queue held one buffer too many, and input-to-output time rose

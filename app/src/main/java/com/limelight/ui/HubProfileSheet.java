@@ -1,70 +1,53 @@
 package com.limelight.ui;
 
 import android.app.Activity;
+import android.content.Context;
 import android.widget.LinearLayout;
-import android.widget.Toast;
 
 import com.limelight.R;
-import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.nativeapi.HubSyncController;
-import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.Json;
-import com.limelight.preferences.HostStreamProfile;
-import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.utils.Dialog;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.Locale;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Synced Host Hub profiles, host-override badges, and concurrent-edit conflict chooser rendered
- * in Nightjar's zero-blur Material {@link ActionSheet} with full D-pad/TV and TalkBack support.
+ * What a PC has set itself for this device and for its games, in Nightjar's zero-blur Material {@link ActionSheet} with full
+ * D-pad/TV and TalkBack support.
  */
 public final class HubProfileSheet {
+    /** Where the PC keeps what it sets for this device in every game. */
+    private static final int ALL_GAMES = 0;
+
     private HubProfileSheet() {}
 
-    /** Opens the synced profiles & host-overrides sheet for {@code hostUuid} (optional {@code appId}). */
-    public static void show(Activity activity, ComputerDetails computer, int appId,
-                            HubSyncController.HubBackend backend) {
-        show(activity, computer, appId, backend, null);
+    /** Whether there is something to open the sheet for: a PC that has set nothing gets no row leading to an empty sheet. */
+    public static boolean hasContent(Context context, String hostUuid) {
+        return !setOnPc(HubSyncController.lastState(context, hostUuid).snapshot).isEmpty();
     }
 
-    /**
-     * Opens the synced profiles & host-overrides sheet, invoking {@code onProfileApplied} after
-     * a synced profile's stream overrides are applied to the PC's {@link HostStreamProfile}.
-     */
-    public static void show(Activity activity, ComputerDetails computer, int appId,
-                            HubSyncController.HubBackend backend, Runnable onProfileApplied) {
-        ActionSheet sheet = buildSheet(activity, computer, appId, backend, onProfileApplied);
+    /** Opens the sheet of what {@code computer} has set for this device and its games. */
+    public static void show(Activity activity, ComputerDetails computer) {
+        ActionSheet sheet = buildSheet(activity, computer);
         if (sheet != null) {
             sheet.show();
         }
     }
 
-    static ActionSheet buildSheet(Activity activity, ComputerDetails computer, int appId,
-                                  HubSyncController.HubBackend backend, Runnable onProfileApplied) {
+    static ActionSheet buildSheet(Activity activity, ComputerDetails computer) {
         if (activity == null || computer == null || computer.uuid == null) return null;
-        HubSyncController.HostState state = HubSyncController.stateFor(activity, computer.uuid);
         ActionSheet sheet = new ActionSheet(activity, activity.getString(R.string.hub_sync_sheet_title));
-        sheet.setSubtitle(statusText(activity, state));
+        sheet.setSubtitle(computer.displayName());
         LinearLayout group = sheet.addGroup();
-
-        if (state.status == HubSyncController.SyncStatus.PERMISSION_DENIED) {
-            sheet.addNote(group, activity.getString(R.string.hub_sync_permission_denied), true);
-        } else if (state.status == HubSyncController.SyncStatus.OFFLINE_DEGRADED && !state.outbox.isEmpty()) {
-            sheet.addNote(group, activity.getString(R.string.hub_sync_offline_saved), false);
-        }
-
-        if (state.pendingConflict != null) {
-            HubSyncController.HubBackend effective =
-                    backend != null ? backend : HubSyncController.backendFor(activity, computer);
-            addConflictSection(activity, sheet, group, computer.uuid, state.pendingConflict, effective);
-        }
-
-        addOverrideSection(activity, sheet, group, state.snapshot, appId);
-        addProfilesSection(activity, sheet, group, computer.uuid, state.snapshot, onProfileApplied);
+        addSetOnPc(activity, sheet, group, computer, setOnPc(HubSyncController.stateFor(activity, computer.uuid).snapshot));
         for (int i = 0; i < group.getChildCount(); i++) {
             android.view.View child = group.getChildAt(i);
             if (child instanceof com.google.android.material.button.MaterialButton
@@ -76,260 +59,82 @@ public final class HubProfileSheet {
         return sheet;
     }
 
-    /**
-     * Copies supported fields from a synced profile's {@code stream} JSON object into {@code target}.
-     *
-     * @return {@code true} if at least one applicable stream override was written.
-     */
-    public static boolean applyStreamFields(HostStreamProfile target, Json.Obj stream) {
-        if (target == null || stream == null) return false;
-        boolean applied = false;
-
-        int w = stream.optInt("width", 0);
-        int h = stream.optInt("height", 0);
-        if (w >= 64 && w <= 16384 && h >= 64 && h <= 16384) {
-            target.nativeResolution = false;
-            target.width = w;
-            target.height = h;
-            applied = true;
-        }
-
-        int fps = stream.optInt("fps", 0);
-        int refreshX100 = fps * 100;
-        if (fps > 0 && refreshX100 >= 100 && refreshX100 <= 100000) {
-            target.refreshRateX100 = refreshX100;
-            applied = true;
-        }
-
-        int bitrateKbps = stream.optInt("bitrate_kbps", 0);
-        if (bitrateKbps >= 500 && bitrateKbps <= StreamConfiguration.PYROWAVE_MAX_BITRATE_KBPS) {
-            target.bitrate = bitrateKbps;
-            applied = true;
-        }
-
-        PreferenceConfiguration.FormatOption codec = parseCodec(stream.optString("codec", null));
-        if (codec != null) {
-            target.codec = codec;
-            applied = true;
-        }
-
-        Object hdrRaw = stream.raw("hdr");
-        if (hdrRaw instanceof Boolean) {
-            target.hdr = (Boolean) hdrRaw;
-            applied = true;
-        }
-
-        UpscalingPolicy.Mode upscaling = parseUpscaling(stream.optString("upscaling", null));
-        if (upscaling != null) {
-            target.upscalingMode = upscaling;
-            applied = true;
-        }
-
-        int scale = stream.optInt("resolution_scale_pct", 0);
-        if (scale >= 50 && scale <= 200) {
-            target.renderScale = scale;
-            applied = true;
-        }
-
-        Object hostAudioRaw = stream.raw("play_audio_on_host");
-        if (hostAudioRaw instanceof Boolean) {
-            target.playHostAudio = (Boolean) hostAudioRaw;
-            applied = true;
-        }
-
-        return applied;
-    }
-
-    /** Whether {@code stream} contains at least one field applicable to {@link HostStreamProfile}. */
-    public static boolean hasApplicableStreamFields(Json.Obj stream) {
-        return applyStreamFields(new HostStreamProfile(), stream);
-    }
-
-    private static PreferenceConfiguration.FormatOption parseCodec(String raw) {
-        if (raw == null || raw.isEmpty()) return null;
-        switch (raw.trim().toLowerCase(Locale.ROOT)) {
-            case "auto":
-                return PreferenceConfiguration.FormatOption.AUTO;
-            case "h264":
-            case "neverh265":
-            case "force_h264":
-                return PreferenceConfiguration.FormatOption.FORCE_H264;
-            case "hevc":
-            case "h265":
-            case "forceh265":
-            case "force_hevc":
-                return PreferenceConfiguration.FormatOption.FORCE_HEVC;
-            case "av1":
-            case "forceav1":
-            case "force_av1":
-                return PreferenceConfiguration.FormatOption.FORCE_AV1;
-            case "pyrowave":
-            case "forcepyrowave":
-            case "force_pyrowave":
-                return PreferenceConfiguration.FormatOption.FORCE_PYROWAVE;
-            default:
-                return null;
-        }
-    }
-
-    private static UpscalingPolicy.Mode parseUpscaling(String raw) {
-        if (raw == null || raw.isEmpty()) return null;
-        switch (raw.trim().toLowerCase(Locale.ROOT)) {
-            case "off":
-                return UpscalingPolicy.Mode.OFF;
-            case "bilinear":
-                return UpscalingPolicy.Mode.BILINEAR;
-            case "fsr1":
-                return UpscalingPolicy.Mode.FSR1;
-            case "sgsr1":
-            case "sgsr2":
-                return UpscalingPolicy.Mode.SGSR1;
-            default:
-                return null;
-        }
-    }
-
-    private static String statusText(Activity activity, HubSyncController.HostState state) {
-        if (state.pendingConflict != null) {
-            return activity.getString(R.string.hub_sync_conflict_title);
-        }
-        if (state.snapshot != null) {
-            return activity.getString(R.string.hub_sync_revision,
-                    state.snapshot.optLong("snapshot_revision", 1L));
-        }
-        return activity.getString(R.string.hub_sync_not_loaded);
-    }
-
-    private static void addConflictSection(Activity activity, ActionSheet sheet, LinearLayout group,
-                                           String hostUuid, Json.Obj conflict,
-                                           HubSyncController.HubBackend backend) {
-        sheet.addSection(group, R.string.hub_sync_conflict_title);
-        sheet.addNote(group, activity.getString(R.string.hub_sync_conflict_body), true);
-        sheet.addAction(group, R.drawable.ic_arrow_back, activity.getString(R.string.hub_sync_keep_mine))
-                .setOnClickListener(v -> {
-                    HubSyncController.resolveConflictAsync(activity, hostUuid, "keep_mine", backend);
-                    sheet.dismiss();
-                });
-        sheet.addAction(group, R.drawable.ic_monitor, activity.getString(R.string.hub_sync_use_pc))
-                .setOnClickListener(v -> {
-                    HubSyncController.resolveConflictAsync(activity, hostUuid, "use_host", backend);
-                    sheet.dismiss();
-                });
-        sheet.addAction(group, R.drawable.ic_copy, activity.getString(R.string.hub_sync_save_copy))
-                .setOnClickListener(v -> {
-                    HubSyncController.resolveConflictAsync(activity, hostUuid, "save_copy", backend);
-                    sheet.dismiss();
-                });
-    }
-
-    private static void addOverrideSection(Activity activity, ActionSheet sheet, LinearLayout group,
-                                           Json.Obj snapshot, int appId) {
-        if (snapshot == null) return;
-        Json.Arr overrides = snapshot.optArray("host_overrides_summary");
-        if (overrides == null || overrides.length() == 0) return;
-        Set<String> keys = new LinkedHashSet<>();
-        for (int i = 0; i < overrides.length(); i++) {
+    /** The settings the PC has set, by the id of the game they count for, or {@link #ALL_GAMES}. */
+    private static Map<Integer, Set<String>> setOnPc(Json.Obj snapshot) {
+        Map<Integer, Set<String>> set = new LinkedHashMap<>();
+        Json.Arr overrides = snapshot == null ? null : snapshot.optArray("host_overrides_summary");
+        for (int i = 0; overrides != null && i < overrides.length(); i++) {
             Json.Obj entry = overrides.optObject(i);
-            if (entry == null) continue;
-            long targetApp = entry.optLong("app_id", 0L);
-            if (targetApp == appId || targetApp == 0L) {
-                Json.Arr locked = entry.optArray("locked_keys");
-                if (locked != null) {
-                    for (int j = 0; j < locked.length(); j++) {
-                        String key = locked.optString(j, "");
-                        if (!key.isEmpty()) keys.add(key);
-                    }
+            Json.Arr settings = entry == null ? null : entry.optArray("locked_keys");
+            for (int j = 0; settings != null && j < settings.length(); j++) {
+                String setting = settings.optString(j, "");
+                // A game can come twice: with what is set for it, and with what is set for it on this device.
+                if (!setting.isEmpty()) {
+                    set.computeIfAbsent((int) entry.optLong("app_id", ALL_GAMES), id -> new LinkedHashSet<>()).add(setting);
                 }
             }
         }
-        if (keys.isEmpty()) return;
-        sheet.addSection(group, R.string.hub_override_badge);
-        sheet.addAction(group, R.drawable.ic_speed, activity.getString(R.string.hub_override_badge))
-                .setOnClickListener(v -> Dialog.displayDialog(
-                        activity,
-                        activity.getString(R.string.hub_override_badge),
-                        activity.getString(R.string.hub_override_explain, String.join(", ", keys)),
-                        false));
+        return set;
     }
 
-    private static void addProfilesSection(Activity activity, ActionSheet sheet, LinearLayout group,
-                                           String hostUuid, Json.Obj snapshot, Runnable onProfileApplied) {
-        if (snapshot == null) return;
-        Json.Arr profiles = snapshot.optArray("profiles");
-        if (profiles == null || profiles.length() == 0) {
-            sheet.addNote(group, activity.getString(R.string.hub_sync_no_profiles), false);
-            return;
+    /** What counts in every game comes first, then the games by name. A row's press says what goes before what. */
+    private static void addSetOnPc(Activity activity, ActionSheet sheet, LinearLayout group, ComputerDetails computer,
+                                   Map<Integer, Set<String>> set) {
+        List<Integer> games = new ArrayList<>(set.keySet());
+        games.remove((Integer) ALL_GAMES);
+        Map<Integer, NvApp> known = games.isEmpty() ? Collections.emptyMap() : HubSyncController.loadKnownApps(activity, computer);
+        Map<Integer, String> names = new LinkedHashMap<>();
+        for (int id : games) {
+            NvApp game = known.get(id);
+            names.put(id, game != null ? game.getAppName() : activity.getString(R.string.host_details_running_app, id));
         }
-        sheet.addSection(group, R.string.hub_sync_profiles_section);
-        for (int i = 0; i < profiles.length(); i++) {
-            Json.Obj p = profiles.optObject(i);
-            if (p == null) continue;
-            String name = p.optString("name", p.optString("id"));
-            Json.Obj stream = p.optObject("stream");
-            String desc = summarizeStream(activity, stream);
-            if (hasApplicableStreamFields(stream)) {
-                String label = desc.isEmpty() ? name : name + " · " + desc;
-                sheet.addAction(group, R.drawable.ic_monitor, label).setOnClickListener(v -> {
-                    HostStreamProfile existing = HostStreamProfile.load(activity, hostUuid);
-                    HostStreamProfile updated = existing != null ? existing : new HostStreamProfile();
-                    if (applyStreamFields(updated, stream)) {
-                        updated.save(activity, hostUuid);
-                        Toast.makeText(activity, R.string.host_profile_saved, Toast.LENGTH_SHORT).show();
-                        if (onProfileApplied != null) onProfileApplied.run();
-                    }
-                    sheet.dismiss();
-                });
-            } else {
-                sheet.addInfo(group, name, desc);
-            }
+        games.sort((a, b) -> names.get(a).compareToIgnoreCase(names.get(b)));
+        if (set.containsKey(ALL_GAMES)) {
+            addSetRow(activity, sheet, group, R.drawable.ic_monitor, activity.getString(R.string.console_all_games_title), set.get(ALL_GAMES));
         }
+        for (int id : games) addSetRow(activity, sheet, group, R.drawable.ic_gamepad, names.get(id), set.get(id));
     }
 
-    private static String summarizeStream(Activity activity, Json.Obj stream) {
-        if (stream == null) return "";
-        int w = stream.optInt("width", 0);
-        int h = stream.optInt("height", 0);
-        int fps = stream.optInt("fps", 0);
-        int bitrateKbps = stream.optInt("bitrate_kbps", 0);
-        int scale = stream.optInt("resolution_scale_pct", 0);
-        String codec = stream.optString("codec", "");
-        Object hdrRaw = stream.raw("hdr");
-        Object hostAudioRaw = stream.raw("play_audio_on_host");
-        StringBuilder sb = new StringBuilder();
-        if (w > 0 && h > 0) sb.append(w).append('×').append(h);
-        if (fps > 0) {
-            if (sb.length() > 0) sb.append(' ');
-            sb.append(fps).append(' ').append(activity.getString(R.string.fps_suffix_fps));
-        }
-        if (bitrateKbps >= 500) {
-            if (sb.length() > 0) sb.append(" · ");
-            if (bitrateKbps < 1000) {
-                sb.append(bitrateKbps).append(" kbps");
-            } else if (bitrateKbps % 1000 == 0) {
-                sb.append(bitrateKbps / 1000).append(" Mbps");
-            } else {
-                sb.append(String.format(Locale.getDefault(), "%.1f Mbps", bitrateKbps / 1000.0));
-            }
-        }
-        if (codec != null && !codec.isEmpty()) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append(codec.toUpperCase(Locale.ROOT));
-        }
-        if (Boolean.TRUE.equals(hdrRaw)) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append("HDR");
-        }
-        if (scale > 0) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append(scale).append('%');
-        }
-        if (hostAudioRaw instanceof Boolean) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append(activity.getString(R.string.title_checkbox_host_audio))
-                    .append(": ")
-                    .append(activity.getString((Boolean) hostAudioRaw
-                            ? R.string.host_profile_on : R.string.host_profile_off));
-        }
-        return sb.toString();
+    private static void addSetRow(Activity activity, ActionSheet sheet, LinearLayout group, int icon, String game, Set<String> set) {
+        // Two of the PC's settings can be one here: HEVC and AV1 are both the codec.
+        Set<String> names = new LinkedHashSet<>();
+        for (String setting : set) names.add(name(activity, setting));
+        sheet.addAction(group, icon, ActionSheetRows.withNote(sheet.getContext(), game, String.join(", ", names))).setOnClickListener(v ->
+                Dialog.displayDialog(activity, game, activity.getString(R.string.hub_override_explain) + "\n\n• " + String.join("\n• ", names), false));
+    }
+
+    /** What Nightjar calls one of the PC's settings that it has as well. Any other keeps the PC's own name for it. */
+    private static String name(Context context, String setting) {
+        int name = switch (setting) {
+            case "max_bitrate" -> R.string.title_seekbar_bitrate;
+            case "bitrate_adaptation" -> R.string.title_lower_bitrate;
+            case "hevc_mode", "av1_mode" -> R.string.title_video_format;
+            case "dd_hdr_option" -> R.string.title_enable_hdr;
+            case "rtx_hdr" -> R.string.title_rtx_hdr;
+            case "rtx_video" -> R.string.title_rtx_video;
+            case "dd_resolution_option", "dd_manual_resolution" -> R.string.title_resolution_list;
+            case "dd_refresh_rate_option", "dd_manual_refresh_rate" -> R.string.settings_category_refresh;
+            case "dd_activate_virtual_display" -> R.string.title_virtual_display;
+            case "dd_virtual_display_scale" -> R.string.title_virtual_display_dpi;
+            case "phase_lock" -> R.string.title_phase_lock;
+            case "fec_percentage" -> R.string.title_fec_choice;
+            case "stream_preset" -> R.string.game_preset_title;
+            case "stream_audio" -> R.string.settings_section_audio;
+            case "play_audio_on_pc" -> R.string.title_checkbox_host_audio;
+            case "audio_night_mode" -> R.string.stream_night_mode;
+            case "audio_headphone_surround" -> R.string.stream_headphone_surround;
+            case "stream_mic" -> R.string.stream_microphone;
+            case "controller" -> R.string.title_controllers;
+            case "gamepad" -> R.string.title_list_emulated_controller;
+            case "keyboard" -> R.string.settings_category_keyboard;
+            case "keyboard_layout" -> R.string.pc_keyboard_layout_title;
+            case "mouse" -> R.string.stream_tile_mouse;
+            case "client_cursor" -> R.string.title_checkbox_local_mouse_cursor;
+            case "native_touchpad" -> R.string.title_native_touchpad;
+            case "touch_mode" -> R.string.stream_touch_mode;
+            case "privacy_curtain_mode" -> R.string.stream_privacy_curtain;
+            default -> 0;
+        };
+        return name == 0 ? setting : context.getString(name);
     }
 }

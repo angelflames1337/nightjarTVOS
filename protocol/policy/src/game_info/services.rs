@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::cache::Facts;
 use super::job::{Request, Service};
+use super::library;
 use super::names::path_segment;
 
 pub const STEAMGRIDDB: &str = "https://www.steamgriddb.com/api/v2";
@@ -45,6 +46,17 @@ pub fn sgdb_covers(key: &str, game: u64) -> Request {
         key,
         format!(
             "/grids/game/{game}?dimensions=600x900&mimes=image/png,image/jpeg&{ART_FILTERS}&limit=5"
+        ),
+    )
+}
+
+/// One page of a game's upright covers for a person to choose from, the first page being 0. More
+/// sizes than [`sgdb_covers`]: the list shows them all at one size.
+pub fn sgdb_cover_page(key: &str, game: u64, page: u64, limit: u64) -> Request {
+    sgdb(
+        key,
+        format!(
+            "/grids/game/{game}?dimensions=600x900,660x930,342x482&mimes=image/png,image/jpeg&{ART_FILTERS}&limit={limit}&page={page}"
         ),
     )
 }
@@ -217,7 +229,7 @@ pub fn igdb_time_to_beat(client_id: &str, token: &str, id: u64) -> Request {
 }
 
 /// Converts a Unix timestamp (seconds, UTC) to its calendar year (1970..=2200).
-fn unix_year(secs: i64) -> Option<u16> {
+pub(super) fn unix_year(secs: i64) -> Option<u16> {
     if secs < 0 {
         return None;
     }
@@ -320,11 +332,12 @@ pub fn igdb_games(body: &str) -> Option<Vec<(u64, Facts)>> {
     )
 }
 
-/// `facts` with the time to beat of a `game_time_to_beats` answer (seconds; a zero is no time).
+/// `facts` with the time to beat of a `game_time_to_beats` answer (seconds; a zero is no time, and
+/// neither is one past what [`library::believed`] takes).
 pub fn igdb_time_to_beat_answer(body: &str, facts: &mut Facts) -> Option<()> {
     let entries: Vec<Value> = serde_json::from_str(body).ok()?;
     if let Some(entry) = entries.first() {
-        let seconds = |field: &str| entry.get(field).and_then(Value::as_u64).filter(|s| *s > 0);
+        let seconds = |field: &str| library::believed(entry.get(field).and_then(Value::as_u64));
         facts.hastily = seconds("hastily");
         facts.normally = seconds("normally");
         facts.completely = seconds("completely");

@@ -335,9 +335,16 @@ impl Streaming {
                     output_changed,
                 )
             });
+            // In split screen the other side's picture is drawn into this frame too: video only
+            // when it draws with the plane pass as well.
             let planes_direct = unscaled
                 && self.texture.draws_planes_direct()
-                && !lut::gates_direct_paths(self.lut.is_active());
+                && !lut::gates_direct_paths(self.lut.is_active())
+                && self
+                    .split
+                    .as_ref()
+                    .and_then(|state| state.view)
+                    .is_none_or(|view| view.other_draws_planes_direct);
             // What `draw_overlay` in app/overlay.rs and `cursor.draw_overlay` draw: nothing, or
             // textured draws that write PQ themselves (`ui_pq`) where a frame could be video only
             // but for them.
@@ -450,7 +457,7 @@ impl Streaming {
         self.exit = Some(Exit::Ended(Some(tr(PYROWAVE_UNSHOWN).to_owned())));
     }
 
-    /// Whether `draw_overlay` has HUD, menu, toast, suspend banner, curtain, interactive HUD, mute badge, or prompt meshes to draw.
+    /// Whether `draw_overlay` has HUD, menu, toast, suspend banner, curtain, interactive HUD, mute or software badge, or prompt meshes to draw.
     pub fn draws_overlay_meshes(&self) -> bool {
         draws_overlay_meshes(
             self.overlay_visible,
@@ -460,7 +467,9 @@ impl Streaming {
             self.curtain_down(),
             self.mic_only(),
             self.interactive_hud_visible(),
-            !self.menu_visible && self.local_audio_available() && self.stream_muted(),
+            !self.menu_visible
+                && (self.software_badge().is_some()
+                    || self.local_audio_available() && self.stream_muted()),
             self.facts.role,
         )
     }

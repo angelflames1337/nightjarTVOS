@@ -144,6 +144,7 @@ public final class ConnectingScreen {
             window.getDecorView().setSystemUiVisibility(activity.getWindow().getDecorView().getSystemUiVisibility());
         }
         host = dialog.findViewById(R.id.conn_host);
+        host.setTag(this);
         ViewCompat.setOnApplyWindowInsetsListener(host, (v, insets) -> {
             var safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.systemBars());
             safeLeft = safe.left;
@@ -161,12 +162,19 @@ public final class ConnectingScreen {
         coverCard = dialog.findViewById(R.id.conn_cover);
         coverImage = dialog.findViewById(R.id.conn_cover_image);
         coverTile = dialog.findViewById(R.id.conn_cover_tile);
+        // The title stands in large words on the same screen.
+        coverTile.setBesideName(true);
         word = dialog.findViewById(R.id.conn_word);
         line = dialog.findViewById(R.id.conn_line);
         hint = dialog.findViewById(R.id.conn_menu_hint);
         cancel = dialog.findViewById(R.id.conn_cancel);
         progress = dialog.findViewById(R.id.conn_progress);
         page = dialog.findViewById(R.id.conn_error_scroll);
+        // Android's ScrollView makes itself focusable after it has read the layout, whatever the layout says. The words are no
+        // stop for a stick or a remote: the keys below scroll them while the button keeps the focus (nightjar#448).
+        dialog.findViewById(R.id.conn_text_scroll).setFocusable(false);
+        // The page holds the focus while a long reason has moved its buttons out of sight. That needs no grey box over all of it.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) page.setDefaultFocusHighlightEnabled(false);
         // The art and its scrim lie behind the page and go with it.
         page.setOnScrollChangeListener((v, x, y, oldX, oldY) -> follow(y));
         ((TextView) dialog.findViewById(R.id.conn_title)).setText(this.title);
@@ -187,7 +195,7 @@ public final class ConnectingScreen {
                 InputSource source = InputSource.of(event);
                 if (source != null) InputSource.remember(source);
             }
-            if (dropForTheGame(key, event)) {
+            if (dropForTheGame(event)) {
                 touchShowArmed[0] = false;
                 return true;
             }
@@ -294,8 +302,9 @@ public final class ConnectingScreen {
     }
 
     /** Whether this OK or Back is still meant for the game that was lost. */
-    private boolean dropForTheGame(int key, KeyEvent event) {
+    public boolean dropForTheGame(KeyEvent event) {
         if (!forTheGame) return false;
+        int key = event.getKeyCode();
         boolean pad = event.isFromSource(InputDevice.SOURCE_GAMEPAD) || event.isFromSource(InputDevice.SOURCE_JOYSTICK);
         // A remote's or a phone's Back is never a button of the game.
         if (key == KeyEvent.KEYCODE_BACK && !pad) return false;
@@ -359,6 +368,12 @@ public final class ConnectingScreen {
 
     public Dialog dialog() {
         return dialog;
+    }
+
+    /** The connecting screen or failure page that {@code dialog} is; null for any other dialog. */
+    public static ConnectingScreen of(Dialog dialog) {
+        View host = dialog.findViewById(R.id.conn_host);
+        return host == null ? null : (ConnectingScreen) host.getTag();
     }
 
     public boolean isRingTurning() {

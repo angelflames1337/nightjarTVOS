@@ -165,6 +165,16 @@ app's cache folder (`game-info`) for up to 30 days. Those services see your
 public IP address and the game names; their own terms and privacy policies
 apply. Clear the fields to stop it.
 
+**Choose picture** in a game's options asks SteamGridDB for the covers of that
+game when you open it, with your key: it sends the game's name or Steam app id,
+also of an entry like Desktop, and what you type into its search. The covers it
+lists come from steamgriddb.com's own servers, which do not get the key. Without
+a key it sends nothing. Nightjar never sends a picture of your own anywhere. The
+picture you choose is kept in the app's own files until you choose another or
+**Automatic**, or remove the PC. Android's backup and a backup saved in Nightjar
+leave it out. On an iPhone, iPad or Mac, the system's own backup takes it along
+with the app's other files.
+
 ## Sharing a problem or crash report
 
 Nightjar does not automatically send problem or crash reports. A report is
@@ -197,7 +207,8 @@ Android backup and device transfer are enabled. Depending on your Android
 settings, eligible app data, including local latency files, may be backed up
 or transferred by Android. The saved-host database is excluded entirely, as
 are client certificates, private keys, the client identifier, preferences,
-the synced-profile caches (`hub_sync`) and WebView data (`app_webview`).
+the saved copies of what PCs have set for this device (`hub_sync`) and
+WebView data (`app_webview`).
 Crash records and temporary report files are kept outside Android backup.
 
 Remove a saved PC in Nightjar to remove its saved-host entry, per-PC and

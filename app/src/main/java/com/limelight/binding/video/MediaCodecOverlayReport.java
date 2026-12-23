@@ -15,6 +15,7 @@ import com.limelight.R;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.nvstream.jni.StreamEngine;
+import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.utils.RecentStreams;
 
@@ -48,12 +49,14 @@ final class MediaCodecOverlayReport {
         if (vulkanLine == null) vulkanLine = r.vulkanHelper.vulkanDiagnostics;
         r.vulkanHelper.vulkanDiagnostics = null;
         String directHdr10PlusLine = describeDirectHdr10Plus(r);
+        String picture = describePicture(r);
         String row = Instant.ofEpochMilli(startMs).truncatedTo(ChronoUnit.SECONDS) + " " +
                 (SystemClock.uptimeMillis() - r.streamStartUptimeMs) / 1000 + " s" +
                 " | " + (pyroWave ? "PyroWave" : r.activeDecoderName + " " + configuredMime(r)) +
                 " | " + r.initialWidth + "x" + r.initialHeight + " " + r.refreshRate + " fps" +
-                " HDR " + onOff(Boolean.TRUE.equals(r.currentHdrMode)) +
+                " HDR " + onOff(Boolean.TRUE.equals(r.currentHdrMode) || r.vulkanHelper.hdrBeforeSdr != null) +
                 (r.getPreferredColorRange() == MoonBridge.COLOR_RANGE_FULL ? " full range" : "") +
+                " | picture " + picture +
                 " | engine " + StreamEngine.label() +
                 " | low latency " + onOff(lowLatency) + ", vendor " + describeVendor(r) +
                 ", hints " + onOff(r.prefs.phonePerformanceHints) + ", RFI " + onOff(rfi) +
@@ -61,6 +64,7 @@ final class MediaCodecOverlayReport {
                 " | frames in " + r.numFramesIn + " out " + r.numFramesOut + " rendered " + total.totalFramesRendered +
                 " lost " + total.framesLost + " in " + total.frameLossEvents + " events" +
                 " | " + describePacing(r) +
+                describeScreen(r) +
                 " | dropped " + r.frameLatencyStats.describeDrops(r.numFramesOut - total.totalFramesRendered) +
                 " | decode avg " + r.telemetry.getAverageDecoderLatency() + " ms" +
                 " | keyframes " + r.telemetry.keyframesReceived + ", largest " + r.telemetry.largestKeyframeBytes + " B" +
@@ -73,6 +77,8 @@ final class MediaCodecOverlayReport {
                 " | hottest " + thermalName(r.hottestThermalLevel) + ", thermal protection " + onOff(r.prefs.thermalProtection);
         RecentStreams.add(row);
         logStreamSummary(row);
+        r.vulkanHelper.hdr10PlusSeen = false;
+        r.vulkanHelper.hdrBeforeSdr = null;
         r.repairCounts = null;
         r.hottestThermalLevel = ThermalMonitor.NORMAL;
     }
@@ -93,6 +99,45 @@ final class MediaCodecOverlayReport {
         LimeLog.info("Stream summary: " + (continued ? "| " : "") + line);
     }
 
+    /** The row's words for the picture, the same as on a computer: chroma, depth and HDR format, and why it is less than was asked for. */
+    private static String describePicture(MediaCodecDecoderRenderer r) {
+        return NightjarPolicyJni.videoPictureReport(r.videoFormat, r.packing != null,
+                r.prefs.enableYuv444 && r.codecSelector.native444Picked, r.codecSelector.without444, describeHdr(r));
+    }
+
+    /** The HDR format as the overlay names it, or why the stream has less than was asked for; null for plain SDR. */
+    private static String describeHdr(MediaCodecDecoderRenderer r) {
+        String packedDrop = r.packing == null ? null : r.codecSelector.packedHdrDrop;
+        if (packedDrop != null) return "SDR, HDR off: " + packedDrop;
+        if (!Boolean.TRUE.equals(r.currentHdrMode)) {
+            if (r.vulkanHelper.hdrBeforeSdr != null) return r.vulkanHelper.hdrBeforeSdr + ", SDR at the end";
+            boolean asked = (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0 && !r.codecSelector.sdr10;
+            return !asked ? null : r.currentHdrMode == null ? "no HDR report from the PC" : "SDR (the PC reports SDR)";
+        }
+        boolean hdr10Plus = r.vulkanHelper.noteHdr10PlusSeen();
+        if (r.packing != null) return hdr10Plus ? "HDR10+" : r.vulkanHelper.packedHdr10PlusText(true);
+        int format = r.announcedHdrFormat;
+        if (hdr10Plus || HdrFormatPolicy.dolbyVision(format) ||
+                HdrFormatPolicy.transfer(format) == MediaFormat.COLOR_TRANSFER_HLG) {
+            return HdrFormatPolicy.overlayWord(format, r.dolbyVisionActive, hdr10Plus);
+        }
+        // PyroWave carries no HDR10+.
+        if ((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) return "HDR10";
+        boolean hdr10Only = r.prefs.hdrFormat == HdrFormatChoice.HDR10;
+        boolean screen = r.vulkanHelper.screenHasHdr10Plus();
+        boolean vulkan = r.vulkanRenderer != null;
+        boolean none = (vulkan ? r.vulkanHdr10Plus : r.directHdr10Plus) &&
+                (vulkan ? r.vulkanHdr10PlusNoted : r.directHdr10PlusNoted) == null;
+        // With metadata that reached no screen, the row's direct or Vulkan part says why.
+        return hdr10Only || !screen || none ?
+                PackedHdr10Plus.describe(hdr10Only, screen, true, false, null, true) : "HDR10";
+    }
+
+    /** Before the PC's switch to SDR resets what {@link #describeHdr} reads: the row is about all of the stream. */
+    static void noteHdrBeforeSdr(MediaCodecDecoderRenderer r) {
+        if (Boolean.TRUE.equals(r.currentHdrMode)) r.vulkanHelper.hdrBeforeSdr = describeHdr(r);
+    }
+
     private static String describePacing(MediaCodecDecoderRenderer r) {
         long refreshNs;
         synchronized (r.vsyncMonitor) {
@@ -105,8 +150,6 @@ final class MediaCodecOverlayReport {
                 pacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ? "smoothest" : "mode " + pacing) +
                 (pacing == PreferenceConfiguration.FRAME_PACING_BALANCED ? " (release passes as outputs came out " +
                         r.balancedOnOutput + ", outputs queued for vsync " + r.balancedOnVsync + ")" : "") +
-                (r.refreshSlots.planned() > 0 ? ", refreshes claimed " + r.refreshSlots.planned() +
-                        ", shared " + r.refreshSlots.shared() : "") +
                 (r.sourceBeat.planned() > 0 ? ", in the game's own rhythm " + r.sourceBeat.planned() + ", " +
                         r.sourceBeat.held() + " held a refresh" : "") +
                 (r.vsyncPacer.externalHold != null ? ", Balanced on an external display: " +
@@ -120,6 +163,29 @@ final class MediaCodecOverlayReport {
                 ", ARR screen " + onOff(r.outputHasArrSupport) +
                 ", VRR " + onOff(r.prefs.vrr) +
                 ", vsync " + (refreshNs > 0 ? String.format(Locale.ROOT, "%.2f ms", refreshNs / 1e6) : "unknown");
+    }
+
+    /** Two parts of the row: what was planned for the screen, and what it did where the device says so. */
+    private static String describeScreen(MediaCodecDecoderRenderer r) {
+        long refreshNs;
+        synchronized (r.vsyncMonitor) {
+            refreshNs = r.vsyncIntervalNs;
+        }
+        String plan = describePlan(r.refreshSlots);
+        String screen = r.frameLatencyStats.describeScreen(refreshNs);
+        return (plan != null ? " | " + plan : "") + (screen != null ? " | " + screen : "");
+    }
+
+    /**
+     * What became of the pictures that got a refresh of their own. A picture whose refresh the next one
+     * took was never seen, however even the counts look, so the row says that first.
+     */
+    static String describePlan(RefreshSlots slots) {
+        long pictures = slots.planned() + slots.shared();
+        if (pictures == 0) return null;
+        return "planned for the screen " + pictures + ": " + slots.shared() + " nobody saw (the next one took their refresh), " +
+                slots.givenBack() + " of them to give a spare refresh back; " + slots.late() + " times no new one was ready, so " +
+                slots.repeated() + " refreshes showed the one before again";
     }
 
     private static String describeLowLatencyReleaseMode(MediaCodecDecoderRenderer r) {
@@ -180,12 +246,18 @@ final class MediaCodecOverlayReport {
         sb.append(flag);
     }
 
-    static String formatPacingDropsLine(String drops, long sharedSlots) {
+    /** neverSeen: pictures released to the screen whose refresh the next one took. */
+    static String formatPacingDropsLine(String drops, long neverSeen) {
         boolean hasDrops = drops != null && !drops.isEmpty() && !"none".equals(drops);
-        if (!hasDrops && sharedSlots <= 0) return null;
-        if (!hasDrops) return "Shared refresh slots: " + sharedSlots;
-        if (sharedSlots > 0) return "Discarded before display: " + drops + " | shared refresh " + sharedSlots;
+        if (!hasDrops && neverSeen <= 0) return null;
+        if (!hasDrops) return "Never seen: " + neverSeen + ", the next one took their refresh";
+        if (neverSeen > 0) return "Discarded before display: " + drops + " | never seen " + neverSeen;
         return "Discarded before display: " + drops;
+    }
+
+    /** How long before their real deadline outputs are ready: the PC was told one that is roomNs earlier. */
+    static String formatReadyLine(int reportedUs, long roomNs) {
+        return "Timed to your screen: ready " + MediaCodecTelemetry.metric((reportedUs + roomNs / 1000) / 1000f, " ms") + " before its refresh";
     }
 
     static String formatAudioDiagnosticsLine(int codec, int bitrateKbps, int channels, int sampleRateHz, int bitDepth) {
@@ -321,9 +393,7 @@ final class MediaCodecOverlayReport {
             }
         }
         int leadUs = MoonBridge.getPhaseLockLeadUs();
-        if (leadUs != Integer.MIN_VALUE) {
-            decode.append("\nTimed to your screen: ready ").append(MediaCodecTelemetry.metric(leadUs / 1000f, " ms")).append(" before its refresh");
-        }
+        if (leadUs != Integer.MIN_VALUE) decode.append('\n').append(formatReadyLine(leadUs, r.vsyncPacer.reportedRoomNs()));
         String hostFrameLine = r.hostFrameTimes && mediaCodec ? r.hostFrameClock.overlayLine() : null;
         if (hostFrameLine != null) decode.append('\n').append(hostFrameLine);
         String schedulerLine = r.hostFrameTimes && mediaCodec ? r.presentScheduler.overlayLine() : null;

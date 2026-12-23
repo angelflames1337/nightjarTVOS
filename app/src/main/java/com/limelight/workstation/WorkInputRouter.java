@@ -2,6 +2,8 @@
 package com.limelight.workstation;
 
 import android.graphics.Rect;
+import android.os.SystemClock;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
@@ -9,9 +11,10 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
-import java.util.List;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -56,13 +59,18 @@ public final class WorkInputRouter {
     @Nullable private final Listener listener;
     private final Rect content = new Rect();
     private final float[] pointScratch = new float[2];
-    private final Set<Integer> heldKeys = new LinkedHashSet<>();
+    /** Each with the code its press was sent with. */
+    private final Map<Integer, Integer> heldKeys = new LinkedHashMap<>();
+    /** Keys of the numeric pad that went down without Num Lock. */
+    private final Set<Integer> padWithoutNumLock = new HashSet<>();
     private ShortcutMode shortcutMode = ShortcutMode.SMART;
     private int physicalSmartMetaKeyCode;
     private int physicalSmartMetaHidCode;
     private long physicalSmartMetaTime;
     private long surfaceId;
     private long surfaceIncarnation;
+    private long pressedSurface;
+    private long pressedIncarnation;
     private int surfaceWidth;
     private int surfaceHeight;
     private int trackedMeta;
@@ -277,7 +285,11 @@ public final class WorkInputRouter {
         return true;
     }
 
-    /** Handles external mouse and trackpad events (hover moves, button presses and releases). */
+    /**
+     * Handles external mouse and trackpad events. Android tells of a button twice: as a touch, which
+     * lasts until the last button is up, and by itself. A second button comes only by itself, and the
+     * tap on some touchpads only as a touch that names no button. The PC gets each one once.
+     */
     public boolean handlePointerMotion(@NonNull MotionEvent event) {
         if (event.getPointerCount() < 1) return false;
         int index = pointerIndex(event);
@@ -285,45 +297,60 @@ public final class WorkInputRouter {
         if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
             return false;
         }
-        int masked = event.getActionMasked();
-        if (masked == MotionEvent.ACTION_CANCEL) {
-            if (pointerActive && !inputReleased) {
-                bridge.sendPointer(WorkSessionBridge.INPUT_CANCEL, surfaceId, surfaceIncarnation,
-                        lastPointerX, lastPointerY, 0, 0f);
-            }
-            pointerActive = false;
-            return true;
-        }
         if (inputReleased) return true;
-        int action = mapPointerAction(masked);
-        if (action < 0) return true;
-        int buttonState = event.getButtonState();
+        int masked = event.getActionMasked();
         float[] point = pointScratch;
-        if (!mapPoint(event.getX(index), event.getY(index), point)) {
-            if (pointerActive && (action == WorkSessionBridge.INPUT_UP
-                    || action == WorkSessionBridge.INPUT_BUTTON_RELEASE
-                    || action == WorkSessionBridge.INPUT_CANCEL)) {
-                bridge.sendPointer(action, surfaceId, surfaceIncarnation,
-                        lastPointerX, lastPointerY, buttonState, 0f);
-                if (action != WorkSessionBridge.INPUT_BUTTON_RELEASE || buttonState == 0) {
-                    pointerActive = false;
-                }
-            }
-            return true;
+        boolean inside = masked != MotionEvent.ACTION_CANCEL
+                && mapPoint(event.getX(index), event.getY(index), point);
+        if (inside) {
+            lastPointerX = point[0];
+            lastPointerY = point[1];
         }
-        lastPointerX = point[0];
-        lastPointerY = point[1];
-        float pressure = clamp(event.getPressure(index), 0f, 1f);
-        bridge.sendPointer(action, surfaceId, surfaceIncarnation, point[0], point[1],
-                buttonState, pressure);
-        if (action == WorkSessionBridge.INPUT_DOWN) {
-            pointerActive = true;
-        } else if (action == WorkSessionBridge.INPUT_UP
-                || action == WorkSessionBridge.INPUT_CANCEL
-                || (action == WorkSessionBridge.INPUT_BUTTON_RELEASE && buttonState == 0)) {
-            pointerActive = false;
+        float pressure = inside ? clamp(event.getPressure(index), 0f, 1f) : 0f;
+        switch (masked) {
+            case MotionEvent.ACTION_DOWN:
+                int named = event.getButtonState();
+                if (inside) pressButtons(named != 0 ? named : MotionEvent.BUTTON_PRIMARY, pressure);
+                break;
+            case MotionEvent.ACTION_BUTTON_PRESS:
+                if (inside) pressButtons(event.getActionButton(), pressure);
+                break;
+            case MotionEvent.ACTION_BUTTON_RELEASE:
+                // The state no longer has the button that came up.
+                releaseButtons(event.getActionButton(), WorkSessionBridge.INPUT_BUTTON_RELEASE, pressure);
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                releaseButtons(heldButtons, mapPointerAction(masked), pressure);
+                break;
+            case MotionEvent.ACTION_MOVE:
+            case MotionEvent.ACTION_HOVER_ENTER:
+            case MotionEvent.ACTION_HOVER_MOVE:
+                if (inside) {
+                    sendPointer(mapPointerAction(masked), lastPointerX, lastPointerY,
+                            event.getButtonState(), pressure);
+                }
+                break;
+            default:
+                break;
         }
         return true;
+    }
+
+    private void pressButtons(int buttons, float pressure) {
+        for (int left = buttons & ~heldButtons; left != 0; left &= left - 1) {
+            int button = Integer.lowestOneBit(left);
+            sendPointer(WorkSessionBridge.INPUT_DOWN, lastPointerX, lastPointerY, button, pressure);
+            heldButtons |= button;
+        }
+    }
+
+    private void releaseButtons(int buttons, int action, float pressure) {
+        for (int left = buttons & heldButtons; left != 0; left &= left - 1) {
+            int button = Integer.lowestOneBit(left);
+            sendPointer(action, lastPointerX, lastPointerY, button, pressure);
+            heldButtons &= ~button;
+        }
     }
 
     /** Maps a finger touch on the mapped surface to a pointer event. */
@@ -337,8 +364,7 @@ public final class WorkInputRouter {
         int masked = event.getActionMasked();
         if (masked == MotionEvent.ACTION_CANCEL) {
             if (touchActive && !inputReleased) {
-                bridge.sendPointer(WorkSessionBridge.INPUT_CANCEL, surfaceId, surfaceIncarnation,
-                        lastTouchX, lastTouchY, 0, 0f);
+                sendPointer(WorkSessionBridge.INPUT_CANCEL, lastTouchX, lastTouchY, 0, 0f);
             }
             touchActive = false;
             return true;
@@ -350,8 +376,7 @@ public final class WorkInputRouter {
         if (!mapPoint(event.getX(index), event.getY(index), point)) {
             if (touchActive && (action == WorkSessionBridge.INPUT_UP
                     || action == WorkSessionBridge.INPUT_CANCEL)) {
-                bridge.sendPointer(action, surfaceId, surfaceIncarnation,
-                        lastTouchX, lastTouchY, 0, 0f);
+                sendPointer(action, lastTouchX, lastTouchY, 0, 0f);
                 touchActive = false;
             }
             return true;
@@ -359,7 +384,7 @@ public final class WorkInputRouter {
         lastTouchX = point[0];
         lastTouchY = point[1];
         float pressure = clamp(event.getPressure(index), 0f, 1f);
-        bridge.sendPointer(action, surfaceId, surfaceIncarnation, point[0], point[1], 0, pressure);
+        sendPointer(action, point[0], point[1], 0, pressure);
         if (action == WorkSessionBridge.INPUT_DOWN) {
             touchActive = true;
         } else if (action == WorkSessionBridge.INPUT_UP
@@ -367,6 +392,21 @@ public final class WorkInputRouter {
             touchActive = false;
         }
         return true;
+    }
+
+    /** A press ends where it began, also when its picture is covered or another one has come. */
+    private void sendPointer(int action, float x, float y, int buttons, float pressure) {
+        boolean held = heldButtons != 0 || touchActive;
+        boolean ends = action == WorkSessionBridge.INPUT_UP
+                || action == WorkSessionBridge.INPUT_CANCEL
+                || action == WorkSessionBridge.INPUT_BUTTON_RELEASE;
+        if (!held && action == WorkSessionBridge.INPUT_DOWN) {
+            pressedSurface = surfaceId;
+            pressedIncarnation = surfaceIncarnation;
+        }
+        boolean before = held && ends;
+        bridge.sendPointer(action, before ? pressedSurface : surfaceId,
+                before ? pressedIncarnation : surfaceIncarnation, x, y, buttons, pressure);
     }
 
     private static int pointerIndex(MotionEvent event) {
@@ -436,7 +476,8 @@ public final class WorkInputRouter {
     private boolean penInRange;
     private float lastPointerX;
     private float lastPointerY;
-    private boolean pointerActive;
+    /** The mouse buttons that are down on the PC, as Android's bits. */
+    private int heldButtons;
     private float lastTouchX;
     private float lastTouchY;
     private boolean touchActive;
@@ -480,20 +521,27 @@ public final class WorkInputRouter {
     }
 
     private void releaseHeldRemoteModifiers(long eventTime) {
-        List<Integer> modifiers = new ArrayList<>();
-        for (Integer code : heldKeys) {
-            if (modifierBit(code) != 0) modifiers.add(code);
+        for (int code : new ArrayList<>(heldKeys.keySet())) {
+            if (modifierBit(code) != 0) releaseKey(code, eventTime);
         }
-        for (int code : modifiers) {
-            heldKeys.remove(code);
-            trackedMeta &= ~modifierBit(code);
-            int usage = hidUsageFor(code);
-            if (usage != 0) {
-                int hid = ((HID_PAGE_KEYBOARD & 0xFF) << HID_PAGE_SHIFT)
-                        | (usage & HID_USAGE_MASK);
-                bridge.sendKey(WorkSessionBridge.INPUT_UP, code, hid, trackedMeta, eventTime);
-            }
-        }
+    }
+
+    private void releaseKey(int code, long eventTime) {
+        int hidCode = heldKeys.remove(code);
+        updateModifiers(code, KeyEvent.ACTION_UP);
+        bridge.sendKey(WorkSessionBridge.INPUT_UP, code, hidCode, trackedMeta, eventTime);
+    }
+
+    /**
+     * Another part of the screen has the keyboard now and gets every release too. Without this a held
+     * Ctrl would stay down on the PC.
+     */
+    void releaseKeys() {
+        long now = SystemClock.uptimeMillis();
+        for (int code : new ArrayList<>(heldKeys.keySet())) releaseKey(code, now);
+        physicalSmartMetaKeyCode = 0;
+        physicalSmartMetaHidCode = 0;
+        physicalSmartMetaTime = 0L;
     }
 
     /**
@@ -524,7 +572,16 @@ public final class WorkInputRouter {
             }
             return false;
         }
-        int hidCode = hidCodeFor(event);
+        // A held key keeps its meaning, also if Num Lock changes meanwhile.
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            if (isPadWithoutNumLock(event)) padWithoutNumLock.add(event.getKeyCode());
+            else padWithoutNumLock.remove(event.getKeyCode());
+        }
+        int padUsage = padWithoutNumLock.contains(event.getKeyCode())
+                ? padUsageWithoutNumLock(event.getKeyCode()) : -1;
+        // The 5 means nothing then. Left alone, Android would press the button in focus.
+        if (padUsage == 0) return true;
+        int hidCode = padUsage > 0 ? HID_PAGE_KEYBOARD << HID_PAGE_SHIFT | padUsage : hidCodeFor(event);
         if (hidCode == 0) {
             // Unmapped Android keys (Volume, Back, Home, Media) always remain local.
             return false;
@@ -544,7 +601,7 @@ public final class WorkInputRouter {
                 | (physicalMetaHeld ? KeyEvent.META_META_ON : 0);
         boolean hasMeta = (combinedMeta & (KeyEvent.META_META_ON | KeyEvent.META_META_LEFT_ON
                 | KeyEvent.META_META_RIGHT_ON)) != 0;
-        boolean heldRemote = heldKeys.contains(keyCode);
+        boolean heldRemote = heldKeys.containsKey(keyCode);
 
         // Always clear physical smart-Meta tracking on Meta key-up even when Meta was also held remotely.
         if (action == KeyEvent.ACTION_UP && isBareMeta(keyCode) && physicalSmartMetaKeyCode == keyCode) {
@@ -595,11 +652,11 @@ public final class WorkInputRouter {
 
         if (action == KeyEvent.ACTION_DOWN && shortcutMode == ShortcutMode.SMART
                 && physicalSmartMetaKeyCode != 0 && !isBareMeta(keyCode)
-                && !heldKeys.contains(physicalSmartMetaKeyCode)) {
+                && !heldKeys.containsKey(physicalSmartMetaKeyCode)) {
             int bufferedKey = physicalSmartMetaKeyCode;
             int bufferedHid = physicalSmartMetaHidCode;
             long bufferedTime = physicalSmartMetaTime;
-            if (hasMeta && heldKeys.add(bufferedKey)) {
+            if (hasMeta && heldKeys.putIfAbsent(bufferedKey, bufferedHid) == null) {
                 updateModifiers(bufferedKey, KeyEvent.ACTION_DOWN);
                 bridge.sendKey(WorkSessionBridge.INPUT_DOWN, bufferedKey, bufferedHid,
                         event.getMetaState() | trackedMeta, bufferedTime);
@@ -607,7 +664,7 @@ public final class WorkInputRouter {
         }
 
         if (action == KeyEvent.ACTION_DOWN) {
-            heldKeys.add(keyCode);
+            heldKeys.put(keyCode, hidCode);
         } else if (action == KeyEvent.ACTION_UP) {
             heldKeys.remove(keyCode);
         }
@@ -632,7 +689,7 @@ public final class WorkInputRouter {
         stylusActive = false;
         penHeld = false;
         penInRange = false;
-        pointerActive = false;
+        heldButtons = 0;
         touchActive = false;
         scrollRemainderX = 0f;
         scrollRemainderY = 0f;
@@ -651,7 +708,7 @@ public final class WorkInputRouter {
         stylusActive = false;
         penHeld = false;
         penInRange = false;
-        pointerActive = false;
+        heldButtons = 0;
         touchActive = false;
         scrollRemainderX = 0f;
         scrollRemainderY = 0f;
@@ -677,7 +734,7 @@ public final class WorkInputRouter {
         stylusActive = false;
         penHeld = false;
         penInRange = false;
-        pointerActive = false;
+        heldButtons = 0;
         touchActive = false;
         scrollRemainderX = 0f;
         scrollRemainderY = 0f;
@@ -707,7 +764,7 @@ public final class WorkInputRouter {
     }
 
     private boolean anyHeldWithModifierBit(int bit) {
-        for (int held : heldKeys) {
+        for (int held : heldKeys.keySet()) {
             if (modifierBit(held) == bit) return true;
         }
         return false;
@@ -801,6 +858,34 @@ public final class WorkInputRouter {
             case KeyEvent.KEYCODE_ALT_RIGHT: return 0xE6;
             case KeyEvent.KEYCODE_META_RIGHT: return 0xE7;
             default: return 0;
+        }
+    }
+
+    /**
+     * Only this device knows its Num Lock, so the PC gets the key that the pad stands for. A keyboard
+     * on the screen always means the digits.
+     */
+    private static boolean isPadWithoutNumLock(@NonNull KeyEvent event) {
+        if (event.isNumLockOn() || padUsageWithoutNumLock(event.getKeyCode()) < 0) return false;
+        InputDevice keyboard = event.getDevice();
+        return keyboard != null && !keyboard.isVirtual();
+    }
+
+    /** What a key of the pad stands for without Num Lock, 0 for nothing and -1 for any other key. */
+    static int padUsageWithoutNumLock(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_NUMPAD_0: return 0x49;
+            case KeyEvent.KEYCODE_NUMPAD_1: return 0x4D;
+            case KeyEvent.KEYCODE_NUMPAD_2: return 0x51;
+            case KeyEvent.KEYCODE_NUMPAD_3: return 0x4E;
+            case KeyEvent.KEYCODE_NUMPAD_4: return 0x50;
+            case KeyEvent.KEYCODE_NUMPAD_5: return 0;
+            case KeyEvent.KEYCODE_NUMPAD_6: return 0x4F;
+            case KeyEvent.KEYCODE_NUMPAD_7: return 0x4A;
+            case KeyEvent.KEYCODE_NUMPAD_8: return 0x52;
+            case KeyEvent.KEYCODE_NUMPAD_9: return 0x4B;
+            case KeyEvent.KEYCODE_NUMPAD_DOT: return 0x4C;
+            default: return -1;
         }
     }
 

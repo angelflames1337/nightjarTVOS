@@ -2,8 +2,10 @@
 package com.limelight.workstation;
 
 import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.graphics.Region;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.InputDevice;
@@ -39,6 +41,7 @@ public final class WorkSurfaceHost extends FrameLayout {
     private final SurfaceView surfaceView;
     private final View blankCover;
     private final TextView blankMessage;
+    private final TextView typingNote;
     @Nullable private WorkInputRouter inputRouter;
     @Nullable private Listener listener;
     @Nullable private Runnable userInteractionListener;
@@ -48,7 +51,14 @@ public final class WorkSurfaceHost extends FrameLayout {
     private long surfaceIncarnation;
     private int surfaceWidth;
     private int surfaceHeight;
+    private int frameWidth;
+    private int frameHeight;
     private boolean blanked = true;
+    static final long WINDOW_CHANGE_MS = 500;
+    private final Runnable coverLate = () -> {
+        setBlanked(true);
+        setSurfaceTarget(0L, 0L, 0, 0);
+    };
 
     public WorkSurfaceHost(@NonNull Context context) {
         super(context);
@@ -60,7 +70,21 @@ public final class WorkSurfaceHost extends FrameLayout {
         setSaveEnabled(false);
         setSaveFromParentEnabled(false);
 
-        surfaceView = new SurfaceView(context);
+        surfaceView = new SurfaceView(context) {
+            /** Without this, what lies beside this host would turn black where the bars reach. */
+            @Override
+            public boolean gatherTransparentRegion(@Nullable Region region) {
+                if (region == null) return super.gatherTransparentRegion(null);
+                Region allowed = new Region(region);
+                int[] at = new int[2];
+                WorkSurfaceHost.this.getLocationInWindow(at);
+                allowed.op(at[0], at[1], at[0] + WorkSurfaceHost.this.getWidth(),
+                        at[1] + WorkSurfaceHost.this.getHeight(), Region.Op.UNION);
+                boolean opaque = super.gatherTransparentRegion(region);
+                region.op(allowed, Region.Op.INTERSECT);
+                return opaque;
+            }
+        };
         surfaceView.setFocusable(false);
         surfaceView.setSaveEnabled(false);
         addView(surfaceView, new LayoutParams(
@@ -99,29 +123,44 @@ public final class WorkSurfaceHost extends FrameLayout {
         addView(blankCover, new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        blankMessage = WorkStyle.note(context);
-        blankMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        blankMessage.setVisibility(GONE);
-        LayoutParams middle = new LayoutParams(
-                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-        int clear = context.getResources().getDimensionPixelSize(R.dimen.nj_space_xl);
-        middle.setMargins(clear, clear, clear, clear);
-        addView(blankMessage, middle);
+        blankMessage = addNote(Gravity.CENTER);
+        typingNote = addNote(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
     }
 
-    /** Says why there is no picture, for as long as the cover is there. */
+    private TextView addNote(int gravity) {
+        TextView note = WorkStyle.note(getContext());
+        note.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        note.setVisibility(GONE);
+        LayoutParams place = new LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, gravity);
+        int clear = getResources().getDimensionPixelSize(R.dimen.nj_space_xl);
+        place.setMargins(clear, clear, clear, clear);
+        addView(note, place);
+        return note;
+    }
+
+    private static void say(@NonNull TextView note, @Nullable CharSequence message) {
+        if (TextUtils.equals(note.getText(), message == null ? "" : message)) return;
+        note.setText(message);
+        note.setVisibility(note.length() > 0 ? VISIBLE : GONE);
+    }
+
+    /** Says why there is no picture, or over the last one why it stands still. */
     public void setBlankMessage(@Nullable CharSequence message) {
-        if (TextUtils.equals(blankMessage.getText(), message == null ? "" : message)) return;
-        blankMessage.setText(message);
-        updateBlankMessage();
-    }
-
-    private void updateBlankMessage() {
-        blankMessage.setVisibility(blanked && blankMessage.length() > 0 ? VISIBLE : GONE);
+        say(blankMessage, message);
     }
 
     public TextView blankMessage() {
         return blankMessage;
+    }
+
+    /** Says that keys or taps didn't reach the PC. */
+    public void setTypingNote(@Nullable CharSequence message) {
+        say(typingNote, message);
+    }
+
+    public TextView typingNote() {
+        return typingNote;
     }
 
     public SurfaceView surfaceView() {
@@ -165,6 +204,13 @@ public final class WorkSurfaceHost extends FrameLayout {
         applyRouterViewport();
     }
 
+    /** The size of the frames, in which the PC centres the surface. 0: as the surface itself. */
+    public void setFrameSize(int width, int height) {
+        frameWidth = Math.max(0, width);
+        frameHeight = Math.max(0, height);
+        updateLetterbox();
+    }
+
     public long surfaceId() {
         return surfaceId;
     }
@@ -183,10 +229,24 @@ public final class WorkSurfaceHost extends FrameLayout {
      * picture shows, as in a stream: screen timeout would pause the session under its viewer.
      */
     public void setBlanked(boolean blanked) {
+        removeCallbacks(coverLate);
         this.blanked = blanked;
         blankCover.setVisibility(blanked ? VISIBLE : GONE);
-        updateBlankMessage();
         setKeepScreenOn(!blanked);
+    }
+
+    /**
+     * The picture is no longer valid, and another window's is about to take its place. The last
+     * one stays on the screen as it is, but not for longer than {@link #WINDOW_CHANGE_MS}. What is
+     * tapped on it still says which window was meant, and the native session decides what becomes
+     * of it.
+     */
+    public void setBlankedSoon() {
+        surfaceId = 0L;
+        surfaceIncarnation = 0L;
+        if (blanked) return;
+        blanked = true;
+        postDelayed(coverLate, WINDOW_CHANGE_MS);
     }
 
     public boolean isBlanked() {
@@ -197,6 +257,15 @@ public final class WorkSurfaceHost extends FrameLayout {
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         updateLetterbox();
+    }
+
+    /** The page around this doesn't clip it, and the bars would cut their hole into what is beside. */
+    @Override
+    protected void dispatchDraw(@NonNull Canvas canvas) {
+        int saved = canvas.save();
+        canvas.clipRect(0, 0, getWidth(), getHeight());
+        super.dispatchDraw(canvas);
+        canvas.restoreToCount(saved);
     }
 
     private void applySurfaceLayout(int width, int height) {
@@ -225,7 +294,16 @@ public final class WorkSurfaceHost extends FrameLayout {
                 (float) viewHeight / surfaceHeight);
         int contentWidth = Math.max(1, Math.round(surfaceWidth * scale));
         int contentHeight = Math.max(1, Math.round(surfaceHeight * scale));
-        applySurfaceLayout(contentWidth, contentHeight);
+        // The view keeps the frame's shape, so no device can distort it. The bars reach out of the
+        // content, over this host's own black and beyond its edge, where nobody sees them.
+        float inFrame = Math.min((float) frameWidth / surfaceWidth,
+                (float) frameHeight / surfaceHeight);
+        if (inFrame > 0) {
+            applySurfaceLayout(Math.round(frameWidth * scale / inFrame),
+                    Math.round(frameHeight * scale / inFrame));
+        } else {
+            applySurfaceLayout(contentWidth, contentHeight);
+        }
         if (router != null) {
             router.setLetterbox(viewWidth, viewHeight, contentWidth, contentHeight);
         }
@@ -246,6 +324,7 @@ public final class WorkSurfaceHost extends FrameLayout {
         if (gainFocus && userInteractionListener != null) {
             userInteractionListener.run();
         }
+        if (!gainFocus && inputRouter != null) inputRouter.releaseKeys();
     }
 
     @Override

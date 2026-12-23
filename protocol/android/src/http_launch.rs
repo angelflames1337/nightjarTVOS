@@ -114,6 +114,7 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
         fec,
         rate_change: v["rate_change"].as_bool().unwrap_or(false),
         confirm_replace: v["confirm_replace"].as_bool().unwrap_or(false),
+        session_switch: v["session_switch"].as_bool().unwrap_or(false),
         clipboard_sync: v["clipboard_sync"].as_bool().unwrap_or(false),
         launch_curtain: v["launch_curtain"].as_bool().unwrap_or(false),
         party_audio: v["party_audio"].as_bool().unwrap_or(false),
@@ -287,6 +288,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn java_hears_the_reason_the_host_names_and_the_hosts_answer_as_before() {
+        let (code, message) = (503, "Somebody else is signed in".to_owned());
+        let read = |error: &Error| serde_json::from_str::<Value>(&error_json(error)).unwrap();
+        let mut named = read(&Error::OtherAccount {
+            code,
+            message: message.clone(),
+        });
+        let plain = read(&Error::Status { code, message });
+        assert_eq!(plain["error"]["error_code"], 503);
+        assert_eq!(plain["error"].get("refusal"), None);
+        let reason = named["error"].as_object_mut().unwrap().remove("refusal");
+        assert_eq!(reason, Some(json!("other_account")));
+        assert_eq!(named, plain);
+    }
+
+    #[test]
     fn the_launch_json_asks_for_the_curtain_only_when_it_says_so() {
         let key = "00112233445566778899AABBCCDDEEFF";
         let asked = json!({"ri_key_hex": key, "launch_curtain": true});
@@ -296,6 +313,9 @@ mod tests {
         assert!(!parse_launch_request(&older).unwrap().party_audio);
         let party = json!({"ri_key_hex": key, "party_audio": true});
         assert!(parse_launch_request(&party).unwrap().party_audio);
+        assert!(!parse_launch_request(&older).unwrap().session_switch);
+        let switch = json!({"ri_key_hex": key, "session_switch": true});
+        assert!(parse_launch_request(&switch).unwrap().session_switch);
         assert!(!parse_launch_request(&older).unwrap().motion_cover);
         let cover = json!({"ri_key_hex": key, "motion_cover": true});
         assert!(parse_launch_request(&cover).unwrap().motion_cover);

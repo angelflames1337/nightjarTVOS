@@ -139,7 +139,11 @@ final class GameRecoveryTestSupport {
     }
 
     static Game recoveryGame() {
-        Game game = Robolectric.buildActivity(Game.class).get();
+        return recoveryGame(Game.class);
+    }
+
+    private static <T extends Game> T recoveryGame(Class<T> screen) {
+        T game = Robolectric.buildActivity(screen).get();
         game.setTheme(R.style.AppTheme);
         PreferenceConfiguration config = new PreferenceConfiguration();
         config.autoReconnect = true;
@@ -156,7 +160,12 @@ final class GameRecoveryTestSupport {
     }
 
     static Game establishedGame() {
-        Game game = recoveryGame();
+        return establishedGame(Game.class);
+    }
+
+    /** A stream that showed video, on {@code screen}: the usual one or a split screen side. */
+    static <T extends Game> T establishedGame(Class<T> screen) {
+        T game = recoveryGame(screen);
         PreferenceConfiguration config = ReflectionHelpers.getField(game, "prefConfig");
         config.videoFormat = PreferenceConfiguration.FormatOption.AUTO;
         ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
@@ -166,12 +175,31 @@ final class GameRecoveryTestSupport {
         });
         // The stream showed video before it dropped.
         ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "lastVideoFrameTimeMs", 1L);
+        ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "pictureShown", true);
         ReflectionHelpers.setField(game, "tombstonePrefs", game.getSharedPreferences("recovery-test", 0));
         ReflectionHelpers.setField(game, "attemptedConnection", true);
         ReflectionHelpers.setField(game, "recoveryAppId", 73);
         ReflectionHelpers.setField(game, "recoveryAppUuid", "captured-game");
         ReflectionHelpers.setField(game.streamRecovery, "connectedAt", SystemClock.elapsedRealtime());
         return game;
+    }
+
+    /** The stream's view with video on its surface, and the notice banner, as on screen. */
+    static void showVideo(Game game) {
+        com.limelight.ui.StreamView view = new com.limelight.ui.StreamView(game);
+        view.initializeSurface(false);
+        view.layout(0, 0, 160, 90);
+        game.streamView = game.renderView = view;
+        game.videoSurface = new android.view.Surface(new android.graphics.SurfaceTexture(1));
+        game.notificationOverlayView = new android.widget.TextView(game);
+        game.notificationOverlayView.setVisibility(android.view.View.GONE);
+    }
+
+    /** {@link #showVideo} whose picture can be copied: the copy ends with {@code result} (a PixelCopy result). */
+    static void showPicture(Game game, int result) {
+        showVideo(game);
+        game.streamRecovery.holdCopier = (surface, copy, listener, handler) ->
+                handler.post(() -> listener.onPixelCopyFinished(result));
     }
 
     static void assertRestoredMute(Intent retry, boolean muted) {
@@ -421,6 +449,9 @@ final class GameRecoveryTestSupport {
 
     static void cleanupRecovery(Game game) {
         ReflectionHelpers.callInstanceMethod(game.streamRecovery, "cancelAutomaticRecovery");
+        // A held picture waits for the next stream screen, which these tests do not start: not past the test.
+        game.streamRecovery.endHold();
+        RecoveryHold.take(new Intent());
         // The replacement activity is intercepted in these tests. Detach the
         // connecting screen here so its pending artwork cannot animate in the
         // next test's looper while Robolectric rebuilds the application.

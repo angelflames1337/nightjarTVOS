@@ -40,6 +40,8 @@ If nothing is running, Home offers a recently played game or one from the librar
 
 Phones, tablets and TVs keep their usual look until you change it.
 
+**A PC's own list** has a **Layout** and a **Card size** too, on Android in its options, the last button beside the PC's name: **Grid** for covers or **List** for a line per game, and small, medium or large covers. One choice counts for every PC, whatever streaming software it runs, and is separate from Home's. Until you choose a layout, a PC with up to six games shows them as a list and one with more as a grid. Small covers are the same setting as **Settings → App → Compact game grid**.
+
 **After the first pairing.** Once the first PC is paired, Home shows one card, **Set up for this device and** the PC's name, with what the automatic settings use for a stream to it: resolution, frame rate, bitrate, and HDR or SDR. The codec is chosen when the stream starts, and the card says so. The card shows while the three choices under **Settings → Recommended** are on Auto. A choice of your own there, or a codec forced in Video, makes the settings Custom, and the card stays away until they are on Auto again. Its close button puts it away for good. On Windows, Linux, macOS, iPhone and Apple TV the card reads **Everything is ready** instead: it says to choose a game and that nothing needs changing, shows on the PC's own page too, which pairing opens, and goes with the first stream. A device that already had a PC paired before this version does not get the card.
 
 **Collections.** When a PC names collections (Steam collections, Playnite categories; Rubylight 3.7 or newer), **Group by** offers **Collection**: a row per collection by name, a game in several in each, then **No collection**. All games has a chip for each. Nothing needs setting up on the PC, and with no collections the option does not appear.
@@ -71,21 +73,52 @@ On a TV the page keeps the backdrop that Home showed for the game. The line abov
 With your own keys in Settings → Advanced → Artwork and game info, Nightjar
 fills in what a PC leaves out, for any host:
 
-- **Covers from SteamGridDB** for games the PC has no cover for, or only the
-  host's grey placeholder. A cover the PC or its launcher set always wins.
-  Games are found by their Steam app id when the PC gives one, else by their
-  name without trademark signs, editions and platform tags. Get a key in your
-  SteamGridDB profile's preferences.
+- **Covers from SteamGridDB** for games the PC has no cover for, or only a
+  picture the host brings itself. A cover the PC or its launcher set always
+  wins. Games are found by their Steam app id when the PC gives one, else by
+  their name without trademark signs, editions and platform tags. Get a key in
+  your SteamGridDB profile's preferences.
 - **Genres, themes and time to beat from IGDB** on a game's page, and **Genre**
   and **Length** filters in All games (under 5 hours, 5 to 15, 15 to 40, over
   40, by the usual time to finish). IGDB needs a Twitch developer app's client
   ID and client secret (dev.twitch.tv, with two-factor sign-in on).
+
+Entries that are no games, such as Desktop and Steam Big Picture, are never
+looked up. They show a picture in Nightjar's own look, also in place of the
+grey one a host brings.
 
 Lookups run in the background, one at a time and at most four requests a
 second, and are kept for 30 days (7 when nothing was found, an hour after a
 failure). Without keys nothing is asked and nothing changes. Artwork is
 provided by SteamGridDB and game facts by IGDB.com; IGDB's API is free for
 non-commercial use under the Twitch Developer Services Agreement.
+
+<a id="choose-picture"></a>
+
+**Choosing a picture yourself.** **Choose picture** in a game's options gives it
+another cover, **Desktop** and Steam Big Picture too. The options open with a
+long press or a right click on the game's card, or from its page. LG TVs and
+Apple TV do not have it; they show a cover chosen on the PC.
+
+- **Automatic** is the cover as described above: the PC's own, else the one
+  SteamGridDB has, else Nightjar's tile.
+- **Nightjar's tile** shows the game's name in Nightjar's own look. It is
+  offered where Automatic shows a picture.
+- **From this device** takes one of your pictures. Nightjar keeps a copy the
+  size of a cover, without the place a photo was taken at. Android TV does not
+  offer it.
+- **SteamGridDB** lists every cover it has for the game, with your own key.
+  **Search for another game** helps when the name found the wrong one or none.
+
+The picture shows wherever the cover does: on Home, in All games, on the game's
+page, on a TV's home screen and with games added to another launcher. A shortcut
+already on the home screen keeps the picture it was made with. The choice stays,
+also when the PC changes its cover, until you choose **Automatic** or remove the
+PC.
+
+It counts on this device only. To give a game another cover on every device,
+choose it on the PC: in Rubylight's console, on the game's page, with
+**Find cover**.
 
 ## On a TV
 
@@ -152,7 +185,7 @@ With a PC that offers it (Rubylight with **Launch curtain** on), the game's cove
 
 ## Quick Suspend
 
-With a PC that has Quick Suspend turned on, **Suspend game** on the Control Center's Power page pauses the running game on the PC, and **Resume game**, in its place, picks it up again. While the game is paused, Nightjar says so. Only the device that started the game, or one with **Host control**, can pause it. When the PC won't pause a game, Nightjar says why: an anti-cheat or a protected program runs with it, others are playing or watching along, the game is starting or stopping, or the PC has no game it can pause.
+With a PC that has Quick Suspend turned on, **Suspend game** on the Control Center's Power page pauses the running game on the PC, and **Resume game**, in its place, picks it up again. While the game is paused, Nightjar says so. Only the device that started the game, or one with **Host control**, can pause it. When the PC won't pause a game, Nightjar says why: an anti-cheat runs on the PC (Nightjar names it), a protected program runs with the game, others are playing or watching along, the game is starting or stopping, or the PC has no game it can pause. On Android, **Auto Quick Suspend on sleep** pauses the game when the device goes to sleep; if the PC wouldn't, Nightjar says so once you're back and the device is unlocked, and names the anti-cheat if that was the reason.
 
 ## Instant Replay
 

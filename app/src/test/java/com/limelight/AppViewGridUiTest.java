@@ -219,6 +219,9 @@ public class AppViewGridUiTest {
             assertEquals(List.of(screen.getString(R.string.applist_menu_resume), screen.getString(R.string.applist_menu_quit)),
                     running.subList(0, 2));
             assertFalse(running.contains(screen.getString(R.string.applist_menu_hide_app)));
+            for (List<String> menu : List.of(others, running, sheetFor(grid, "Desktop"))) {
+                assertTrue("" + menu, menu.contains(screen.getString(R.string.picture_choose)));
+            }
 
             int puzzle = position(grid, "Puzzle Night");
             grid.performItemClick(null, puzzle, puzzle);
@@ -343,6 +346,143 @@ public class AppViewGridUiTest {
             assertSame("Down goes back to the covers", grid, refresh.focusSearch(View.FOCUS_DOWN));
         } finally {
             controller.pause().stop().destroy();
+        }
+    }
+
+    /**
+     * nightjar#445, reported from a Shield TV: a PC with five games got large wide cards, one with seven got covers, and nothing
+     * could be chosen. The list's options offer the layout and the covers' size, for every PC and at once.
+     */
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void aPcWithAFewGamesOffersCoversAndTheirSize() throws Exception {
+        for (String host : new String[] {"sunshine-serverinfo.xml", "rubylight-30-serverinfo.xml"}) {
+            android.preference.PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit().clear().commit();
+            ActivityController<Library> controller = runningLibrary();
+            try {
+                Library screen = controller.get();
+                android.widget.GridView grid = libraryWithRunningGame(screen, host);
+                settle(screen);
+                assertNotNull(host + ": a handful stands as lines until something is chosen", grid.getChildAt(0).findViewById(R.id.library_item_title));
+
+                android.app.Dialog sheet = openOptions(screen);
+                com.google.android.material.button.MaterialButton covers = sheetRow(sheet, screen.getString(R.string.home_view_layout_grid));
+                assertTrue(host, sheetRow(sheet, screen.getString(R.string.home_view_layout_list)).isChecked());
+                assertFalse(host + ": lines have one size", sheetRow(sheet, screen.getString(R.string.home_view_size_large)).isShown());
+                covers.performClick();
+                settle(screen);
+                assertNull(host, grid.getChildAt(0).findViewById(R.id.library_item_title));
+                assertEquals(host, 7, grid.getNumColumns());
+                assertPosters(grid);
+                assertTrue(host, sheetRow(sheet, screen.getString(R.string.home_view_size_medium)).isChecked());
+
+                int medium = grid.getChildAt(0).getHeight();
+                sheetRow(sheet, screen.getString(R.string.home_view_size_large)).performClick();
+                settle(screen);
+                assertEquals(host, 5, grid.getNumColumns());
+                assertPosters(grid);
+                int large = grid.getChildAt(0).getHeight();
+                sheetRow(sheet, screen.getString(R.string.home_view_size_small)).performClick();
+                settle(screen);
+                assertEquals(host, 9, grid.getNumColumns());
+                assertPosters(grid);
+                assertTrue(host, grid.getChildAt(0).getHeight() < medium && medium < large);
+                assertTrue("Settings' Compact game grid says the same",
+                        com.limelight.preferences.PreferenceConfiguration.readPreferences(screen).smallIconMode);
+                sheet.dismiss();
+            } finally {
+                controller.pause().stop().destroy();
+            }
+            // Kept, for the next PC too.
+            ActivityController<Library> again = runningLibrary();
+            try {
+                android.widget.GridView grid = libraryWithRunningGame(again.get(), "sunshine-serverinfo.xml");
+                settle(again.get());
+                assertNull(grid.getChildAt(0).findViewById(R.id.library_item_title));
+                assertEquals(9, grid.getNumColumns());
+            } finally {
+                again.pause().stop().destroy();
+            }
+        }
+    }
+
+    /**
+     * Another size or layout is another look at the same games. Far down in a long library the selected game stays selected and
+     * whole on the screen, and what a finger had scrolled to stays there; Small used to start the list again at its first game.
+     */
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void anotherSizeOrLayoutKeepsThePlaceInALongLibrary() throws Exception {
+        for (boolean remote : new boolean[] {true, false}) {
+            // Leaving touch mode for the remote holds for every window after it: the finger would meet a selected game, which it never has.
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(true);
+            android.preference.PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit().clear().commit();
+            ActivityController<Library> controller = runningLibrary();
+            try {
+                Library screen = controller.get();
+                android.widget.GridView grid = libraryWithRunningGame(screen, "sunshine-serverinfo.xml");
+                List<AppView.AppObject> games = new java.util.ArrayList<>();
+                for (int i = 0; i < 90; i++) {
+                    games.add(new AppView.AppObject(new com.limelight.nvstream.http.NvApp("Game " + i, 1000 + i, false)));
+                }
+                ((com.limelight.grid.AppGridAdapter) grid.getAdapter()).addApps(games);
+                if (remote) com.limelight.ui.TvScreensPreviewTest.leaveTouchMode(screen);
+                settle(screen);
+                grid.setSelection(52);
+                settle(screen);
+                assertTrue("far down", grid.getFirstVisiblePosition() > 20);
+                assertEquals("only a remote selects a game", remote ? 52 : android.widget.AdapterView.INVALID_POSITION, grid.getSelectedItemPosition());
+                int start = firstWhole(grid);
+
+                android.app.Dialog sheet = openOptions(screen);
+                for (int choice : new int[] {R.string.home_view_size_small, R.string.home_view_size_medium, R.string.home_view_size_large,
+                        R.string.home_view_size_small, R.string.home_view_layout_list, R.string.home_view_layout_grid}) {
+                    String state = (remote ? "remote, " : "finger, ") + screen.getString(choice);
+                    int before = remote ? 52 : firstWhole(grid);
+                    sheetRow(sheet, screen.getString(choice)).performClick();
+                    settle(screen);
+                    if (remote) assertEquals(state, before, grid.getSelectedItemPosition());
+                    View card = grid.getChildAt(before - grid.getFirstVisiblePosition());
+                    assertNotNull(state + ": game " + before + " is on the screen, not only " + grid.getFirstVisiblePosition() + " to "
+                            + grid.getLastVisiblePosition(), card);
+                    if (remote) assertTrue(state + ": whole, " + card.getTop() + " to " + card.getBottom() + " of " + grid.getHeight(),
+                            card.getTop() >= 0 && card.getBottom() <= grid.getHeight());
+                }
+                // Each change may round to the start of a row. It must not add up to a list that creeps back to its top.
+                assertTrue("game " + start + " is still on the screen after six choices, not only " + grid.getFirstVisiblePosition() + " to "
+                        + grid.getLastVisiblePosition(), start >= grid.getFirstVisiblePosition() && start <= grid.getLastVisiblePosition());
+                sheet.dismiss();
+            } finally {
+                controller.pause().stop().destroy();
+                androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(true);
+            }
+        }
+    }
+
+    /** The first game whose card starts below the list's upper edge: the strip of the row above it under the fade does not count. */
+    private static int firstWhole(android.widget.GridView grid) {
+        int first = 0;
+        while (grid.getChildAt(first).getTop() < grid.getPaddingTop()) first++;
+        return grid.getFirstVisiblePosition() + first;
+    }
+
+    private static android.app.Dialog openOptions(Library screen) {
+        screen.findViewById(R.id.library_options).performClick();
+        idle();
+        return org.robolectric.shadows.ShadowDialog.getLatestDialog();
+    }
+
+    private static void settle(Library screen) {
+        com.limelight.ui.TvScreensPreviewTest.settle(screen);
+    }
+
+    /** Every cover is 2:3 of the column it stands in, not of the one it had before. */
+    private static void assertPosters(android.widget.GridView grid) {
+        for (int i = 0; i < grid.getChildCount(); i++) {
+            View cover = grid.getChildAt(i).findViewById(R.id.grid_image);
+            assertEquals(Math.round(grid.getColumnWidth() * 3f / 2), cover.getHeight());
         }
     }
 

@@ -605,6 +605,33 @@ fn only_a_rubylight_host_hears_whether_the_launch_confirms_the_replace() {
 }
 
 #[test]
+fn only_an_app_that_can_start_the_game_again_asks_about_a_session_switch() {
+    let asks = LaunchRequest {
+        session_switch: true,
+        ..request()
+    };
+    let plain = request().query(&rubylight(), false);
+    assert!(!plain.contains("rlSessionSwitch"), "{plain}");
+    assert_eq!(
+        asks.query(&rubylight(), false),
+        plain.replace("&corever=1", "&rlSessionSwitch=1&corever=1")
+    );
+    for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
+        let launch = LaunchRequest {
+            role,
+            ..asks.clone()
+        };
+        assert!(
+            !launch
+                .query(&rubylight(), false)
+                .contains("rlSessionSwitch")
+        );
+    }
+    let caps = HostCapabilities::UNKNOWN;
+    assert_eq!(asks.query(&caps, false), request().query(&caps, false));
+}
+
+#[test]
 fn display_luminance_goes_to_other_hosts_at_launch_and_to_rubylight_by_control_message() {
     let lit = LaunchRequest {
         display_luminance: DisplayLuminance::from_display(1000.0, 0.005, 400.0, f32::NAN),
@@ -914,5 +941,38 @@ fn gamepad_override_parameter_is_capability_gated_and_validated() {
             !req.query(&offering, false).contains("rlGamepad"),
             "{value:?}"
         );
+    }
+}
+
+#[test]
+fn a_refusal_has_a_reason_only_where_the_host_names_one_this_client_knows() {
+    let answer = |verb: &str, extra: &str| {
+        let reply = format!(
+            r#"<root status_code="503" status_message="Somebody else is signed in"><{verb}>0</{verb}>{extra}</root>"#
+        );
+        parse_launch_reply(&reply, verb == "resume").unwrap_err()
+    };
+    for verb in ["gamesession", "resume"] {
+        let named = answer(verb, "<launchRefusal>other_account</launchRefusal>");
+        assert!(
+            matches!(&named, Error::OtherAccount { code: 503, message } if message == "Somebody else is signed in"),
+            "{verb}: {named:?}"
+        );
+        // An older host names nothing, whatever its words say; a newer one may name another reason.
+        for extra in [
+            "",
+            "<launchRefusal/>",
+            "<launchRefusal>tomorrow</launchRefusal>",
+        ] {
+            let plain = answer(verb, extra);
+            assert!(
+                matches!(&plain, Error::Status { code: 503, message } if message == "Somebody else is signed in"),
+                "{verb} {extra}: {plain:?}"
+            );
+            assert_eq!(
+                (plain.to_string(), plain.http_status()),
+                (named.to_string(), named.http_status())
+            );
+        }
     }
 }

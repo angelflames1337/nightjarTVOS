@@ -86,6 +86,7 @@ impl<'a> App<'a> {
         if self.running.is_some() && self.overlay.curtain.is_none() {
             self.poll_guests();
             self.poll_doctor();
+            self.poll_frame_generation();
         }
         if self.streaming_input()
             && self.pads.mouse_active()
@@ -817,7 +818,7 @@ impl<'a> App<'a> {
                     return;
                 }
                 if let Some(line) = self.overlay.suspend.answered(report) {
-                    self.toast(line.to_owned());
+                    self.toast(line);
                 } else if self.overlay.open {
                     self.dirty = true;
                 }
@@ -883,6 +884,7 @@ impl<'a> App<'a> {
                 self.overlay.bitrate_kbps = kbps;
                 if let Some(running) = self.running.as_mut().filter(|_| !trial) {
                     running.bitrate_kbps = kbps;
+                    running.bitrate_automatic &= !self.overlay.bitrate_by_hand;
                 }
                 self.overlay.next_start_kbps = self
                     .overlay

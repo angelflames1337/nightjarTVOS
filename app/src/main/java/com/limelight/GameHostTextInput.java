@@ -7,6 +7,7 @@ import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.InputMethodSubtype;
@@ -37,6 +38,14 @@ final class GameHostTextInput {
     private int keyboardInsetBottom;
     // Tracks whether the IME was reported visible so hiding it revokes StreamView's InputConnection.
     private boolean imeWasVisible;
+    // A single press that may still become a tap on the focused field, where it began on the screen.
+    private boolean mayTap;
+    private float pressX, pressY;
+    // The field tapped last while its keyboard was closed (HostKeyboard.tapped), or 0.
+    private long tappedField;
+    // What the focused field types, also while the stream menu or another keyboard is open, or null.
+    private HostTextField focusedField;
+    private final Runnable openTapped = this::openTappedField;
     // The layout last reported to the host this connection, or null.
     private String reportedKeyboardLayout;
 
@@ -53,6 +62,8 @@ final class GameHostTextInput {
         reportedKeyboardLayout = null;
         imeWasVisible = false;
         hostKeyboard.reset();
+        focusedField = null;
+        forgetTap();
         updateKeyboardPan();
         game.streamView.setTextInputEnabled(false);
         game.streamView.setHostTextField(null);
@@ -124,6 +135,7 @@ final class GameHostTextInput {
         if (game.isFinishing() || game.streamView == null) return;
         if (kind == HostTextField.KIND_LOWER) {
             LimeLog.info("Host text field lost focus");
+            focusedField = null;
             game.streamView.setHostTextField(null);
             if (hostKeyboard.onLower()) hideSystemKeyboard();
             return;
@@ -145,19 +157,26 @@ final class GameHostTextInput {
             }
         }
         hostKeyboard.onFocus(element, fieldTop, fieldBottom, SystemClock.uptimeMillis());
+        hostKeyboard.onFieldRect(left, top, right, bottom);
+        focusedField = new HostTextField(inputType, flags);
         reportKeyboardLayout();
-        if (!HostTextField.mayShowKeyboard(game.foreground, game.connected, game.streamMenu != null,
-                game.conn != null && game.conn.canSendInput(), owner.isPcKeyboardVisible(), hasHardwareKeyboard())) {
-            return;
-        }
+        if (!mayShowKeyboard()) return;
         boolean visible = hostKeyboard.visible() || isSystemKeyboardVisible();
-        game.streamView.setHostTextField(new HostTextField(inputType, flags));
+        game.streamView.setHostTextField(focusedField);
         if (visible) {
             updateKeyboardPan();
             return;
         }
-        long now = SystemClock.uptimeMillis();
-        if (!hostKeyboard.mayOpen(now)) {
+        openForField();
+    }
+
+    private boolean mayShowKeyboard() {
+        return HostTextField.mayShowKeyboard(game.foreground, game.connected, game.streamMenu != null,
+                game.conn != null && game.conn.canSendInput(), owner.isPcKeyboardVisible(), hasHardwareKeyboard());
+    }
+
+    private void openForField() {
+        if (!hostKeyboard.mayOpen(SystemClock.uptimeMillis())) {
             LimeLog.info(hostKeyboard.dismissedHere() ? "Keyboard stays closed: closed for this field" :
                     "Keyboard stays closed: no tap, click or key on the stream in the last " +
                             HostKeyboard.INPUT_WINDOW_MS + " ms");
@@ -179,20 +198,31 @@ final class GameHostTextInput {
     // The user's own tap or click on the stream (key presses note themselves in handleKeyDown): a
     // host text field raised right after it may open the keyboard, and the point it pressed stays
     // above the keyboard. A trackpad finger or a captured mouse moves the PC's pointer instead.
+    // A right or middle click opens the PC's own menu or scrolls: it asks for no keyboard.
     void noteStreamPress(View view, MotionEvent event) {
         game.streamView.onStreamPress(event);
         int action = event.getActionMasked();
+        if ((event.getButtonState() & ~MotionEvent.BUTTON_PRIMARY) != 0) {
+            forgetTap();
+            return;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            noteStreamTap(view, event);
+        } else if (action == MotionEvent.ACTION_DOWN) {
+            forgetTap();
+            mayTap = true;
+            pressX = event.getX();
+            pressY = event.getY();
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
+            forgetTap();
+        }
         if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_POINTER_DOWN &&
                 action != MotionEvent.ACTION_BUTTON_PRESS) {
             return;
         }
-        boolean finger = event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) ||
-                event.isFromSource(InputDevice.SOURCE_STYLUS);
-        boolean points = finger ? !TouchMode.isRelative(game.touchInput.touchMode()) :
-                event.isFromSource(InputDevice.SOURCE_MOUSE) && !event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE);
         float y = Float.NaN;
         int streamHeight = game.streamView.getHeight();
-        if (points && streamHeight > 0) {
+        if (pointsAtPicture(event) && streamHeight > 0) {
             float streamY = event.getY(event.getActionIndex()) + game.touchInput.getStreamViewOffsetY(view);
             float minY = 0, maxY = streamHeight;
             if (game.desktopGestures != null && game.desktopGestures.viewport().isTransformed()) {
@@ -205,6 +235,50 @@ final class GameHostTextInput {
             }
         }
         hostKeyboard.onPress(y, SystemClock.uptimeMillis());
+    }
+
+    private boolean pointsAtPicture(MotionEvent event) {
+        boolean finger = event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) ||
+                event.isFromSource(InputDevice.SOURCE_STYLUS);
+        return finger ? !TouchMode.isRelative(game.touchInput.touchMode()) :
+                event.isFromSource(InputDevice.SOURCE_MOUSE) && !event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE);
+    }
+
+    // A tap or click on the field that has the focus already, whose keyboard never opened: the host
+    // says nothing new, so the tap itself opens it once the field has kept the focus for a moment.
+    private void noteStreamTap(View view, MotionEvent event) {
+        boolean tap = mayTap && event.getEventTime() - event.getDownTime() <= HostKeyboard.TAP_MAX_MS &&
+                Math.hypot(event.getX() - pressX, event.getY() - pressY) <=
+                        ViewConfiguration.get(game).getScaledTouchSlop();
+        mayTap = false;
+        int width = game.streamView.getWidth(), height = game.streamView.getHeight();
+        if (!tap || width <= 0 || height <= 0 || !pointsAtPicture(event)) return;
+        float x = event.getX() + GameNativeTouchSender.getStreamViewOffsetX(game, view);
+        float y = event.getY() + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+        if (game.desktopGestures != null && game.desktopGestures.viewport().isTransformed()) {
+            com.limelight.ui.DesktopViewport vp = game.desktopGestures.viewport();
+            x = (x - vp.x()) / vp.scale();
+            y = (y - vp.y()) / vp.scale();
+        }
+        tappedField = hostKeyboard.tapped(x / width, y / height);
+        if (tappedField != 0) game.keyboardPanHandler.postDelayed(openTapped, HostKeyboard.SETTLED_MS);
+    }
+
+    private void forgetTap() {
+        mayTap = false;
+        tappedField = 0;
+        game.keyboardPanHandler.removeCallbacks(openTapped);
+    }
+
+    private void openTappedField() {
+        if (tappedField == 0 || !hostKeyboard.isFocused(tappedField) || game.isFinishing() ||
+                game.streamView == null || focusedField == null ||
+                hostKeyboard.visible() || isSystemKeyboardVisible() || !mayShowKeyboard()) {
+            return;
+        }
+        tappedField = 0;
+        game.streamView.setHostTextField(focusedField);
+        openForField();
     }
 
     // Every inset dispatch on the stream window. The window takes no room from the keyboard

@@ -250,6 +250,29 @@ public class GameRateChangeTest {
     }
 
     @Test
+    public void aRefusedBitrateNamesWhatTheStreamsCodecTakes() {
+        h.useRenderer();
+        for (int[] codec : new int[][] {{com.limelight.nvstream.jni.MoonBridge.VIDEO_FORMAT_H265, 2000},
+                {com.limelight.nvstream.jni.MoonBridge.VIDEO_FORMAT_PYROWAVE, 8000}}) {
+            h.activeVideoFormat = codec[0];
+            h.startStream(h.recording());
+            h.sent.clear();
+            AlertDialog dialog = h.openDialog();
+            EditText field = Harness.fields(dialog).get(0);
+            field.setText(codec[1] + ".5");
+            Harness.send(dialog);
+            assertTrue(h.sent.isEmpty());
+            android.view.ViewParent layout = field.getParent();
+            while (!(layout instanceof com.google.android.material.textfield.TextInputLayout)) layout = layout.getParent();
+            assertEquals(h.game.getString(R.string.stream_bitrate_invalid, codec[1]),
+                    ((com.google.android.material.textfield.TextInputLayout) layout).getError().toString());
+            field.setText(String.valueOf(codec[1]));
+            Harness.send(dialog);
+            assertEquals(codec[1] * 1000, h.sent.get(0)[1]);
+        }
+    }
+
+    @Test
     public void sendAfterTheStreamEndedClosesTheDialogAndSaysSo() {
         h.startStream(h.recording());
         AlertDialog dialog = h.openDialog();
@@ -344,6 +367,48 @@ public class GameRateChangeTest {
                 ShadowToast.getTextOfLatestToast());
         assertEquals("the later request's bitrate stays", 40_000,
                 (int) ReflectionHelpers.getField(h.game, "currentBitrate"));
+    }
+
+    /** The host answers a frame rate once its switch ran, with the bitrate from before it. */
+    @Test
+    public void aFrameRatesLateAnswerLeavesTheStreamDoctorsBitrate() {
+        h.startStream(h.recording());
+        AlertDialog dialog = h.openDialog();
+        Harness.fields(dialog).get(1).setText("120");
+        Harness.send(dialog);
+        GameStreamDoctor doctor = ReflectionHelpers.getField(h.game.menuActions, "doctor");
+        doctor.hostBitrateApplied(35_000);
+        h.game.rateChange(new RateChangeResult(h.sent.get(0)[0], 50_000, 120_000, STATUS_UNCHANGED, REASON_NONE,
+                STATUS_APPLIED, REASON_NONE));
+        ShadowLooper.idleMainLooper();
+        assertEquals(35_000, (int) ReflectionHelpers.getField(h.game, "currentBitrate"));
+        assertEquals("nor does a reconnect ask for the old one", 0,
+                (int) ReflectionHelpers.getField(h.game, "sessionManualBitrate"));
+        assertEquals("the frame rate counts", 120, (int) ReflectionHelpers.getField(h.game, "streamFps"));
+    }
+
+    /** A reconnect keeps a bitrate the player set, and nothing lowers it then. A frame rate alone sets none. */
+    @Test
+    public void afterAFrameRateAloneAReconnectLetsTheBitrateAdaptAgain() {
+        h.startStream(h.recording());
+        AlertDialog dialog = h.openDialog();
+        Harness.fields(dialog).get(1).setText("120");
+        Harness.send(dialog);
+        h.game.rateChange(new RateChangeResult(h.sent.get(0)[0], 35_000, 120_000, STATUS_UNCHANGED, REASON_NONE,
+                STATUS_APPLIED, REASON_NONE));
+        ShadowLooper.idleMainLooper();
+        Intent retry = new Intent();
+        h.game.streamRecovery.putSessionBitrate(retry, true);
+        assertFalse(retry.hasExtra(GameRecovery.EXTRA_RECOVERY_MANUAL_BITRATE));
+
+        dialog = h.openDialog();
+        Harness.fields(dialog).get(0).setText("30");
+        Harness.send(dialog);
+        h.game.rateChange(new RateChangeResult(h.sent.get(1)[0], 30_000, 120_000, STATUS_APPLIED, REASON_NONE,
+                STATUS_UNCHANGED, REASON_NONE));
+        ShadowLooper.idleMainLooper();
+        h.game.streamRecovery.putSessionBitrate(retry, true);
+        assertEquals(30_000, retry.getIntExtra(GameRecovery.EXTRA_RECOVERY_MANUAL_BITRATE, 0));
     }
 
     @Test

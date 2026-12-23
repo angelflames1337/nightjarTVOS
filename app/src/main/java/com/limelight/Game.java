@@ -485,8 +485,10 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         com.limelight.ui.AppTheme.apply(this);
         super.onCreate(savedInstanceState);
         // A hand-off in split screen starts this screen with CLEAR_TASK (GameRecovery.handOff). The copies of this
-        // intent that later starts make (the next hand-off, the second screen) must not clear a task themselves.
-        getIntent().setFlags(getIntent().getFlags() & ~Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        // intent that later starts make (the next hand-off, the second screen) must not clear a task themselves, nor
+        // go without an animation because a held picture came with this one.
+        getIntent().setFlags(getIntent().getFlags()
+                & ~(Intent.FLAG_ACTIVITY_CLEAR_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
         // One connection to a PC at a time: a stream ends Microphone only, whose close it then waits for.
         com.limelight.mic.MicOnlyService.stop(this);
         streamConnection.onCreate(savedInstanceState);
@@ -576,7 +578,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void onTopResumedActivityChanged(boolean isTopResumedActivity) {
         super.onTopResumedActivityChanged(isTopResumedActivity);
-        lifecycle.followFocusForAudio(isTopResumedActivity);
+        lifecycle.followFocusForAudio(isTopResumedActivity || playsWhilePaused());
     }
 
     @Override
@@ -612,18 +614,43 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     protected void onResume() {
         super.onResume();
         com.limelight.ui.UiSoundscape.suspendForStream(this);
-        lifecycle.onResume();
+        if (!playedOnWhilePaused) lifecycle.onResume();
+        playedOnWhilePaused = false;
     }
 
     @Override
     protected void onPause() {
-        lifecycle.onPause();
+        playedOnWhilePaused = playsWhilePaused() && !isFinishing();
+        if (!playedOnWhilePaused) lifecycle.onPause();
         super.onPause();
+    }
+
+    /** Paused with the stream playing on; what a pause does waits for the stop. */
+    private boolean playedOnWhilePaused;
+
+    /** Off screen: what the pause left undone is due now. */
+    private void endPlayingWhilePaused() {
+        if (!playedOnWhilePaused) return;
+        playedOnWhilePaused = false;
+        lifecycle.onPause();
+        // Its controllers played on without the focus; off screen nothing else stops them and their rumble.
+        if (controllerHandler != null) controllerHandler.setInputEnabled(false);
+    }
+
+    /** Whether the stream plays on while it is paused but on screen: a split screen side under its own Control Center. */
+    protected boolean playsWhilePaused() {
+        return false;
+    }
+
+    /** Whether the controllers play and rumble: with the focus. A split screen side's do without it too. */
+    protected boolean controllersPlay(boolean hasFocus) {
+        return hasFocus;
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        endPlayingWhilePaused();
         // Home, or the screen going off; a finishing screen has been through finish or is handing off.
         if (!isFinishing() && !isChangingConfigurations()) streamConnection.playerLeft();
         if (!isChangingConfigurations()) com.limelight.ui.UiSoundscape.resumeAfterStream(this);

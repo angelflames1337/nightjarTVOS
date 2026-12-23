@@ -412,11 +412,6 @@ final class StreamSettingsRowBindings {
                     PreferenceConfiguration.isBitrateUserSet(settings)).apply();
         }
         Preference bitratePref = fragment.findPreference(PreferenceConfiguration.BITRATE_PREF_STRING);
-        if (bitratePref instanceof SeekBarPreference) {
-            ((SeekBarPreference) bitratePref).setMaxValue(
-                    com.limelight.nvstream.StreamConfiguration.maxBitrateKbps(
-                            "forcepyrowave".equals(settings.getString("video_format", "auto"))));
-        }
         bitratePref.setOnPreferenceChangeListener((preference, value) -> {
             settings.edit().putBoolean(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING, true).apply();
             return true;
@@ -468,10 +463,6 @@ final class StreamSettingsRowBindings {
         int noPyroWave = PyroWaveDecoderRenderer.neverAvailableReason();
         if (noPyroWave != 0) StreamSettingsDisplayOptions.labelEntry(codec, "forcepyrowave", fragment.getString(noPyroWave));
         codec.setOnPreferenceChangeListener((preference, value) -> {
-            if (bitratePref instanceof SeekBarPreference) {
-                ((SeekBarPreference) bitratePref).setMaxValue(
-                        com.limelight.nvstream.StreamConfiguration.maxBitrateKbps("forcepyrowave".equals(value)));
-            }
             StreamSettingsSearchAndSummaries.updateCodecSummary(fragment, codec, (String) value, hdr.isChecked());
             StreamSettingsDisplayOptions.resetBitrateToDefault(settings, null, null, (String) value);
             return true;
@@ -845,12 +836,6 @@ final class StreamSettingsRowBindings {
             }
             fragment.requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, StreamSettingsFragment.MIC_PERMISSION_REQUEST);
             return false;
-        });
-
-        // Closes Nightjar; a stream that started since the row was drawn takes the row away instead.
-        fragment.findPreference(SettingRules.MIC_HAND_BACK).setOnPreferenceClickListener(row -> {
-            if (!com.limelight.binding.audio.MicrophoneHandBack.press(activity)) fragment.refreshState();
-            return true;
         });
 
         SwitchPreference dualSense = (SwitchPreference) fragment.findPreference("checkbox_usb_dualsense");

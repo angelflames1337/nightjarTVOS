@@ -350,6 +350,7 @@ final class NvConnectionPreflight {
                         + ", decodable=0x" + Integer.toHexString(out.optInt("sharp_decodable", 0)) + ")");
                 renderer.setPacked444(packed444);
                 renderer.setNative444(native444);
+                renderer.setWithout444(out.isNull("without_444") ? null : out.getString("without_444"));
                 context.streamConfig.applySharpColor(packed444, offeredFormats, keepSdr10);
             }
             String packedHdrDrop = renderer.packedHdrDropReason();
@@ -437,7 +438,8 @@ final class NvConnectionPreflight {
                 Surround714.forHost(context.streamConfig.getAudioConfiguration(), details.caps));
         if (context.streamConfig.getSpatialSound() && context.streamConfig.getApp().getRole() == NvApp.Role.STREAM) {
             readAudioOffer(conn, details);
-            context.spatialSound = new SpatialSound(appContext, context.streamConfig.getAudioOutputDevice());
+            context.spatialSound = new SpatialSound(appContext, context.streamConfig.getAudioOutputDevice(),
+                    context.streamConfig.getSoundAsMedia());
             context.streamConfig.setHostAudioConfiguration(
                     context.spatialSound.plan(context.streamConfig.getAudioConfiguration(), details.caps));
         }
@@ -719,6 +721,7 @@ final class NvConnectionPreflight {
                             conn.hostDetails.caps.has(HostCapabilities.Feature.MOTION_COVER));
                     boolean wifiRoute = linkHints != null && linkHints.wifi;
                     MoonBridge.requestGyroButton(hintPrefs.gyroButton);
+                    MoonBridge.tellScreenRate(context.streamConfig.getScreenRateX100());
                     MoonBridge.requestWifiKeepAwake(hintPrefs.wifiKeepAwake && wifiRoute
                             && context.streamConfig.getApp().getRole() != NvApp.Role.INPUT_ONLY);
                     // Before the handshake, whose DESCRIBE says whether the host keeps the curtain.

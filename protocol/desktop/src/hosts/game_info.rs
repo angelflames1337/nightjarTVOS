@@ -7,11 +7,12 @@ use nightjar_policy::game_info::job::{Game, Keys};
 use super::*;
 
 /// A cover the PC left out, for the SteamGridDB worker: it lands as the cover of `app` at
-/// `version`, sized for `scale`.
+/// `version`, sized for `scale`. Without a version the app shows another picture, and what is found
+/// stands beside that one ([`Event::AutomaticArt`]); this alone is answered when nothing is found.
 pub struct CoverJob {
     pub id: u64,
     pub app: i32,
-    pub version: String,
+    pub version: Option<String>,
     pub game: Game,
     pub scale: f32,
 }
@@ -27,6 +28,21 @@ pub(super) struct CoverFallback {
 }
 
 impl CoverFallback {
+    /// SteamGridDB's cover from disk, as the cover of `app` at `version`. None when it was never found, or
+    /// its file is gone.
+    pub(super) fn kept(&self, id: u64, app: i32, version: &str, scale: f32) -> Option<Event> {
+        let kept = self.info.kept_cover(&self.game)?;
+        let (image, prepared, sized) = super::covers::cover_from(Some(kept), scale);
+        image.is_some().then(|| Event::Art {
+            id,
+            app,
+            version: version.to_owned(),
+            image,
+            prepared,
+            sized,
+        })
+    }
+
     /// Fills the gap for `app` at `version`: SteamGridDB's cover from disk when it is there, as the
     /// cover itself; else the PC's answer (`pc`, no cover) now and the cover from the SteamGridDB
     /// worker after it, in that order, so the PC's empty answer never lands over it.
@@ -38,18 +54,8 @@ impl CoverFallback {
         scale: f32,
         pc: Option<Vec<u8>>,
     ) -> Option<Event> {
-        if let Some(kept) = self.info.kept_cover(&self.game) {
-            let (image, prepared, sized) = super::covers::cover_from(Some(kept), scale);
-            if image.is_some() {
-                return Some(Event::Art {
-                    id,
-                    app,
-                    version,
-                    image,
-                    prepared,
-                    sized,
-                });
-            }
+        if let Some(kept) = self.kept(id, app, &version, scale) {
+            return Some(kept);
         }
         if self.offline {
             return Some(Event::ArtAway { id, app, version });
@@ -72,11 +78,29 @@ impl CoverFallback {
         let _ = self.worker.send(CoverJob {
             id,
             app,
-            version,
+            version: Some(version),
             game: self.game,
             scale,
         });
         None
+    }
+
+    /// SteamGridDB's cover for `app`, which shows another picture: from disk, else from the
+    /// SteamGridDB worker.
+    pub(super) fn preview(self, id: u64, app: i32, scale: f32) -> Option<Event> {
+        let kept = self.info.kept_cover(&self.game);
+        let (image, ..) = super::covers::cover_from(kept, scale);
+        if image.is_none() && !self.offline {
+            let _ = self.worker.send(CoverJob {
+                id,
+                app,
+                version: None,
+                game: self.game,
+                scale,
+            });
+            return None;
+        }
+        Some(Event::AutomaticArt { id, app, image })
     }
 
     /// Asks the SteamGridDB worker for the cover again, sized for `scale`.
@@ -85,7 +109,7 @@ impl CoverFallback {
             let _ = self.worker.send(CoverJob {
                 id,
                 app,
-                version,
+                version: Some(version),
                 game: self.game,
                 scale,
             });
@@ -112,25 +136,25 @@ impl Hosts {
                     scale,
                 } in jobs
                 {
-                    let Some(decoded) = worker.cover(&game) else {
-                        continue;
+                    let (image, prepared, sized) = match worker.cover(&game) {
+                        Some(found) => {
+                            super::covers::prepare_cover(super::covers::color_image(found), scale)
+                        }
+                        None => (None, None, None),
                     };
-                    let (image, prepared, sized) =
-                        super::covers::prepare_cover(super::covers::color_image(decoded), scale);
-                    if image.is_none() {
-                        continue;
-                    }
-                    if events
-                        .send(Event::Art {
+                    let event = match version {
+                        None => Event::AutomaticArt { id, app, image },
+                        Some(_) if image.is_none() => continue,
+                        Some(version) => Event::Art {
                             id,
                             app,
                             version,
                             image,
                             prepared,
                             sized,
-                        })
-                        .is_err()
-                    {
+                        },
+                    };
+                    if events.send(event).is_err() {
                         return;
                     }
                     waker();
@@ -185,6 +209,7 @@ impl Hosts {
             Arc::make_mut(&mut host.hero_art).retain(|_, art| !matches!(art, Art::Missing));
             Arc::make_mut(&mut host.hero_art_retry).clear();
         }
+        self.automatic = None;
     }
 
     /// Whether facts can be looked up: IGDB has its keys.

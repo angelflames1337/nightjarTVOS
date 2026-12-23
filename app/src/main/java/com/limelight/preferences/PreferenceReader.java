@@ -43,10 +43,17 @@ final class PreferenceReader {
         return layerInput(context, main, hostUuid, appUuid, null, appId);
     }
 
+    /**
+     * The profile every stream of this process uses, whatever its screen or network; null for the usual
+     * rules. Only a split screen side sets it: its process streams that side alone, with the profile
+     * picked for it.
+     */
+    static volatile String pinnedProfile;
+
     static StreamLayers.Input layerInput(Context context, PreferenceConfiguration main, String hostUuid,
                                          String appUuid, String stableId, int appId) {
         StreamLayers.Input input = new StreamLayers.Input();
-        input.profiles = StreamProfiles.load(context);
+        input.profiles = StreamProfiles.load(context).pinned(pinnedProfile);
         input.pcValues = HostStreamProfile.raw(context, hostUuid);
         input.gameValues = AppStreamSettings.raw(context, hostUuid, appUuid, stableId, appId);
         input.mobileLimitKbps = main.mobileBitrateLimit;
@@ -136,6 +143,7 @@ final class PreferenceReader {
                 layers.bitrateLimited = limited;
             }
         }
+        config.limitBitrateToCodec();
         config.contentRateFrameRate = com.limelight.binding.video.DisplayFrameRatePolicy.tracksContentRate(
                 PreferenceManager.getDefaultSharedPreferences(context)
                         .getBoolean(CONTENT_RATE_FRAME_RATE_PREF_STRING, false), config.reduceRefreshRate,
@@ -310,6 +318,7 @@ final class PreferenceReader {
         config.videoAlignment = VideoScaling.alignment(prefs.getString(VideoScaling.ALIGNMENT_PREF, null));
         config.streamOrientation = StreamOrientation.fromValue(prefs.getString(StreamOrientation.PREF, null));
         config.spatialSound = prefs.getBoolean(SPATIAL_SOUND_PREF_STRING, false);
+        config.soundAsMedia = prefs.getBoolean(SOUND_AS_MEDIA_PREF_STRING, false);
         config.playHostAudio = prefs.getBoolean(HOST_AUDIO_PREF_STRING, DEFAULT_HOST_AUDIO);
         config.enableMic = prefs.getBoolean(ENABLE_MIC_PREF_STRING, DEFAULT_ENABLE_MIC);
         config.micEcho = MicProcessing.Echo.of(prefs.getString(MIC_ECHO_PREF_STRING, null)).key;

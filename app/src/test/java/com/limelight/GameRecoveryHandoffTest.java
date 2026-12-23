@@ -215,6 +215,87 @@ public class GameRecoveryHandoffTest {
         }
     }
 
+    // What the route check found while the last frame was held is what the reconnect screen says when the hold ends.
+    @Test public void aHoldThatRunsOutHandsTheRouteChecksWordToTheReconnectScreen() throws Exception {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(10));
+        Game game = establishedGame();
+        AtomicInteger checks = new AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean answer = new java.util.concurrent.atomic.AtomicBoolean();
+        Game.RouteProbe probe = (host, port) -> {
+            checks.incrementAndGet();
+            return answer.get() ? null : NightjarJni.ROUTE_SILENT;
+        };
+        ReflectionHelpers.setField(game.streamRecovery, "routeProbe", probe);
+        showPicture(game, android.view.PixelCopy.SUCCESS);
+        game.setIntent(new Intent().putExtra(Game.EXTRA_HOST, "pc.test"));
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(HANG_GUARD_MS);
+            while (checks.get() < 2) {
+                if (System.nanoTime() > deadline) fail("the recovery never checked the route");
+                org.robolectric.shadows.ShadowLooper.idleMainLooper();
+                Thread.sleep(5);
+            }
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertNull("still holding", game.spinner);
+            assertTrue(game.streamView.holdsPicture());
+            ReflectionHelpers.callInstanceMethod(game.streamRecovery, "holdExpired");
+            assertFalse(game.streamView.holdsPicture());
+            assertEquals(game.getString(R.string.party_audio_waiting),
+                    game.spinner.dialog().<android.widget.TextView>findViewById(R.id.conn_word).getText().toString());
+        } finally {
+            answer.set(true);
+            cleanupRecovery(game);
+        }
+    }
+
+    // A drop after video holds the last frame under a banner instead of the reconnect screen
+    // (RecoveryHold); the retry is queued all the same.
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aDropAfterVideoHoldsTheLastFrameUnderABannerInsteadOfTheReconnectScreen() throws Exception {
+        Game game = establishedGame();
+        showPicture(game, android.view.PixelCopy.SUCCESS);
+        // The first attempt starts at once: a PC that answers would have the next screen take over at any moment.
+        game.setIntent(new Intent().putExtra(Game.EXTRA_HOST, "pc.test"));
+        Game.RouteProbe silent = (host, port) -> NightjarJni.ROUTE_SILENT;
+        ReflectionHelpers.setField(game.streamRecovery, "routeProbe", silent);
+        android.widget.TextView overlay = game.notificationOverlayView;
+        // The longest silence a stream may have before it counts as lost: not how long its picture may stand still.
+        game.prefConfig.networkGraceSeconds = 60;
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            assertNotNull(game.pendingRecovery);
+            assertNull("no reconnect screen while the hold runs", game.spinner);
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertNull(game.spinner);
+            assertTrue(game.streamView.holdsPicture());
+            assertEquals(game.getString(R.string.stream_recovery_hold), overlay.getText().toString());
+            assertEquals(android.view.View.VISIBLE, overlay.getVisibility());
+            long remaining = ReflectionHelpers.<RecoveryHold>getField(game.streamRecovery, "hold").remainingMs();
+            assertTrue(remaining > 9000 && remaining <= 10000);
+            // A recovery that gives up ends it.
+            game.streamRecovery.showReconnectDialog(R.string.conn_terminated_title, "gave up");
+            assertFalse(game.streamView.holdsPicture());
+            assertEquals(android.view.View.GONE, overlay.getVisibility());
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
+    // Android 7 cannot copy a surface at all, nor load a class that hears from the copy.
+    @Test @Config(sdk = 25) public void withoutPixelCopyADropShowsTheReconnectScreenAtOnce() {
+        Game game = establishedGame();
+        showVideo(game);
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            assertNotNull(game.spinner);
+            assertFalse(game.streamView.holdsPicture());
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
     /** The connecting screen's word once the second route check from now began: the first one's word is posted. */
     private static String wordAfterTwoChecks(Game game, AtomicInteger checks) throws InterruptedException {
         int from = checks.get();
@@ -232,6 +313,9 @@ public class GameRecoveryHandoffTest {
     @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
     public void cancellationStopsAQueuedRetryBeforeTheNextActivityCanStart() throws Exception {
         Game game = establishedGame();
+        // No video yet: the reconnect screen, with Cancel, shows at once (a drop after video holds
+        // the last frame first, aDropAfterVideoHoldsTheLastFrameUnderABannerInsteadOfTheReconnectScreen).
+        ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
         try {
             assertTrue(game.streamRecovery.tryAutomaticRecovery());
             assertNotNull(game.pendingRecovery);
@@ -252,14 +336,17 @@ public class GameRecoveryHandoffTest {
     @Test
     @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
     public void retryKeepsTheOriginalPcAndCannotTurnAResumeOrJoinIntoALaunch() throws Exception {
-        for (String kind : new String[] {"launch", "resume", "output", "join"}) {
+        for (String kind : new String[] {"launch", "resume", "output", "join", "back after a Windows session switch"}) {
             Game game = recoveryGame();
             try {
                 Intent intent = new Intent(game, Game.class).putExtra(Game.EXTRA_HOST, "pc.test")
                         .putExtra(Game.EXTRA_PC_UUID, "pc-id").putExtra(Game.EXTRA_APP_ID, 73)
                         .putExtra(Game.EXTRA_APP_UUID, "running-game");
                 game.app.setAppUuid("running-game");
-                if (kind.equals("resume")) intent.putExtra("RecoveryAttempts", 1);
+                boolean starts = kind.equals("launch") || kind.startsWith("back");
+                if (kind.equals("resume") || kind.startsWith("back")) intent.putExtra("RecoveryAttempts", 1);
+                // The PC refused the return, as somebody else is signed in now: the press starts the game there.
+                if (kind.startsWith("back")) intent.putExtra(GameRecovery.EXTRA_RECOVERY_RELAUNCH, true);
                 if (kind.equals("output")) intent.putExtra("rubylight.outputResumeOnly", true);
                 if (kind.equals("join")) intent.putExtra(GameRecovery.EXTRA_JOIN_RUNNING, true);
                 game.setIntent(intent);
@@ -272,8 +359,14 @@ public class GameRecoveryHandoffTest {
                 assertEquals("pc.test", retry.getStringExtra(Game.EXTRA_HOST));
                 assertEquals(73, retry.getIntExtra(Game.EXTRA_APP_ID, 0));
                 assertEquals("running-game", retry.getStringExtra(Game.EXTRA_APP_UUID));
-                if (kind.equals("launch")) assertFalse(retry.getBooleanExtra("rubylight.outputResumeOnly", false));
-                else assertResumesOnly(retry);
+                if (!starts) assertResumesOnly(retry);
+                else {
+                    Game next = Robolectric.buildActivity(Game.class).get();
+                    next.setIntent(retry);
+                    assertFalse(kind, next.streamRecovery.isResumeOnlyStream());
+                    // An ordinary start, not another return by itself.
+                    assertFalse(kind, retry.hasExtra(GameRecovery.EXTRA_RECOVERY_RELAUNCH));
+                }
             } finally {
                 cleanupRecovery(game);
             }

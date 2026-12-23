@@ -17,6 +17,7 @@ mod magnifier;
 mod overlay;
 mod renderer;
 mod session;
+mod split;
 mod tips;
 mod win_renderer;
 
@@ -26,6 +27,7 @@ pub(crate) use launcher::*;
 pub(crate) use overlay::*;
 pub(crate) use renderer::*;
 pub(crate) use session::*;
+pub(crate) use split::*;
 
 /// The name of app `app` on `host`: its entry in the PC's list, else its game in the PC's library.
 fn app_name_of(host: &hosts::Host, app: i32) -> Option<String> {
@@ -804,7 +806,7 @@ pub(crate) fn rename_host(
     Ok(())
 }
 
-/// Forgets a PC: its saved library, covers, recent games and favourites go with it.
+/// Forgets a PC: its saved library, covers, chosen pictures, recent games and favourites go with it.
 pub(crate) fn remove_host(
     hosts: &mut Hosts,
     store: &config::Store,
@@ -819,6 +821,10 @@ pub(crate) fn remove_host(
         .filter(|id| !id.is_empty())
     {
         crate::hosts::hub_cache::clear_host_cache(store.dir(), &unique_id);
+        let forget = |pictures: &ChosenPictures| pictures.forget_host(&unique_id);
+        if let Err(e) = crate::pictures::change(hosts, store, forget) {
+            eprintln!("nightjar: a removed PC's chosen pictures stay: {e}");
+        }
         (*recents, *favourites) = store.forget_host(&unique_id, recents, favourites);
         *open_game = store.open_play().game;
     }
@@ -827,8 +833,8 @@ pub(crate) fn remove_host(
 }
 
 /// Puts PC `new` in the place of `old`, which was set up again: the name given here, the settings,
-/// the recent games and the favourites go on there, and the old card goes. With another name of
-/// its own, `new` may be another PC, and both stay.
+/// the chosen pictures, the recent games and the favourites go on there, and the old card goes. With
+/// another name of its own, `new` may be another PC, and both stay.
 pub(crate) fn replace_host(
     hosts: &mut Hosts,
     store: &config::Store,
@@ -840,6 +846,10 @@ pub(crate) fn replace_host(
     let Some((from, to)) = hosts.take_over(old, new) else {
         return Ok(());
     };
+    let move_over = |pictures: &ChosenPictures| pictures.move_host(&from, &to);
+    if let Err(e) = crate::pictures::change(hosts, store, move_over) {
+        eprintln!("nightjar: chosen pictures did not move to the PC's new card: {e}");
+    }
     let moved = store.move_games(&from, &to, recents, favourites);
     remove_host(hosts, store, recents, favourites, open_game, old).and(moved)
 }
@@ -1184,11 +1194,23 @@ impl App {
     /// focus (`nightjar#429`). When one opens, held buttons and sticks are let go as when the
     /// window loses its focus. Keyboard, mouse and sound stay as they are.
     pub(super) fn follow_steam_overlay(&mut self) {
-        if self.pads.connected_count() != 0 {
+        // Split screen: the other side's controllers go with this one's.
+        let mut other = self
+            .split
+            .as_mut()
+            .and_then(split::SplitScreen::other_with_pads);
+        if self.pads.connected_count() != 0
+            || other
+                .as_ref()
+                .is_some_and(|(_, pads)| pads.connected_count() != 0)
+        {
             handheld::overlay::watch(self.window);
         }
         if !handheld::overlay::take_opened() {
             return;
+        }
+        if let Some((other, pads)) = other.as_mut() {
+            other.controllers_lost(pads);
         }
         if let Some((streaming, _)) = self.streaming.as_mut() {
             streaming.controllers_lost(&mut self.pads);

@@ -5,16 +5,23 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Application;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Region;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.SurfaceView;
 import android.view.View;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 
 import androidx.appcompat.app.AppCompatActivity;
@@ -27,6 +34,10 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
+import org.robolectric.util.ReflectionHelpers;
+
+import java.util.concurrent.TimeUnit;
 
 /** Verifies opaque blank cover and touch/stylus/mouse/scroll/keyboard routing through WorkInputRouter. */
 @RunWith(RobolectricTestRunner.class)
@@ -58,11 +69,50 @@ public class WorkSurfaceHostTest {
                 1f, 1f, 0, 0, source, 0);
     }
 
-    private static void layout(WorkSurfaceHost host) {
+    private static void layout(View host) {
         host.measure(
                 View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY));
         host.layout(0, 0, 1000, 500);
+    }
+
+    /**
+     * Between two windows the last picture stays, but only for a moment. A tap on it still names its
+     * window, so that the native session doesn't take what is typed next for the place before.
+     */
+    @Test
+    public void theCoverWaitsAMomentWhileAnotherWindowComes() {
+        try (ActivityController<TestScreen> controller =
+                     Robolectric.buildActivity(TestScreen.class)) {
+            WorkSurfaceHost host = new WorkSurfaceHost(controller.get());
+            controller.setup().get().setContentView(host);
+            WorkInputRouter router = new WorkInputRouter(new WorkTestBridge(), null);
+            host.setInputRouter(router);
+            layout(host);
+            host.setSurfaceTarget(7, 1, 800, 800);
+            host.setBlanked(false);
+            host.setBlankedSoon();
+            assertTrue(host.isBlanked());
+            assertEquals(View.GONE, host.blankCover().getVisibility());
+            assertEquals("not stretched", 500, host.surfaceView().getLayoutParams().width);
+            assertEquals(0, host.surfaceId());
+            assertEquals(7, router.surfaceId());
+            assertEquals(1, router.surfaceIncarnation());
+            host.setSurfaceTarget(8, 1, 800, 400);
+            host.setBlanked(false);
+            assertEquals("the new window's shape", 1000,
+                    host.surfaceView().getLayoutParams().width);
+            shadowOf(Looper.getMainLooper()).idleFor(5, TimeUnit.SECONDS);
+            assertEquals("its picture came", View.GONE, host.blankCover().getVisibility());
+            assertEquals(8, router.surfaceId());
+
+            host.setBlankedSoon();
+            shadowOf(Looper.getMainLooper()).idleFor(499, TimeUnit.MILLISECONDS);
+            assertEquals(View.GONE, host.blankCover().getVisibility());
+            shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.MILLISECONDS);
+            assertEquals(View.VISIBLE, host.blankCover().getVisibility());
+            assertEquals("nobody can aim there", 0, router.surfaceId());
+        }
     }
 
     @Test
@@ -83,7 +133,7 @@ public class WorkSurfaceHostTest {
     }
 
     @Test
-    public void aMessageShowsOnlyWhileThereIsNoPicture() {
+    public void aMessageShowsWithoutAPictureAndOverAnOldOne() {
         try (ActivityController<TestScreen> controller =
                      Robolectric.buildActivity(TestScreen.class).setup().visible()) {
             WorkSurfaceHost host = new WorkSurfaceHost(controller.get());
@@ -91,8 +141,6 @@ public class WorkSurfaceHostTest {
             host.setBlankMessage("No window");
             assertEquals(View.VISIBLE, host.blankMessage().getVisibility());
             host.setBlanked(false);
-            assertEquals(View.GONE, host.blankMessage().getVisibility());
-            host.setBlanked(true);
             assertEquals(View.VISIBLE, host.blankMessage().getVisibility());
             host.setBlankMessage(null);
             assertEquals(View.GONE, host.blankMessage().getVisibility());
@@ -244,6 +292,35 @@ public class WorkSurfaceHostTest {
     }
 
     @Test
+    public void aHeldKeyComesUpOnThePcWhenAnotherPartOfTheScreenTakesTheKeyboard() {
+        try (ActivityController<TestScreen> controller =
+                     Robolectric.buildActivity(TestScreen.class).setup().visible()) {
+            TestScreen activity = controller.get();
+            WorkTestBridge bridge = new WorkTestBridge();
+            WorkInputRouter router = new WorkInputRouter(bridge, null);
+            WorkSurfaceHost host = WorkFreeformLauncher.createSurfaceHost(activity, router);
+            EditText field = new EditText(activity);
+            FrameLayout screen = new FrameLayout(activity);
+            screen.addView(host);
+            screen.addView(field);
+            activity.setContentView(screen);
+            layout(screen);
+
+            assertTrue(host.requestFocus());
+            assertTrue(host.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_CTRL_LEFT)));
+            assertEquals(1, bridge.keys.size());
+            // Its release goes to the field.
+            assertTrue(field.requestFocus());
+            assertEquals(2, bridge.keys.size());
+            assertEquals(WorkSessionBridge.INPUT_UP, bridge.keys.get(1)[0]);
+            assertEquals(bridge.keys.get(0)[2], bridge.keys.get(1)[2]);
+            assertEquals(0, router.modifiers());
+            assertEquals("the sound goes on", 0, bridge.releaseInputCount);
+        }
+    }
+
+    @Test
     public void mixedPointerTouchAndStylusClassifiesActionIndexToolType() {
         try (ActivityController<TestScreen> controller =
                      Robolectric.buildActivity(TestScreen.class).setup().visible()) {
@@ -317,6 +394,72 @@ public class WorkSurfaceHostTest {
             assertEquals(FrameLayout.LayoutParams.MATCH_PARENT, resetLp.width);
             assertEquals(FrameLayout.LayoutParams.MATCH_PARENT, resetLp.height);
             assertEquals(Gravity.CENTER, resetLp.gravity);
+        }
+    }
+
+    /**
+     * A wide window's host on a page that, like Work's, doesn't clip what is on it. The view behind
+     * the picture reaches 62 pixels over the upper and the lower edge, with the frame's black bars.
+     */
+    private static WorkSurfaceHost onAPageWithoutClipping(FrameLayout page) {
+        page.setClipChildren(false);
+        View above = new View(page.getContext());
+        above.setBackgroundColor(Color.CYAN);
+        page.addView(above, new FrameLayout.LayoutParams(400, 200));
+        WorkSurfaceHost host = new WorkSurfaceHost(page.getContext());
+        FrameLayout.LayoutParams middle = new FrameLayout.LayoutParams(400, 100);
+        middle.topMargin = 200;
+        page.addView(host, middle);
+        int wide = View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY);
+        int high = View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY);
+        page.measure(wide, high);
+        page.layout(0, 0, 400, 600);
+        host.setFrameSize(1280, 720);
+        host.setSurfaceTarget(9L, 1L, 900, 150);
+        host.setBlanked(false);
+        page.measure(wide, high);
+        page.layout(0, 0, 400, 600);
+        assertEquals("the bars are outside", 225, host.surfaceView().getHeight());
+        // As once its first picture shows.
+        ReflectionHelpers.setField(SurfaceView.class, host.surfaceView(), "mDrawFinished", true);
+        return host;
+    }
+
+    /** Android shows the picture through a hole, and behind the bars it would be black. */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void theHoleForThePictureEndsAtTheEdge() {
+        try (ActivityController<TestScreen> controller =
+                     Robolectric.buildActivity(TestScreen.class).setup().visible()) {
+            FrameLayout page = new FrameLayout(controller.get());
+            controller.get().setContentView(page);
+            onAPageWithoutClipping(page);
+            Bitmap shown = Bitmap.createBitmap(400, 600, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(shown);
+            canvas.drawColor(Color.YELLOW);
+            page.draw(canvas);
+            assertEquals("the hole", 0, shown.getPixel(200, 250));
+            assertEquals("the toolbar above", Color.CYAN, shown.getPixel(200, 198));
+            assertEquals("the page below", Color.YELLOW, shown.getPixel(200, 302));
+        }
+    }
+
+    /** Android leaves out what it believes to be a hole, whatever is drawn there. */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE) // Regions are only computed there.
+    public void barsBeyondTheEdgeLeaveWhatIsBesideAlone() {
+        try (ActivityController<TestScreen> controller =
+                     Robolectric.buildActivity(TestScreen.class).setup().visible()) {
+            FrameLayout page = new FrameLayout(controller.get());
+            controller.get().setContentView(page);
+            WorkSurfaceHost host = onAPageWithoutClipping(page);
+            int[] at = new int[2];
+            host.getLocationInWindow(at);
+            Region region = new Region(0, 0, 10, 10);
+            host.surfaceView().gatherTransparentRegion(region);
+            Region expected = new Region(0, 0, 10, 10);
+            expected.op(at[0], at[1], at[0] + 400, at[1] + 100, Region.Op.UNION);
+            assertEquals(expected, region);
         }
     }
 }

@@ -488,6 +488,9 @@ public class GameRecoveryLifecycleTest {
     /** The pad goes on after the connection dropped: a press meant for the game used to close the stream for good. */
     @Test public void aButtonPressedAsTheStreamIsLostKeepsTheRecovery() throws Exception {
         Game game = establishedGame();
+        // No video yet, so the reconnect screen shows at once (after video the last frame is held first:
+        // aButtonPressedWhileTheLastFrameIsHeldKeepsTheRecovery).
+        ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
         try {
             assertTrue(game.streamRecovery.tryAutomaticRecovery());
             com.limelight.ui.ConnectingScreen spinner = ReflectionHelpers.getField(game, "spinner");
@@ -499,6 +502,28 @@ public class GameRecoveryLifecycleTest {
             org.robolectric.shadows.ShadowLooper.idleMainLooper();
             assertFalse(spinner.isDismissed());
             // The first attempt comes at once, in a stream of its own: B must not have called it off.
+            assertNotNull(awaitRecoveryLaunch(game, 1));
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
+    /** The same presses while the last frame is held, with no reconnect screen to take them: the recovery goes on. */
+    @Test public void aButtonPressedWhileTheLastFrameIsHeldKeepsTheRecovery() throws Exception {
+        Game game = establishedGame();
+        showPicture(game, android.view.PixelCopy.SUCCESS);
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            assertTrue(game.streamRecovery.holdsPicture());
+            assertNull(ReflectionHelpers.getField(game, "spinner"));
+            for (int key : new int[] {android.view.KeyEvent.KEYCODE_BUTTON_B, android.view.KeyEvent.KEYCODE_BACK}) {
+                for (int action : new int[] {android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP}) {
+                    game.dispatchKeyEvent(new android.view.KeyEvent(0, 0, action, key,
+                            0, 0, 1, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+                }
+            }
+            assertFalse(game.isFinishing());
+            // The first attempt comes at once, in a stream of its own: the presses must not have called it off.
             assertNotNull(awaitRecoveryLaunch(game, 1));
         } finally {
             cleanupRecovery(game);

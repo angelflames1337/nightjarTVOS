@@ -205,6 +205,8 @@ pub struct Running {
     /// The PC changes the bitrate during a stream (`Feature::RuntimeBitrate`).
     pub runtime_bitrate: bool,
     pub bitrate_kbps: u32,
+    /// The bitrate is Automatic's: neither the settings nor the player in the stream chose it.
+    pub bitrate_automatic: bool,
     /// The commands the PC offers to run (`Feature::ServerCommands`), and whether it takes their
     /// index as one byte (Rubylight) or four.
     pub server_commands: Vec<String>,
@@ -930,11 +932,12 @@ fn connect(
             );
         }
     };
-    // A legacy TV (NDL v1, webOS 4 and earlier) decodes H.264 through 1080p60 stereo only;
+    // A legacy TV (NDL v1, webOS 4 and earlier) decodes H.264 in stereo up to its own limit;
     // cap the negotiation itself so explicit settings above that still stream.
     let mut options = request.options.clone();
-    if crate::ndl::media_path() == crate::ndl::MediaPath::Legacy {
-        options.limit_to_legacy();
+    if let Some(legacy) = crate::ndl::legacy() {
+        let limit = crate::decoder_limit::older_path(legacy.reports_pictures());
+        options.limit_to_legacy(limit);
         logf!(
             "legacy NDL v1 path: negotiating {}x{}@{} H.264 stereo at {} kbps",
             options.width,
@@ -1122,6 +1125,7 @@ fn connect(
         audio,
         supported_video_formats: formats,
         client_refresh_rate_x100: (fps * 100) as i32,
+        screen_rate_x100: settings.screen_rate_x100,
         color_space: if hdr {
             COLORSPACE_REC_2020
         } else {
@@ -1247,6 +1251,7 @@ fn connect(
         client,
         runtime_bitrate,
         bitrate_kbps: settings.bitrate_kbps,
+        bitrate_automatic: settings.bitrate_automatic,
         server_commands,
         one_byte_commands,
         recovery: None,

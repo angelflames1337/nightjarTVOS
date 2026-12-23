@@ -14,20 +14,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
+use std::time::{Duration, Instant};
 
 use nightjar_core::video::{COLORSPACE_REC_601, COLORSPACE_REC_2020};
 use nightjar_desktop_media::workstation::video::{DecodedWorkFrame, DecodedWorkPixels};
 use nightjar_desktop_ui::ui::work::PresentationMode;
+use nightjar_policy::workstation::windows::{
+    Error as WindowError, FocusChange, Rect, ReleaseReport, Surface, SurfaceKey, SurfaceKind,
+    SurfacePoint, ViewLayout, ViewSize, WindowController,
+};
 #[cfg(test)]
-use nightjar_policy::workstation::windows::{SurfaceFrame, WindowAction};
 use nightjar_policy::workstation::{
     InputId,
-    windows::{
-        Error as WindowError, FocusChange, PointerAction, Rect, ReleaseReport, Surface, SurfaceKey,
-        SurfaceKind, SurfacePoint, SurfaceSnapshot, ViewLayout, ViewSize, WindowController,
-    },
+    windows::{SurfaceFrame, SurfaceSnapshot, WindowAction},
 };
 use sdl3_sys::everything::*;
+
+use crate::window_place;
+
+/// So long a window that opens beside others waits for its first picture. The PC needs up to a
+/// second for one.
+const FIRST_PICTURE_WAIT: Duration = Duration::from_secs(2);
 
 /// Opaque handle to a native OS window managed by [`NativeWindowBackend`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,7 +50,6 @@ pub struct SurfaceWindowDescriptor {
     pub bounds: Rect,
     pub scale_pct: u16,
     pub view_size: ViewSize,
-    pub layout: Option<ViewLayout>,
     pub visible: bool,
     pub minimized: bool,
     pub focused: bool,
@@ -63,28 +69,31 @@ pub trait NativeWindowBackend {
     fn update_window(&mut self, handle: NativeWindowId, desc: &SurfaceWindowDescriptor);
     fn set_parent(&mut self, handle: NativeWindowId, parent: Option<NativeWindowId>);
     fn set_visible(&mut self, handle: NativeWindowId, visible: bool);
+    /// Shows a window that was created hidden for the first time, with the picture it has by now.
+    /// While Work is `paused`, the person is in another program, and that one keeps the keyboard.
+    fn open_window(&mut self, handle: NativeWindowId, _paused: bool) {
+        self.set_visible(handle, true);
+    }
     fn focus_window(&mut self, handle: NativeWindowId);
     fn set_title(&mut self, _handle: NativeWindowId, _title: &str) {}
-    fn present_window_frame(
-        &mut self,
-        _handle: NativeWindowId,
-        _frame: &DecodedWorkFrame,
-        _view_size: ViewSize,
-        _layout: Option<ViewLayout>,
-    ) -> bool {
+    fn present_window_frame(&mut self, _handle: NativeWindowId, _frame: &DecodedWorkFrame) -> bool {
         true
     }
     /// Uploads decoded pixels to the window texture without clearing or presenting,
     /// so an overlay pass can composite video and toolbar in a single `SDL_RenderPresent`.
-    fn upload_window_frame(
-        &mut self,
-        handle: NativeWindowId,
-        frame: &DecodedWorkFrame,
-        view_size: ViewSize,
-        layout: Option<ViewLayout>,
-    ) -> bool {
-        self.present_window_frame(handle, frame, view_size, layout)
+    fn upload_window_frame(&mut self, handle: NativeWindowId, frame: &DecodedWorkFrame) -> bool {
+        self.present_window_frame(handle, frame)
     }
+    /// How large the window is now in the pointer's coordinates, if it is a real one.
+    fn view_size(&self, _handle: NativeWindowId) -> Option<ViewSize> {
+        None
+    }
+    /// The size on the PC of the window that the picture in this one shows.
+    fn picture_window(&self, _handle: NativeWindowId) -> Option<ViewSize> {
+        None
+    }
+    /// Draws the last picture again, without the toolbar.
+    fn redraw(&mut self, _handle: NativeWindowId) {}
     fn clear_window_frame(&mut self, handle: NativeWindowId);
     fn destroy_window(&mut self, handle: NativeWindowId);
 }
@@ -93,6 +102,8 @@ struct SdlWindowTexture {
     raw: *mut SDL_Texture,
     width: u32,
     height: u32,
+    /// The size on the PC of the window that the picture in it shows.
+    window: ViewSize,
     pixel_format: SDL_PixelFormat,
     colorspace: SDL_Colorspace,
 }
@@ -101,14 +112,83 @@ struct SdlManagedWindow {
     window: *mut SDL_Window,
     renderer: *mut SDL_Renderer,
     texture: Option<SdlWindowTexture>,
-    last_dst: Option<SDL_FRect>,
     parent: Option<NativeWindowId>,
     last_remote_bounds: Rect,
     /// Previous SDL logical window size `(w, h)` applied for `last_remote_bounds`,
     /// used to distinguish ordinary remote resizes from genuine local user resizes.
     last_remote_logical: (i32, i32),
     last_modal: bool,
-    last_minimized: bool,
+}
+
+impl SdlManagedWindow {
+    fn view_size(&self) -> Option<ViewSize> {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: a live main-thread `SDL_Window` owned by the backend.
+        let known = unsafe { SDL_GetWindowSize(self.window, &mut w, &mut h) };
+        (known && w > 0 && h > 0).then_some(ViewSize {
+            width: w as u32,
+            height: h as u32,
+        })
+    }
+
+    /// Draws the last picture over black, just where `map_pointer` looks for it. The window may have
+    /// another size than when the picture came.
+    fn draw_picture(&self) -> bool {
+        // SAFETY: live main-thread SDL3 handles owned by the backend; the texture is the renderer's.
+        unsafe {
+            let _ = SDL_SetRenderDrawColor(self.renderer, 0, 0, 0, 255);
+            let _ = SDL_RenderClear(self.renderer);
+            let Some(tex) = self.texture.as_ref() else {
+                return true;
+            };
+            let frame = ViewSize {
+                width: tex.width,
+                height: tex.height,
+            };
+            let (mut w, mut h) = (0, 0);
+            let output = SDL_GetCurrentRenderOutputSize(self.renderer, &mut w, &mut h);
+            let Some((part, place)) = self
+                .view_size()
+                .filter(|_| output && w > 0 && h > 0)
+                .and_then(|view| picture_rects(tex.window, frame, view, (w, h)))
+            else {
+                // Minimized, it has no area. The picture counts all the same.
+                return SDL_RenderTexture(
+                    self.renderer,
+                    tex.raw,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            };
+            let part = part
+                .as_ref()
+                .map_or(std::ptr::null(), |part| part as *const SDL_FRect);
+            SDL_RenderTexture(self.renderer, tex.raw, part, &place)
+        }
+    }
+}
+
+/// What to draw of a frame, `None` for all of it, and where in a window of `view` points that is
+/// drawn with `output` pixels.
+fn picture_rects(
+    window: ViewSize,
+    frame: ViewSize,
+    view: ViewSize,
+    output: (i32, i32),
+) -> Option<(Option<SDL_FRect>, SDL_FRect)> {
+    let rect = |layout: ViewLayout, sx: f32, sy: f32| SDL_FRect {
+        x: layout.content_x * sx,
+        y: layout.content_y * sy,
+        w: layout.content_width * sx,
+        h: layout.content_height * sy,
+    };
+    let place = rect(
+        view.place(window)?,
+        output.0 as f32 / view.width as f32,
+        output.1 as f32 / view.height as f32,
+    );
+    let part = frame.part(window, (place.w, place.h));
+    Some((part.map(|part| rect(part, 1.0, 1.0)), place))
 }
 
 /// Converts remote physical pixel bounds to SDL logical window points using pixel density.
@@ -126,7 +206,7 @@ fn logical_window_size(bounds: Rect, density: f32) -> (i32, i32) {
 }
 
 /// Decides whether `update_window` should resize the native SDL window:
-/// decoupled from `modal`/`scale_pct`/`minimized` changes and skipped when the user
+/// decoupled from `modal`/`scale_pct` changes and skipped when the user
 /// resized locally (comparing the current viewport and window size against the **previous**
 /// remote logical dimensions, never against the newly arriving remote bounds).
 fn should_resize_on_update(
@@ -202,20 +282,10 @@ impl SdlWindowBackend {
         if managed.renderer.is_null() {
             return false;
         }
-        // SAFETY: `managed.window` and `managed.renderer` are live main-thread SDL3 handles.
-        unsafe {
-            let _ = SDL_SetRenderDrawColor(managed.renderer, 0, 0, 0, 255);
-            let _ = SDL_RenderClear(managed.renderer);
-            if let Some(tex) = managed.texture.as_ref() {
-                let dst_ptr = managed
-                    .last_dst
-                    .as_ref()
-                    .map_or(std::ptr::null(), |r| r as *const SDL_FRect);
-                let _ = SDL_RenderTexture(managed.renderer, tex.raw, std::ptr::null(), dst_ptr);
-            }
-            draw_overlay(managed.window, managed.renderer);
-            SDL_RenderPresent(managed.renderer)
-        }
+        let _ = managed.draw_picture();
+        draw_overlay(managed.window, managed.renderer);
+        // SAFETY: `managed.renderer` is a live main-thread SDL3 handle.
+        unsafe { SDL_RenderPresent(managed.renderer) }
     }
 
     pub fn open_count(&self) -> usize {
@@ -311,8 +381,6 @@ impl SdlWindowBackend {
         &mut self,
         handle: NativeWindowId,
         frame: &DecodedWorkFrame,
-        view_size: ViewSize,
-        layout: Option<ViewLayout>,
         present: bool,
     ) -> bool {
         let Some(managed) = self.windows.get_mut(&handle) else {
@@ -366,12 +434,13 @@ impl SdlWindowBackend {
                 raw,
                 width: frame.width,
                 height: frame.height,
+                window: frame.window,
                 pixel_format,
                 colorspace,
             });
         }
 
-        let Some(tex) = managed.texture.as_ref() else {
+        let Some(tex) = managed.texture.as_mut() else {
             return false;
         };
 
@@ -421,41 +490,9 @@ impl SdlWindowBackend {
             return false;
         }
 
-        // SAFETY: compute fitted layout rect for this renderer; only clear/draw/present when requested.
-        unsafe {
-            let mut out_w: i32 = 0;
-            let mut out_h: i32 = 0;
-            let has_out = SDL_GetCurrentRenderOutputSize(managed.renderer, &mut out_w, &mut out_h)
-                && out_w > 0
-                && out_h > 0;
-            let dst = if let (Some(lay), true) = (
-                layout,
-                has_out && view_size.width > 0 && view_size.height > 0,
-            ) {
-                let sx = out_w as f32 / view_size.width as f32;
-                let sy = out_h as f32 / view_size.height as f32;
-                Some(SDL_FRect {
-                    x: lay.content_x * sx,
-                    y: lay.content_y * sy,
-                    w: lay.content_width * sx,
-                    h: lay.content_height * sy,
-                })
-            } else {
-                None
-            };
-            managed.last_dst = dst;
-            if !present {
-                return true;
-            }
-            let _ = SDL_SetRenderDrawColor(managed.renderer, 0, 0, 0, 255);
-            let _ = SDL_RenderClear(managed.renderer);
-            let dst_ptr = managed
-                .last_dst
-                .as_ref()
-                .map_or(std::ptr::null(), |r| r as *const SDL_FRect);
-            SDL_RenderTexture(managed.renderer, tex.raw, std::ptr::null(), dst_ptr)
-                && SDL_RenderPresent(managed.renderer)
-        }
+        tex.window = frame.window;
+        // SAFETY: `managed.renderer` is a live main-thread SDL3 handle.
+        !present || managed.draw_picture() && unsafe { SDL_RenderPresent(managed.renderer) }
     }
 }
 
@@ -487,11 +524,21 @@ impl NativeWindowBackend for SdlWindowBackend {
         // SAFETY: `win` is non-null and owned by this backend until `destroy_window`.
         let (renderer, initial_logical) = unsafe {
             let density = SDL_GetWindowPixelDensity(win);
-            let logical = logical_window_size(desc.bounds, density);
-            if density.is_finite() && (density - 1.0).abs() > 0.01 {
-                let _ = SDL_SetWindowSize(win, logical.0, logical.1);
+            let (w, h) = logical_window_size(desc.bounds, density);
+            // The PC's desktop starts at 0, 0: opened just there, the title bar would lie above the screen.
+            let place = window_place::on_screen(
+                win,
+                window_place::Rect {
+                    x: desc.bounds.x,
+                    y: desc.bounds.y,
+                    w,
+                    h,
+                },
+            );
+            if (place.w, place.h) != (width, height) {
+                let _ = SDL_SetWindowSize(win, place.w, place.h);
             }
-            SDL_SetWindowPosition(win, desc.bounds.x, desc.bounds.y);
+            SDL_SetWindowPosition(win, place.x, place.y);
             if let Some(parent_id) = parent
                 && let Some(parent_win) = self.windows.get(&parent_id).map(|m| m.window)
             {
@@ -504,15 +551,19 @@ impl NativeWindowBackend for SdlWindowBackend {
             if r.is_null() {
                 r = SDL_CreateRenderer(win, c"software".as_ptr());
             }
-            if !r.is_null() {
-                // Disable per-window V-Sync on auxiliary Work surface renderers to avoid N×V-Sync stalls.
-                let _ = SDL_SetRenderVSync(r, 0);
-                // Present opaque black immediately so zero uninitialized pixels ever appear.
-                let _ = SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
-                let _ = SDL_RenderClear(r);
-                let _ = SDL_RenderPresent(r);
+            if r.is_null() {
+                // Nothing could ever show in it, not even why.
+                let why = nightjar_desktop_media::sdl::error();
+                SDL_DestroyWindow(win);
+                return Err(why);
             }
-            (r, logical)
+            // Disable per-window V-Sync on auxiliary Work surface renderers to avoid N×V-Sync stalls.
+            let _ = SDL_SetRenderVSync(r, 0);
+            // Present opaque black immediately so zero uninitialized pixels ever appear.
+            let _ = SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+            let _ = SDL_RenderClear(r);
+            let _ = SDL_RenderPresent(r);
+            (r, (place.w, place.h))
         };
         // SAFETY: `win` is a live main-thread `SDL_Window` just created above.
         let sdl_id = unsafe { SDL_GetWindowID(win) }.0;
@@ -525,12 +576,10 @@ impl NativeWindowBackend for SdlWindowBackend {
                 window: win,
                 renderer,
                 texture: None,
-                last_dst: None,
                 parent: actual_parent,
                 last_remote_bounds: desc.bounds,
                 last_remote_logical: initial_logical,
                 last_modal: desc.modal,
-                last_minimized: desc.minimized,
             },
         );
         if sdl_id != 0 {
@@ -547,7 +596,6 @@ impl NativeWindowBackend for SdlWindowBackend {
         let prev_bounds = managed.last_remote_bounds;
         let prev_remote_logical = managed.last_remote_logical;
         let prev_modal = managed.last_modal;
-        let prev_minimized = managed.last_minimized;
         // SAFETY: live main-thread SDL_Window owned by this backend.
         let resized_logical = unsafe {
             let density = SDL_GetWindowPixelDensity(win);
@@ -555,20 +603,23 @@ impl NativeWindowBackend for SdlWindowBackend {
             let cur_size = SDL_GetWindowSize(win, &mut cur_w, &mut cur_h).then_some((cur_w, cur_h));
             let next_logical =
                 if should_resize_on_update(prev_bounds, prev_remote_logical, desc, cur_size) {
-                    let (width, height) = logical_window_size(desc.bounds, density);
-                    let _ = SDL_SetWindowSize(win, width, height);
-                    Some((width, height))
+                    let (w, h) = logical_window_size(desc.bounds, density);
+                    let (mut x, mut y) = (0, 0);
+                    SDL_GetWindowPosition(win, &mut x, &mut y);
+                    let place = window_place::on_its_screen(win, window_place::Rect { x, y, w, h });
+                    // One that grows makes room first. One that shrinks stays where the person has it.
+                    if (place.w > cur_w || place.h > cur_h) && (place.x, place.y) != (x, y) {
+                        let _ = SDL_SetWindowPosition(win, place.x, place.y);
+                    }
+                    let _ = SDL_SetWindowSize(win, place.w, place.h);
+                    Some((place.w, place.h))
                 } else {
                     None
                 };
             if desc.modal != prev_modal {
                 let _ = SDL_SetWindowModal(win, desc.modal);
             }
-            if desc.minimized && !prev_minimized {
-                let _ = SDL_MinimizeWindow(win);
-            } else if !desc.minimized && prev_minimized {
-                let _ = SDL_RestoreWindow(win);
-            }
+            // Only the person minimizes or maximizes a window, and the window is that already.
             next_logical
         };
         managed.last_remote_bounds = desc.bounds;
@@ -576,7 +627,6 @@ impl NativeWindowBackend for SdlWindowBackend {
             managed.last_remote_logical = logical;
         }
         managed.last_modal = desc.modal;
-        managed.last_minimized = desc.minimized;
     }
 
     fn set_parent(&mut self, handle: NativeWindowId, parent: Option<NativeWindowId>) {
@@ -610,6 +660,41 @@ impl NativeWindowBackend for SdlWindowBackend {
         }
     }
 
+    fn open_window(&mut self, handle: NativeWindowId, paused: bool) {
+        // Drawn before, so that it is never black, and after, since Wayland shows a window only
+        // once something is drawn on it.
+        let _ = self.render_overlay_pass(handle, |_, _| {});
+        let Some(managed) = self.windows.get_mut(&handle) else {
+            return;
+        };
+        let win = managed.window;
+        // SAFETY: live main-thread SDL_Window owned by this backend.
+        unsafe {
+            let guessed = SDL_GetWindowPixelDensity(win);
+            let hint = SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN;
+            let quietly = paused && SDL_GetHintBoolean(hint, true);
+            if quietly {
+                // Windows heeds it. On Linux the desktop decides who gets the keyboard.
+                let _ = SDL_SetHint(hint, c"0".as_ptr());
+            }
+            let _ = SDL_ShowWindow(win);
+            if quietly {
+                let _ = SDL_ResetHint(hint);
+            }
+            // Wayland only tells how fine a window's screen is once the window is on it.
+            let density = SDL_GetWindowPixelDensity(win);
+            if density != guessed {
+                let (w, h) = logical_window_size(managed.last_remote_bounds, density);
+                let (mut x, mut y) = (0, 0);
+                SDL_GetWindowPosition(win, &mut x, &mut y);
+                let place = window_place::on_its_screen(win, window_place::Rect { x, y, w, h });
+                let _ = SDL_SetWindowSize(win, place.w, place.h);
+                managed.last_remote_logical = (place.w, place.h);
+            }
+        }
+        let _ = self.render_overlay_pass(handle, |_, _| {});
+    }
+
     fn focus_window(&mut self, handle: NativeWindowId) {
         let Some(win) = self.windows.get(&handle).map(|m| m.window) else {
             return;
@@ -632,24 +717,24 @@ impl NativeWindowBackend for SdlWindowBackend {
         }
     }
 
-    fn present_window_frame(
-        &mut self,
-        handle: NativeWindowId,
-        frame: &DecodedWorkFrame,
-        view_size: ViewSize,
-        layout: Option<ViewLayout>,
-    ) -> bool {
-        self.update_window_frame(handle, frame, view_size, layout, true)
+    fn present_window_frame(&mut self, handle: NativeWindowId, frame: &DecodedWorkFrame) -> bool {
+        self.update_window_frame(handle, frame, true)
     }
 
-    fn upload_window_frame(
-        &mut self,
-        handle: NativeWindowId,
-        frame: &DecodedWorkFrame,
-        view_size: ViewSize,
-        layout: Option<ViewLayout>,
-    ) -> bool {
-        self.update_window_frame(handle, frame, view_size, layout, false)
+    fn upload_window_frame(&mut self, handle: NativeWindowId, frame: &DecodedWorkFrame) -> bool {
+        self.update_window_frame(handle, frame, false)
+    }
+
+    fn view_size(&self, handle: NativeWindowId) -> Option<ViewSize> {
+        self.windows.get(&handle)?.view_size()
+    }
+
+    fn picture_window(&self, handle: NativeWindowId) -> Option<ViewSize> {
+        Some(self.windows.get(&handle)?.texture.as_ref()?.window)
+    }
+
+    fn redraw(&mut self, handle: NativeWindowId) {
+        let _ = self.render_overlay_pass(handle, |_, _| {});
     }
 
     fn clear_window_frame(&mut self, handle: NativeWindowId) {
@@ -657,7 +742,6 @@ impl NativeWindowBackend for SdlWindowBackend {
             return;
         };
         // Immediately drop GPU texture so zero stale pixels can remain in VRAM.
-        managed.last_dst = None;
         if let Some(old) = managed.texture.take() {
             // SAFETY: `old.raw` was created on `managed.renderer`.
             unsafe { SDL_DestroyTexture(old.raw) };
@@ -735,6 +819,42 @@ impl Drop for SdlWindowBackend {
 struct ManagedSurface {
     handle: NativeWindowId,
     desc: SurfaceWindowDescriptor,
+    /// It is still hidden and opens with its first picture.
+    opening: Option<Opening>,
+}
+
+#[derive(Default)]
+struct Opening {
+    has_picture: bool,
+    /// At this moment it opens without one. The time starts with the first look.
+    latest: Option<Instant>,
+}
+
+impl Opening {
+    fn waits(&self, now: Instant) -> bool {
+        !self.has_picture && self.latest.is_none_or(|latest| now < latest)
+    }
+}
+
+impl ManagedSurface {
+    fn is_open(&self) -> bool {
+        self.desc.visible && self.opening.is_none()
+    }
+
+    fn drew_picture(&mut self) {
+        if let Some(opening) = &mut self.opening {
+            opening.has_picture = true;
+        }
+    }
+
+    /// It is black again. If it is still hidden, it waits for another picture.
+    fn lost_picture(&mut self) {
+        self.desc.frame_cleared = true;
+        self.desc.presented_revision = None;
+        if let Some(opening) = &mut self.opening {
+            *opening = Opening::default();
+        }
+    }
 }
 
 /// Summary of one [`MultiWindowManager::reconcile_snapshot`] pass.
@@ -752,6 +872,8 @@ pub struct ReconcileReport {
 pub struct MultiWindowManager<B: NativeWindowBackend> {
     backend: B,
     presentation: PresentationMode,
+    /// What a window is called until its app is known.
+    title: String,
     surfaces: BTreeMap<SurfaceKey, ManagedSurface>,
     handle_to_surface: BTreeMap<NativeWindowId, SurfaceKey>,
 }
@@ -768,9 +890,20 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
         Self {
             backend,
             presentation,
+            title: "Nightjar Work".to_owned(),
             surfaces: BTreeMap::new(),
             handle_to_surface: BTreeMap::new(),
         }
+    }
+
+    /// The PC only numbers its windows, and nobody knows them by these numbers.
+    pub fn name_pc(&mut self, name: &str) {
+        self.title = format!("Nightjar Work · {name}");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn title(&self) -> &str {
+        &self.title
     }
 
     pub fn backend(&self) -> &B {
@@ -839,17 +972,20 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
             bounds: surface.bounds,
             scale_pct: surface.scale_pct,
             view_size,
-            layout: surface.fit_in(view_size).ok(),
             visible: true,
             minimized: false,
             focused,
             presented_revision: None,
             frame_cleared: false,
-            title: default_surface_title(surface),
+            title: self.title.clone(),
         };
         self.handle_to_surface.insert(handle, surface.key);
-        self.surfaces
-            .insert(surface.key, ManagedSurface { handle, desc });
+        let managed = ManagedSurface {
+            handle,
+            desc,
+            opening: None,
+        };
+        self.surfaces.insert(surface.key, managed);
         handle
     }
 
@@ -861,19 +997,8 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
         controller: &mut WindowController,
         snapshot: SurfaceSnapshot,
     ) -> Result<ReconcileReport, WindowError> {
-        self.reconcile_snapshot_with_hook(controller, snapshot, |_| {})
-    }
-
-    /// Reconciles a host [`SurfaceSnapshot`], invoking `before_destroy` with all handles
-    /// about to be destroyed STRICTLY BEFORE any renderer/window destruction (H1).
-    pub fn reconcile_snapshot_with_hook(
-        &mut self,
-        controller: &mut WindowController,
-        snapshot: SurfaceSnapshot,
-        before_destroy: impl FnMut(&[NativeWindowId]),
-    ) -> Result<ReconcileReport, WindowError> {
         let release = controller.apply_snapshot(snapshot)?;
-        let mut report = self.sync_from_controller_with_hook(controller, before_destroy);
+        let mut report = self.sync_from_controller_with_hook(controller, false, |_| {});
         report.release = release;
         Ok(report)
     }
@@ -884,9 +1009,12 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
     /// Empty or absent snapshots clear and destroy all previously managed surfaces.
     /// Invokes `before_destroy` STRICTLY BEFORE any managed window or SDL renderer is
     /// destroyed so overlay GUI textures are freed first (H1).
+    /// While Work is `paused`, no window shows here or comes to the front: `open_new_windows`
+    /// opens the one that is needed.
     pub fn sync_from_controller_with_hook(
         &mut self,
         controller: &WindowController,
+        paused: bool,
         mut before_destroy: impl FnMut(&[NativeWindowId]),
     ) -> ReconcileReport {
         let Some(applied) = controller.snapshot().cloned() else {
@@ -906,8 +1034,27 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
         let focused = controller.focused();
         let mut report = ReconcileReport::default();
 
+        // With every list the PC starts new pictures for all windows and gives each a new
+        // incarnation. A window it still has stays open here: in its place and size, with its last
+        // picture until the next one.
+        for surface in &applied.surfaces {
+            let before = self
+                .surfaces
+                .keys()
+                .copied()
+                .find(|key| key.window == surface.key.window && *key != surface.key);
+            if let Some(before) = before
+                && let Some(mut managed) = self.surfaces.remove(&before)
+            {
+                managed.desc.key = surface.key;
+                managed.desc.presented_revision = None;
+                self.handle_to_surface.insert(managed.handle, surface.key);
+                self.surfaces.insert(surface.key, managed);
+            }
+        }
+
         let live_keys: BTreeSet<SurfaceKey> = applied.surfaces.iter().map(|s| s.key).collect();
-        // H1: destroy removed or re-incarnated surfaces in strict children-before-parents order,
+        // H1: destroy surfaces the PC no longer has in strict children-before-parents order,
         // releasing any renderer-owned overlay GUI textures BEFORE `SDL_DestroyRenderer`!
         let stale: Vec<SurfaceKey> = self
             .surfaces
@@ -949,7 +1096,6 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
                 width: surface.bounds.width,
                 height: surface.bounds.height,
             };
-            let layout = surface.fit_in(view_size).ok();
 
             if let Some(existing) = self.surfaces.get_mut(&surface.key) {
                 let parent_changed = existing.desc.parent != surface.parent;
@@ -974,16 +1120,19 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
                     // previous remote logical size (not the newly arriving remote bounds).
                     self.backend.update_window(existing.handle, &existing.desc);
                 }
-                // Preserve a locally resized viewport across remote updates; advance
-                // `view_size` automatically only when it still matched the previous remote bounds.
-                if view_was_remote_default {
+                // The real window knows its size, also on a scaled screen and when the desktop here
+                // didn't give it the size asked for. Without one, preserve a locally resized
+                // viewport and advance it only when it still matched the previous remote bounds.
+                if let Some(view) = self.backend.view_size(existing.handle) {
+                    existing.desc.view_size = view;
+                } else if view_was_remote_default {
                     existing.desc.view_size = view_size;
                 }
-                existing.desc.layout = surface.fit_in(existing.desc.view_size).ok();
                 if parent_changed {
                     self.backend.set_parent(existing.handle, parent_handle);
                 }
                 if visibility_changed {
+                    existing.opening = None;
                     self.backend.set_visible(existing.handle, visible);
                 }
                 if geom_changed || parent_changed || visibility_changed {
@@ -998,19 +1147,31 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
                     bounds: surface.bounds,
                     scale_pct: surface.scale_pct,
                     view_size,
-                    layout,
                     visible,
                     minimized: false,
                     focused: is_focused,
                     presented_revision: None,
                     frame_cleared: true,
-                    title: default_surface_title(surface),
+                    title: self.title.clone(),
                 };
-                match self.backend.create_window(&desc, parent_handle) {
+                // Until its first picture it is black. Beside a window in use it stays hidden so
+                // long. The first one of all shows at once, also to say why it has no picture.
+                let waits =
+                    visible && (paused || self.surfaces.values().any(ManagedSurface::is_open));
+                let shown = SurfaceWindowDescriptor {
+                    visible: visible && !waits,
+                    ..desc.clone()
+                };
+                match self.backend.create_window(&shown, parent_handle) {
                     Ok(handle) => {
                         self.handle_to_surface.insert(handle, surface.key);
-                        self.surfaces
-                            .insert(surface.key, ManagedSurface { handle, desc });
+                        let view_size = self.backend.view_size(handle).unwrap_or(view_size);
+                        let managed = ManagedSurface {
+                            handle,
+                            desc: SurfaceWindowDescriptor { view_size, ..desc },
+                            opening: waits.then(Opening::default),
+                        };
+                        self.surfaces.insert(surface.key, managed);
                         report.created.push(surface.key);
                     }
                     Err(error) => {
@@ -1020,7 +1181,11 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
             }
         }
 
+        // One that was open before is not pulled to the front: a dialog may just have opened over
+        // it, or the person is in another program.
         if let Some(focus_key) = focused
+            && !paused
+            && report.created.contains(&focus_key)
             && let Some(managed) = self.surfaces.get(&focus_key)
             && managed.desc.visible
         {
@@ -1055,6 +1220,7 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
                 surface_visible_in_mode(&synthetic, mode, has_monitors, total_surfaces);
             if managed.desc.visible != next_visible {
                 managed.desc.visible = next_visible;
+                managed.opening = None;
                 self.backend.set_visible(managed.handle, next_visible);
             }
         }
@@ -1096,30 +1262,26 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
         }
         if let Some(actual) = change.current
             && let Some(managed) = self.surfaces.get(&actual)
-            && managed.desc.visible
+            && managed.is_open()
         {
             self.backend.focus_window(managed.handle);
         }
         Ok(change)
     }
 
-    /// Updates local cached viewport size and letterbox layout WITHOUT queuing a wire
-    /// `WindowAction::Resize` (which `work_input` rejects, H8).
+    /// Updates the local viewport size WITHOUT queuing a wire `WindowAction::Resize` (which
+    /// `work_input` rejects, H8).
     pub fn update_local_viewport(&mut self, key: SurfaceKey, width: u32, height: u32) {
+        // This one is drawn anyway, with its toolbar.
+        let with_toolbar = self.focused_visible_surface() == Some(key);
         if let Some(managed) = self.surfaces.get_mut(&key) {
             managed.desc.view_size = ViewSize {
                 width: width.max(1),
                 height: height.max(1),
             };
-            let synthetic = Surface {
-                key: managed.desc.key,
-                kind: managed.desc.kind,
-                parent: managed.desc.parent,
-                modal: managed.desc.modal,
-                bounds: managed.desc.bounds,
-                scale_pct: managed.desc.scale_pct,
-            };
-            managed.desc.layout = synthetic.fit_in(managed.desc.view_size).ok();
+            if managed.is_open() && !with_toolbar {
+                self.backend.redraw(managed.handle);
+            }
         }
     }
 
@@ -1142,15 +1304,6 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
         let id = controller.queue_action(key, WindowAction::Resize { width, height })?;
         if let Some(managed) = self.surfaces.get_mut(&key) {
             managed.desc.view_size = ViewSize { width, height };
-            let synthetic = Surface {
-                key: managed.desc.key,
-                kind: managed.desc.kind,
-                parent: managed.desc.parent,
-                modal: managed.desc.modal,
-                bounds: managed.desc.bounds,
-                scale_pct: managed.desc.scale_pct,
-            };
-            managed.desc.layout = synthetic.fit_in(managed.desc.view_size).ok();
         }
         Ok(id)
     }
@@ -1169,12 +1322,44 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
     pub fn focused_visible_surface(&self) -> Option<SurfaceKey> {
         self.surfaces
             .iter()
-            .find_map(|(&key, m)| (m.desc.visible && m.desc.focused).then_some(key))
+            .find_map(|(&key, m)| (m.is_open() && m.desc.focused).then_some(key))
             .or_else(|| {
                 self.surfaces
                     .iter()
-                    .find_map(|(&key, m)| m.desc.visible.then_some(key))
+                    .find_map(|(&key, m)| m.is_open().then_some(key))
             })
+    }
+
+    /// Whether a new window is still hidden and about to open.
+    pub fn waits_for_a_new_window(&self) -> bool {
+        self.surfaces.values().any(|m| m.opening.is_some())
+    }
+
+    /// Opens the hidden windows that have their first picture or waited long enough for it. They
+    /// open in the PC's order, with a program before its dialog: the last one is in front.
+    /// Work goes on with a click into a window. So while it is paused, one opens if none is left.
+    pub fn open_new_windows(&mut self, now: Instant, paused: bool) {
+        let mut one_is_open = self.surfaces.values().any(ManagedSurface::is_open);
+        let mut hidden: Vec<&mut ManagedSurface> = self
+            .surfaces
+            .values_mut()
+            .filter(|managed| managed.opening.is_some())
+            .collect();
+        hidden.sort_by_key(|managed| managed.handle);
+        if !paused {
+            for opening in hidden.iter_mut().filter_map(|m| m.opening.as_mut()) {
+                opening.latest.get_or_insert(now + FIRST_PICTURE_WAIT);
+            }
+        }
+        for managed in hidden {
+            let waits = managed.opening.as_ref().is_some_and(|o| o.waits(now));
+            if (waits || paused) && one_is_open {
+                return;
+            }
+            managed.opening = None;
+            self.backend.open_window(managed.handle, paused);
+            one_is_open = true;
+        }
     }
 
     /// Records a local window move/snap position on `key` (updating cached descriptor bounds).
@@ -1219,21 +1404,10 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
         controller.map_pointer(key, view, x, y)
     }
 
-    /// Queues a mapped pointer event for `key` using its current local viewport size.
-    pub fn queue_pointer(
-        &self,
-        controller: &mut WindowController,
-        key: SurfaceKey,
-        x: f32,
-        y: f32,
-        action: PointerAction,
-    ) -> Result<InputId, WindowError> {
-        let view = self
-            .surfaces
-            .get(&key)
-            .map(|m| m.desc.view_size)
-            .ok_or(WindowError::UnknownSurface)?;
-        controller.queue_pointer(key, view, x, y, action)
+    /// The size on the PC of the window that this one's picture shows. A window that has a new size
+    /// there keeps the picture before until the first new one comes.
+    pub fn picture_window(&self, key: SurfaceKey) -> Option<ViewSize> {
+        self.backend.picture_window(self.handle_for(key)?)
     }
 
     /// Uploads decoded pixels onto `key`'s native window texture without clearing or
@@ -1245,14 +1419,10 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
         if !managed.desc.visible {
             return false;
         }
-        let uploaded = self.backend.upload_window_frame(
-            managed.handle,
-            frame,
-            managed.desc.view_size,
-            managed.desc.layout,
-        );
+        let uploaded = self.backend.upload_window_frame(managed.handle, frame);
         if uploaded {
             managed.desc.frame_cleared = false;
+            managed.drew_picture();
         }
         uploaded
     }
@@ -1260,18 +1430,17 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
     /// Uploads and presents a decoded frame on `key`'s native window, preserving its
     /// aspect-ratio letterbox layout. Returns `false` if the surface is unknown or hidden.
     pub fn present_decoded_frame(&mut self, key: SurfaceKey, frame: &DecodedWorkFrame) -> bool {
+        if self.surfaces.get(&key).is_some_and(|m| m.opening.is_some()) {
+            // It is drawn when it opens.
+            return self.upload_decoded_frame(key, frame);
+        }
         let Some(managed) = self.surfaces.get_mut(&key) else {
             return false;
         };
         if !managed.desc.visible {
             return false;
         }
-        let presented = self.backend.present_window_frame(
-            managed.handle,
-            frame,
-            managed.desc.view_size,
-            managed.desc.layout,
-        );
+        let presented = self.backend.present_window_frame(managed.handle, frame);
         if presented {
             managed.desc.frame_cleared = false;
         }
@@ -1281,8 +1450,7 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
     /// Immediately clears presented pixels on one managed surface window.
     pub fn clear_surface_frame(&mut self, key: SurfaceKey) {
         if let Some(managed) = self.surfaces.get_mut(&key) {
-            managed.desc.frame_cleared = true;
-            managed.desc.presented_revision = None;
+            managed.lost_picture();
             self.backend.clear_window_frame(managed.handle);
         }
     }
@@ -1291,8 +1459,7 @@ impl<B: NativeWindowBackend> MultiWindowManager<B> {
     /// ReleaseInput, disconnect, handoff, or revocation).
     pub fn clear_all_frames(&mut self) {
         for managed in self.surfaces.values_mut() {
-            managed.desc.frame_cleared = true;
-            managed.desc.presented_revision = None;
+            managed.lost_picture();
             self.backend.clear_window_frame(managed.handle);
         }
     }
@@ -1393,14 +1560,6 @@ fn order_children_first(
     ordered
 }
 
-fn default_surface_title(surface: &Surface) -> String {
-    match surface.kind {
-        SurfaceKind::Monitor => format!("Workstation Display {}", surface.key.window.raw()),
-        SurfaceKind::Application => format!("Work App {}", surface.key.window.raw()),
-        SurfaceKind::Dialog => format!("Work Dialog {}", surface.key.window.raw()),
-    }
-}
-
 fn order_parents_first(surfaces: &[Surface]) -> Vec<&Surface> {
     let mut ordered = Vec::with_capacity(surfaces.len());
     let mut added = BTreeSet::new();
@@ -1435,13 +1594,45 @@ pub(crate) mod test_backend {
         pub focus_count: u32,
         pub bounds: Rect,
         pub presented_frames: Vec<(u32, u32, u32)>,
+        pub picture_window: Option<ViewSize>,
     }
 
     #[derive(Default, Debug)]
     pub struct FakeWindowBackend {
         next: u64,
+        /// Why no window can open.
+        pub refuse: Option<String>,
         pub windows: BTreeMap<NativeWindowId, FakeWindow>,
         pub destroyed: Vec<NativeWindowId>,
+        /// The windows that were hidden at first, each with how many pictures it had.
+        pub opened: Vec<(NativeWindowId, usize)>,
+        /// Those of them that must leave the keyboard to another program.
+        pub opened_in_a_pause: Vec<NativeWindowId>,
+        /// The windows whose last picture was drawn again.
+        pub redrawn: Vec<NativeWindowId>,
+    }
+
+    /// A grey picture of a window, as its decoder gives it.
+    pub fn picture(surface: SurfaceKey) -> DecodedWorkFrame {
+        DecodedWorkFrame {
+            surface,
+            window: ViewSize {
+                width: 640,
+                height: 400,
+            },
+            width: 640,
+            height: 400,
+            format: 0,
+            hdr: false,
+            full_range: false,
+            colorspace: 0,
+            frame_number: 7,
+            is_idr: true,
+            pixels: DecodedWorkPixels::Rgba32 {
+                bytes: vec![0x80; 640 * 400 * 4],
+                pitch: 640 * 4,
+            },
+        }
     }
 
     impl NativeWindowBackend for FakeWindowBackend {
@@ -1450,6 +1641,9 @@ pub(crate) mod test_backend {
             desc: &SurfaceWindowDescriptor,
             parent: Option<NativeWindowId>,
         ) -> Result<NativeWindowId, String> {
+            if let Some(why) = &self.refuse {
+                return Err(why.clone());
+            }
             self.next += 1;
             let id = NativeWindowId(self.next);
             self.windows.insert(
@@ -1462,6 +1656,7 @@ pub(crate) mod test_backend {
                     focus_count: 0,
                     bounds: desc.bounds,
                     presented_frames: Vec::new(),
+                    picture_window: None,
                 },
             );
             Ok(id)
@@ -1486,6 +1681,16 @@ pub(crate) mod test_backend {
             }
         }
 
+        fn open_window(&mut self, handle: NativeWindowId, paused: bool) {
+            if let Some(win) = self.windows.get_mut(&handle) {
+                win.visible = true;
+                self.opened.push((handle, win.presented_frames.len()));
+                if paused {
+                    self.opened_in_a_pause.push(handle);
+                }
+            }
+        }
+
         fn focus_window(&mut self, handle: NativeWindowId) {
             if let Some(win) = self.windows.get_mut(&handle) {
                 win.focus_count += 1;
@@ -1496,21 +1701,29 @@ pub(crate) mod test_backend {
             &mut self,
             handle: NativeWindowId,
             frame: &DecodedWorkFrame,
-            _view_size: ViewSize,
-            _layout: Option<ViewLayout>,
         ) -> bool {
             let Some(win) = self.windows.get_mut(&handle) else {
                 return false;
             };
             win.presented_frames
                 .push((frame.width, frame.height, frame.frame_number));
+            win.picture_window = Some(frame.window);
             true
+        }
+
+        fn picture_window(&self, handle: NativeWindowId) -> Option<ViewSize> {
+            self.windows.get(&handle)?.picture_window
+        }
+
+        fn redraw(&mut self, handle: NativeWindowId) {
+            self.redrawn.push(handle);
         }
 
         fn clear_window_frame(&mut self, handle: NativeWindowId) {
             if let Some(win) = self.windows.get_mut(&handle) {
                 win.cleared_count += 1;
                 win.presented_frames.clear();
+                win.picture_window = None;
             }
         }
 
@@ -1524,7 +1737,7 @@ pub(crate) mod test_backend {
 
 #[cfg(test)]
 mod tests {
-    use super::test_backend::FakeWindowBackend;
+    use super::test_backend::{FakeWindowBackend, picture};
     use super::*;
     use nightjar_policy::workstation::{
         AttachmentResponse, AttachmentResult, FrameStamp, PresentationId, Role, Scope, WorkOffer,
@@ -1876,6 +2089,233 @@ mod tests {
         );
     }
 
+    /// The title bar of the full desktop read "Work App 6792610501251190064".
+    #[test]
+    fn a_window_is_called_after_its_pc_until_its_app_is_known() {
+        let (mut controller, stamp) = attached_controller();
+        let mut manager = MultiWindowManager::new(FakeWindowBackend::default());
+        manager.name_pc("WorkPC");
+        let desktop = Surface {
+            key: key(6_792_610_501_251_190_064, 1),
+            kind: SurfaceKind::Application,
+            parent: None,
+            modal: false,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 2880,
+                height: 1800,
+            },
+            scale_pct: 250,
+        };
+        let snapshot = SurfaceSnapshot {
+            stamp,
+            revision: 1,
+            surfaces: vec![desktop],
+            focused: Some(desktop.key),
+        };
+        manager
+            .reconcile_snapshot(&mut controller, snapshot)
+            .unwrap();
+        let title = |manager: &MultiWindowManager<_>| {
+            manager.descriptor(desktop.key).unwrap().title.clone()
+        };
+        assert_eq!(title(&manager), "Nightjar Work · WorkPC");
+
+        manager.set_surface_title(desktop.key, "Nightjar Work · Notepad".to_owned());
+        assert_eq!(title(&manager), "Nightjar Work · Notepad");
+    }
+
+    /// The PC's next list: with every list each of these windows has a new incarnation.
+    fn next_list<B: NativeWindowBackend>(
+        manager: &mut MultiWindowManager<B>,
+        controller: &mut WindowController,
+        stamp: FrameStamp,
+        revision: u64,
+        windows: &[(u64, Rect)],
+    ) -> ReconcileReport {
+        let surfaces: Vec<Surface> = windows
+            .iter()
+            .map(|&(window, bounds)| Surface {
+                key: key(window, revision),
+                kind: SurfaceKind::Application,
+                parent: None,
+                modal: false,
+                bounds,
+                scale_pct: 100,
+            })
+            .collect();
+        let focused = controller
+            .focused()
+            .and_then(|old| surfaces.iter().find(|s| s.key.window == old.window))
+            .map(|surface| surface.key);
+        let snapshot = SurfaceSnapshot {
+            stamp,
+            revision,
+            surfaces,
+            focused,
+        };
+        manager.reconcile_snapshot(controller, snapshot).unwrap()
+    }
+
+    const EDITOR: Rect = Rect {
+        x: 60,
+        y: 40,
+        width: 640,
+        height: 400,
+    };
+    const BROWSER: Rect = Rect {
+        x: 200,
+        y: 100,
+        width: 800,
+        height: 480,
+    };
+    const DIALOG: Rect = Rect {
+        x: 120,
+        y: 90,
+        width: 320,
+        height: 200,
+    };
+
+    #[test]
+    fn a_new_window_opens_with_its_first_picture_and_a_dialog_after_its_program() {
+        let (mut controller, stamp) = attached_controller();
+        let mut manager = MultiWindowManager::new(FakeWindowBackend::default());
+        manager.set_presentation_mode(PresentationMode::AppWindows);
+        let mut list = |manager: &mut MultiWindowManager<_>, revision, windows: &[(u64, Rect)]| {
+            next_list(manager, &mut controller, stamp, revision, windows);
+        };
+        let shows = |manager: &MultiWindowManager<FakeWindowBackend>, window, revision| {
+            let handle = manager.handle_for(key(window, revision)).unwrap();
+            manager.backend().windows[&handle].visible
+        };
+        let now = Instant::now();
+
+        // The first one opens at once: it also says why there is no picture.
+        list(&mut manager, 1, &[(10, EDITOR)]);
+        assert!(shows(&manager, 10, 1) && !manager.waits_for_a_new_window());
+
+        // A program opens with a dialog. The one in use keeps the focus as long as they are hidden.
+        let three = [(10, EDITOR), (40, BROWSER), (30, DIALOG)];
+        list(&mut manager, 2, &three);
+        manager.open_new_windows(now, false);
+        assert!(!shows(&manager, 40, 2) && !shows(&manager, 30, 2));
+        assert_eq!(manager.focused_visible_surface(), Some(key(10, 2)));
+        assert!(manager.waits_for_a_new_window());
+
+        // The dialog's picture comes first, then a new list, then the program's picture.
+        assert!(manager.present_decoded_frame(key(30, 2), &picture(key(30, 2))));
+        manager.open_new_windows(now, false);
+        assert!(!shows(&manager, 30, 2), "not behind its program");
+        list(&mut manager, 3, &three);
+        assert!(manager.upload_decoded_frame(key(40, 3), &picture(key(40, 3))));
+        manager.open_new_windows(now, false);
+        let [program, dialog] = [40, 30].map(|n| manager.handle_for(key(n, 3)).unwrap());
+        assert_eq!(manager.backend().opened, [(program, 1), (dialog, 1)]);
+        assert!(manager.backend().opened_in_a_pause.is_empty());
+        assert!(!manager.waits_for_a_new_window());
+
+        // Those without a picture open after a while all the same, and all together.
+        let two_new = [(10, EDITOR), (50, BROWSER), (55, DIALOG)];
+        list(&mut manager, 4, &two_new);
+        manager.open_new_windows(now, false);
+        assert!(!shows(&manager, 50, 4) && !shows(&manager, 55, 4));
+        manager.open_new_windows(now + FIRST_PICTURE_WAIT, false);
+        assert!(shows(&manager, 50, 4) && shows(&manager, 55, 4));
+
+        // Black again before it opened, it waits for another picture.
+        list(&mut manager, 5, &[(10, EDITOR), (70, BROWSER)]);
+        assert!(manager.upload_decoded_frame(key(70, 5), &picture(key(70, 5))));
+        manager.clear_all_frames();
+        manager.open_new_windows(now, false);
+        assert!(!shows(&manager, 70, 5));
+        assert!(manager.upload_decoded_frame(key(70, 5), &picture(key(70, 5))));
+        manager.open_new_windows(now, false);
+        assert!(shows(&manager, 70, 5));
+
+        // And one opens at once when no other window is left.
+        list(&mut manager, 6, &[(10, EDITOR), (60, BROWSER)]);
+        assert!(!shows(&manager, 60, 6));
+        list(&mut manager, 7, &[(60, BROWSER)]);
+        manager.open_new_windows(now, false);
+        assert!(shows(&manager, 60, 7));
+    }
+
+    #[test]
+    fn windows_the_pc_still_has_stay_open_while_others_come_and_go() {
+        let (mut controller, stamp) = attached_controller();
+        let mut manager = MultiWindowManager::new(FakeWindowBackend::default());
+        manager.set_presentation_mode(PresentationMode::AppWindows);
+        let list = |manager: &mut MultiWindowManager<_>,
+                    controller: &mut WindowController,
+                    revision,
+                    windows: &[(u64, Rect)]| {
+            next_list(manager, controller, stamp, revision, windows)
+        };
+
+        let two = [(10, EDITOR), (20, BROWSER)];
+        assert_eq!(
+            list(&mut manager, &mut controller, 1, &two).created,
+            [key(10, 1), key(20, 1)]
+        );
+        let [editor, browser] = [10, 20].map(|n| manager.handle_for(key(n, 1)).unwrap());
+        manager.focus_surface(&mut controller, key(10, 1)).unwrap();
+        manager.set_surface_title(key(10, 1), "Nightjar Work · Notepad".to_owned());
+        manager.handle_move(key(10, 1), 700, 50);
+        manager.update_local_viewport(key(10, 1), 900, 600);
+        for window in [10, 20] {
+            let surface = key(window, 1);
+            assert!(manager.present_decoded_frame(surface, &picture(surface)));
+        }
+        manager.mark_presented_revision(key(10, 1), 7);
+        let raised = manager.backend().windows[&editor].focus_count;
+
+        // A dialog, or another app, opens beside them.
+        let three = [(10, EDITOR), (20, BROWSER), (30, DIALOG)];
+        let opened = list(&mut manager, &mut controller, 2, &three);
+        assert_eq!(opened.created, [key(30, 2)]);
+        assert_eq!(opened.destroyed, []);
+        assert_eq!(manager.handle_for(key(10, 2)), Some(editor));
+        assert_eq!(manager.handle_for(key(20, 2)), Some(browser));
+        assert_eq!(manager.surface_for_handle(editor), Some(key(10, 2)));
+        assert_eq!(manager.handle_for(key(10, 1)), None);
+        let window = &manager.backend().windows[&editor];
+        assert_eq!(window.presented_frames, [(640, 400, 7)], "its last picture");
+        assert_eq!(window.focus_count, raised, "not over the new window");
+        let desc = manager.descriptor(key(10, 2)).unwrap();
+        let own = ViewSize {
+            width: 900,
+            height: 600,
+        };
+        assert_eq!((desc.key, desc.view_size), (key(10, 2), own));
+        assert!(desc.focused && desc.presented_revision.is_none());
+        assert_eq!(desc.title, "Nightjar Work · Notepad");
+
+        // It closes, then the browser does.
+        let dialog = manager.handle_for(key(30, 2)).unwrap();
+        let closed = list(&mut manager, &mut controller, 3, &two);
+        assert_eq!(closed.destroyed, [key(30, 2)]);
+        let one = [(10, EDITOR)];
+        let closed = list(&mut manager, &mut controller, 4, &one);
+        assert_eq!(closed.destroyed, [key(20, 3)]);
+        assert_eq!(manager.backend().destroyed, [dialog, browser]);
+        assert_eq!(manager.handle_for(key(10, 4)), Some(editor));
+
+        // The browser is started again: the PC gives its new window another number.
+        let again = [(10, EDITOR), (21, BROWSER)];
+        let opened = list(&mut manager, &mut controller, 5, &again);
+        assert_eq!(opened.created, [key(21, 5)]);
+        assert_ne!(manager.handle_for(key(21, 5)), Some(browser));
+        assert_eq!(manager.handle_for(key(10, 5)), Some(editor));
+
+        // A PC with 8.1.0 or older numbers all windows anew with every list.
+        let anew = [(110, EDITOR), (121, BROWSER)];
+        let replaced = list(&mut manager, &mut controller, 6, &anew);
+        assert_eq!(replaced.created, [key(110, 6), key(121, 6)]);
+        assert_eq!(replaced.destroyed, [key(10, 5), key(21, 5)]);
+        assert_eq!(manager.surface_count(), 2);
+    }
+
     #[test]
     fn remote_geom_update_preserves_locally_resized_view_size() {
         let (mut controller, stamp) = attached_controller();
@@ -1937,7 +2377,619 @@ mod tests {
         let desc = manager.descriptor(initial.key).unwrap();
         assert_eq!(desc.view_size, local_size);
         assert_eq!(desc.bounds, resized_remote.bounds);
-        assert_eq!(desc.layout, resized_remote.fit_in(local_size).ok());
+    }
+
+    /// An app's window with these bounds on the PC, shown in its own size.
+    fn window_at(bounds: Rect) -> SurfaceWindowDescriptor {
+        SurfaceWindowDescriptor {
+            key: key(1, 1),
+            kind: SurfaceKind::Application,
+            parent: None,
+            modal: false,
+            bounds,
+            scale_pct: 100,
+            view_size: ViewSize {
+                width: bounds.width,
+                height: bounds.height,
+            },
+            visible: true,
+            minimized: false,
+            focused: false,
+            presented_revision: None,
+            frame_cleared: false,
+            title: String::new(),
+        }
+    }
+
+    /// A screen that needs no display. SDL's video and everything made with it belong to `test`.
+    #[cfg(not(target_vendor = "apple"))] // There SDL starts its video on the process's main thread only.
+    fn on_a_dummy_screen(test: impl FnOnce(SDL_Rect)) {
+        use nightjar_desktop_media::sdl;
+        let _guard = sdl::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: SDL's video starts and ends here, on one thread.
+        unsafe {
+            assert!(SDL_SetHintWithPriority(
+                SDL_HINT_VIDEO_DRIVER,
+                c"dummy".as_ptr(),
+                SDL_HINT_OVERRIDE
+            ));
+            assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", sdl::error());
+            let mut screen = SDL_Rect::default();
+            assert!(SDL_GetDisplayUsableBounds(
+                SDL_GetPrimaryDisplay(),
+                &mut screen
+            ));
+            test(screen);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+        }
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn place(backend: &SdlWindowBackend, handle: NativeWindowId) -> (i32, i32, i32, i32) {
+        let window = backend.raw_window(handle).unwrap();
+        let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+        // SAFETY: a live window of this test, on its thread.
+        unsafe {
+            SDL_GetWindowPosition(window, &mut x, &mut y);
+            SDL_GetWindowSize(window, &mut w, &mut h);
+        }
+        (x, y, w, h)
+    }
+
+    /// Moves and resizes a window as a person does.
+    #[cfg(not(target_vendor = "apple"))]
+    fn put(backend: &SdlWindowBackend, handle: NativeWindowId, (x, y, w, h): (i32, i32, i32, i32)) {
+        let window = backend.raw_window(handle).unwrap();
+        // SAFETY: a live window of this test, on its thread.
+        unsafe {
+            assert!(SDL_SetWindowPosition(window, x, y) && SDL_SetWindowSize(window, w, h));
+        }
+    }
+
+    /// The PC's screens may be larger than this device's, or beside where it has one.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn a_window_the_screen_has_no_room_for_opens_and_grows_whole_on_it() {
+        on_a_dummy_screen(|screen| {
+            let (w, h) = (screen.w as u32, screen.h as u32);
+            let mut backend = SdlWindowBackend::new();
+
+            // Three screens wide, two high, and all of it beside this device's screen.
+            let huge = Rect {
+                x: screen.w,
+                y: 0,
+                width: w * 3,
+                height: h * 2,
+            };
+            let whole = (
+                0,
+                0,
+                screen.w,
+                (f64::from(screen.h) * 2.0 / 3.0).round() as i32,
+            );
+            let opened = backend.create_window(&window_at(huge), None).unwrap();
+            assert_eq!(place(&backend, opened), whole);
+
+            // One that fits stays where the PC has it, and has room again when it grows.
+            let small = Rect {
+                x: 60,
+                y: 40,
+                width: w / 2,
+                height: h / 2,
+            };
+            let grown = backend.create_window(&window_at(small), None).unwrap();
+            let own = (60, 40, screen.w / 2, screen.h / 2);
+            assert_eq!(place(&backend, grown), own);
+            let mut desc = window_at(small);
+            desc.bounds = huge;
+            backend.update_window(grown, &desc);
+            assert_eq!(place(&backend, grown), (0, 40, whole.2, whole.3));
+            // Shown smaller than on the PC, it still follows the PC's next size.
+            desc.view_size = ViewSize {
+                width: whole.2 as u32,
+                height: whole.3 as u32,
+            };
+            desc.bounds = small;
+            backend.update_window(grown, &desc);
+            assert_eq!(place(&backend, grown), (0, 40, own.2, own.3));
+
+            // One that the person pushed over the edge is not pulled back when it shrinks.
+            put(&backend, grown, (screen.w - 50, 40, own.2, own.3));
+            desc.view_size = ViewSize {
+                width: own.2 as u32,
+                height: own.3 as u32,
+            };
+            desc.bounds.width = w / 4;
+            backend.update_window(grown, &desc);
+            assert_eq!(
+                place(&backend, grown),
+                (screen.w - 50, 40, screen.w / 4, own.3)
+            );
+        });
+    }
+
+    /// SDL asks its hint while it shows a window, and tells of the window right then.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn only_a_window_that_opens_in_a_pause_leaves_the_keyboard_alone() {
+        unsafe extern "C" fn shown(asks: *mut std::ffi::c_void, event: *mut SDL_Event) -> bool {
+            // SAFETY: a live event of SDL's, and the test's own list.
+            unsafe {
+                if (*event).event_type() == SDL_EVENT_WINDOW_SHOWN {
+                    let asked = SDL_GetHintBoolean(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, true);
+                    (*asks.cast::<Vec<bool>>()).push(asked);
+                }
+            }
+            true
+        }
+        on_a_dummy_screen(|screen| {
+            let mut asks = Vec::<bool>::new();
+            let list = (&raw mut asks).cast();
+            // SAFETY: the list is there until the watch is gone, and all of it is on this thread.
+            unsafe { assert!(SDL_AddEventWatch(Some(shown), list)) };
+            let mut backend = SdlWindowBackend::new();
+            let mut hidden = window_at(Rect {
+                x: 0,
+                y: 0,
+                width: screen.w as u32 / 2,
+                height: screen.h as u32 / 2,
+            });
+            hidden.visible = false;
+            for paused in [true, false] {
+                let window = backend.create_window(&hidden, None).unwrap();
+                backend.open_window(window, paused);
+            }
+            // SAFETY: the same watch as above.
+            unsafe { SDL_RemoveEventWatch(Some(shown), list) };
+            assert_eq!(asks, [false, true]);
+        });
+    }
+
+    /// SDL puts another display to the right of the last one. Only on Linux is SDL part of the program,
+    /// so that a test reaches this function of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_that_grows_stays_on_its_own_screen() {
+        unsafe extern "C" {
+            fn SDL_AddBasicVideoDisplay(mode: *const SDL_DisplayMode) -> SDL_DisplayID;
+        }
+        on_a_dummy_screen(|screen| {
+            // SAFETY: SDL's video runs, and SDL copies the mode of the display it has.
+            let second = unsafe {
+                let mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+                assert!(!mode.is_null());
+                SDL_AddBasicVideoDisplay(mode)
+            };
+            assert_ne!(second.0, 0);
+            let mut backend = SdlWindowBackend::new();
+            // Once grown, the middle of the first one would lie on the second screen.
+            for (at, grown) in [(screen.w / 2 + 20, 0), (screen.w + 100, screen.w)] {
+                let small = Rect {
+                    x: at,
+                    y: 40,
+                    width: 480,
+                    height: 300,
+                };
+                let window = backend.create_window(&window_at(small), None).unwrap();
+                assert_eq!(place(&backend, window), (at, 40, 480, 300));
+                let mut desc = window_at(small);
+                desc.bounds.width = screen.w as u32;
+                backend.update_window(window, &desc);
+                assert_eq!(place(&backend, window), (grown, 40, screen.w, 300));
+            }
+        });
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn a_window_that_was_moved_and_resized_stays_so_when_another_one_opens() {
+        on_a_dummy_screen(|_| {
+            let (mut controller, stamp) = attached_controller();
+            let mut manager = MultiWindowManager::new(SdlWindowBackend::new());
+            manager.set_presentation_mode(PresentationMode::AppWindows);
+            let two = [(10, EDITOR), (20, BROWSER)];
+            next_list(&mut manager, &mut controller, stamp, 1, &two);
+            let [editor, browser] = [10, 20].map(|n| manager.handle_for(key(n, 1)).unwrap());
+            let theirs = place(manager.backend(), browser);
+            let mine = (300, 200, 500, 300);
+            put(manager.backend(), editor, mine);
+            manager.handle_move(key(10, 1), mine.0, mine.1);
+            manager.update_local_viewport(key(10, 1), mine.2 as u32, mine.3 as u32);
+
+            // A dialog opens, and the editor's window on the PC grows meanwhile.
+            let grown = Rect {
+                width: EDITOR.width + 100,
+                ..EDITOR
+            };
+            let three = [(10, grown), (20, BROWSER), (30, DIALOG)];
+            next_list(&mut manager, &mut controller, stamp, 2, &three);
+            assert_eq!(manager.handle_for(key(10, 2)), Some(editor));
+            assert_eq!(place(manager.backend(), editor), mine);
+            assert_eq!(place(manager.backend(), browser), theirs);
+            next_list(&mut manager, &mut controller, stamp, 3, &two);
+            assert_eq!(place(manager.backend(), editor), mine);
+        });
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn a_new_window_is_hidden_until_it_has_a_picture_and_opens_where_the_pc_has_it() {
+        on_a_dummy_screen(|_| {
+            let (mut controller, stamp) = attached_controller();
+            let mut manager = MultiWindowManager::new(SdlWindowBackend::new());
+            manager.set_presentation_mode(PresentationMode::AppWindows);
+            let two = [(10, EDITOR), (30, DIALOG)];
+            next_list(&mut manager, &mut controller, stamp, 1, &two);
+            let [editor, dialog] = [10, 30].map(|n| manager.handle_for(key(n, 1)).unwrap());
+            let hidden = |manager: &MultiWindowManager<SdlWindowBackend>, handle| {
+                let window = manager.backend().raw_window(handle).unwrap();
+                // SAFETY: a live window of this test, on its thread.
+                unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN != 0 }
+            };
+            let now = Instant::now();
+            manager.open_new_windows(now, false);
+            assert!(!hidden(&manager, editor) && hidden(&manager, dialog));
+            assert!(manager.present_decoded_frame(key(30, 1), &picture(key(30, 1))));
+            manager.open_new_windows(now, false);
+            assert!(!hidden(&manager, dialog));
+            let own = (120, 90, DIALOG.width as i32, DIALOG.height as i32);
+            assert_eq!(place(manager.backend(), dialog), own);
+        });
+    }
+
+    const fn size(width: u32, height: u32) -> ViewSize {
+        ViewSize { width, height }
+    }
+
+    /// Red, green, blue and white: a window's quarters from its top left to its bottom right.
+    #[cfg(not(target_vendor = "apple"))]
+    const QUARTERS: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn quarter(x: f32, y: f32, window: ViewSize) -> [u8; 3] {
+        let right = usize::from(x >= window.width as f32 / 2.0);
+        let low = usize::from(y >= window.height as f32 / 2.0);
+        QUARTERS[low * 2 + right]
+    }
+
+    /// A 1280x720 frame as the PC's shader fills it (`content` in color.hlsl): the window in its own
+    /// shape and in the middle, black around it.
+    #[cfg(not(target_vendor = "apple"))]
+    fn from_the_pc(surface: SurfaceKey, window: ViewSize) -> DecodedWorkFrame {
+        let (width, height) = (1280, 720);
+        let (w, h) = (window.width as f32, window.height as f32);
+        let scale = (width as f32 / w).min(height as f32 / h);
+        let bars = (
+            (width as f32 - w * scale) / 2.0,
+            (height as f32 - h * scale) / 2.0,
+        );
+        let mut bytes = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let (x, y) = (x as f32 + 0.5 - bars.0, y as f32 + 0.5 - bars.1);
+                let inside = x >= 0.0 && y >= 0.0 && x < w * scale && y < h * scale;
+                let [r, g, b] = if inside {
+                    quarter(x / scale, y / scale, window)
+                } else {
+                    [0; 3]
+                };
+                bytes.extend([r, g, b, 255]);
+            }
+        }
+        DecodedWorkFrame {
+            window,
+            width: width as u32,
+            height: height as u32,
+            pixels: DecodedWorkPixels::Rgba32 {
+                bytes,
+                pitch: width * 4,
+            },
+            ..picture(surface)
+        }
+    }
+
+    /// Draws the window again and reads its pixels, row by row.
+    #[cfg(not(target_vendor = "apple"))]
+    fn shown(
+        manager: &mut MultiWindowManager<SdlWindowBackend>,
+        handle: NativeWindowId,
+    ) -> Vec<[u8; 3]> {
+        let (_, _, w, h) = place(manager.backend(), handle);
+        let mut shown = Vec::new();
+        assert!(
+            manager
+                .backend_mut()
+                .render_overlay_pass(handle, |_, renderer| {
+                    // SAFETY: the live renderer of this window, on this test's thread.
+                    unsafe {
+                        let pixels = SDL_RenderReadPixels(renderer, std::ptr::null());
+                        assert!(!pixels.is_null());
+                        assert_eq!(((*pixels).w, (*pixels).h), (w, h));
+                        for y in 0..h {
+                            for x in 0..w {
+                                let (mut r, mut g, mut b, mut a) = (0, 0, 0, 0);
+                                assert!(SDL_ReadSurfacePixel(
+                                    pixels, x, y, &mut r, &mut g, &mut b, &mut a
+                                ));
+                                shown.push([r, g, b]);
+                            }
+                        }
+                        SDL_DestroySurface(pixels);
+                    }
+                })
+        );
+        shown
+    }
+
+    /// Compares each spot with what a click there would hit.
+    #[cfg(not(target_vendor = "apple"))]
+    fn what_shows_is_what_a_click_hits(
+        manager: &mut MultiWindowManager<SdlWindowBackend>,
+        controller: &WindowController,
+        surface: SurfaceKey,
+        window: ViewSize,
+    ) {
+        let handle = manager.handle_for(surface).unwrap();
+        let (_, _, w, h) = place(manager.backend(), handle);
+        let shown = shown(manager, handle);
+        let hits = |x: i32, y: i32| {
+            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+            match manager.map_pointer(controller, surface, x, y).unwrap() {
+                Some(at) => quarter(at.physical_x as f32, at.physical_y as f32, window),
+                None => [0; 3],
+            }
+        };
+        let mut seen = BTreeSet::new();
+        for (x, y) in (0..h)
+            .step_by(5)
+            .flat_map(|y| (0..w).step_by(5).map(move |x| (x, y)))
+        {
+            let hit = hits(x, y);
+            // Two pixels from a border a smooth picture has mixed colors.
+            let near = [(-2, 0), (2, 0), (0, -2), (0, 2)];
+            if near.iter().any(|(dx, dy)| {
+                let (x, y) = (x + dx, y + dy);
+                x >= 0 && y >= 0 && x < w && y < h && hits(x, y) != hit
+            }) {
+                continue;
+            }
+            seen.insert(hit);
+            let drawn = shown[(y * w + x) as usize];
+            assert!(
+                drawn.iter().zip(hit).all(|(a, b)| a.abs_diff(b) < 32),
+                "{window:?} in {w}x{h}: {drawn:?} shows at {x}, {y}, and a click hits {hit:?}"
+            );
+        }
+        assert!(QUARTERS.iter().all(|color| seen.contains(color)));
+        // Only a window of another shape than the picture may have bars.
+        let same = size(w as u32, h as u32) == window;
+        assert_eq!(seen.contains(&[0; 3]), !same, "{window:?} in {w}x{h}");
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn a_window_shows_its_content_alone_and_undistorted_at_every_size() {
+        on_a_dummy_screen(|_| {
+            for (window, kind) in [
+                (size(640, 480), SurfaceKind::Application),
+                (size(624, 441), SurfaceKind::Application),
+                (size(900, 150), SurfaceKind::Application),
+                (size(200, 700), SurfaceKind::Application),
+                (size(640, 360), SurfaceKind::Application),
+                // The full desktop in another shape than the stream.
+                (size(800, 500), SurfaceKind::Monitor),
+            ] {
+                let (mut controller, stamp) = attached_controller();
+                let mut manager = MultiWindowManager::new(SdlWindowBackend::new());
+                if kind == SurfaceKind::Application {
+                    manager.set_presentation_mode(PresentationMode::AppWindows);
+                }
+                let list = |revision, window: ViewSize| SurfaceSnapshot {
+                    stamp,
+                    revision,
+                    surfaces: vec![Surface {
+                        key: key(10, revision),
+                        kind,
+                        parent: None,
+                        modal: false,
+                        bounds: Rect {
+                            x: 40,
+                            y: 30,
+                            width: window.width,
+                            height: window.height,
+                        },
+                        scale_pct: 100,
+                    }],
+                    focused: Some(key(10, revision)),
+                };
+                manager
+                    .reconcile_snapshot(&mut controller, list(1, window))
+                    .unwrap();
+                let first = key(10, 1);
+                assert!(manager.present_decoded_frame(first, &from_the_pc(first, window)));
+                what_shows_is_what_a_click_hits(&mut manager, &controller, first, window);
+
+                // Somebody drags its edge, and no new picture comes.
+                let handle = manager.handle_for(first).unwrap();
+                for (w, h) in [(700, 300), (300, 700), (555, 555)] {
+                    put(manager.backend(), handle, (40, 30, w, h));
+                    manager.update_local_viewport(first, w as u32, h as u32);
+                    what_shows_is_what_a_click_hits(&mut manager, &controller, first, window);
+                }
+            }
+        });
+    }
+
+    /// A window as high as the frame arrives pixel for pixel. Text would go soft if any were mixed.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn lines_of_one_pixel_stay_sharp_in_a_window_as_high_as_the_frame() {
+        on_a_dummy_screen(|_| {
+            let (mut controller, stamp) = attached_controller();
+            let mut manager = MultiWindowManager::new(SdlWindowBackend::new());
+            manager.set_presentation_mode(PresentationMode::AppWindows);
+            let bounds = Rect {
+                x: 40,
+                y: 0,
+                width: 300,
+                height: 720,
+            };
+            next_list(&mut manager, &mut controller, stamp, 1, &[(10, bounds)]);
+            let mut frame = from_the_pc(key(10, 1), size(300, 720));
+            let DecodedWorkPixels::Rgba32 { bytes, .. } = &mut frame.pixels else {
+                unreachable!()
+            };
+            for (at, pixel) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = at % 1280;
+                let light = (490..790).contains(&x) && x % 2 == 0;
+                pixel[..3].fill(if light { 255 } else { 0 });
+            }
+            assert!(manager.present_decoded_frame(key(10, 1), &frame));
+            let handle = manager.handle_for(key(10, 1)).unwrap();
+            assert_eq!(place(manager.backend(), handle), (40, 0, 300, 720));
+            for (at, pixel) in shown(&mut manager, handle).into_iter().enumerate() {
+                let light = if at % 300 % 2 == 0 { 255 } else { 0 };
+                assert_eq!(pixel, [light; 3], "column {}", at % 300);
+            }
+        });
+    }
+
+    /// The old picture stays until the new one is there, and has to keep its shape so long.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn a_window_that_changes_its_shape_on_the_pc_distorts_neither_picture() {
+        on_a_dummy_screen(|_| {
+            let (mut controller, stamp) = attached_controller();
+            let mut manager = MultiWindowManager::new(SdlWindowBackend::new());
+            manager.set_presentation_mode(PresentationMode::AppWindows);
+            let (before, after) = (size(640, 480), size(400, 600));
+            let bounds = |window: ViewSize| Rect {
+                x: 40,
+                y: 30,
+                width: window.width,
+                height: window.height,
+            };
+            next_list(
+                &mut manager,
+                &mut controller,
+                stamp,
+                1,
+                &[(10, bounds(before))],
+            );
+            let (old, new) = (key(10, 1), key(10, 2));
+            assert!(manager.present_decoded_frame(old, &from_the_pc(old, before)));
+            next_list(
+                &mut manager,
+                &mut controller,
+                stamp,
+                2,
+                &[(10, bounds(after))],
+            );
+            let handle = manager.handle_for(new).unwrap();
+            assert_eq!(place(manager.backend(), handle), (40, 30, 400, 600));
+            assert_eq!(manager.descriptor(new).unwrap().view_size, after);
+
+            // 400 by 300 in the middle.
+            let mut colors = Vec::new();
+            assert!(
+                manager
+                    .backend_mut()
+                    .render_overlay_pass(handle, |_, renderer| {
+                        // SAFETY: the live renderer of this window, on this test's thread.
+                        unsafe {
+                            let pixels = SDL_RenderReadPixels(renderer, std::ptr::null());
+                            for (x, y) in [
+                                (5, 140),
+                                (5, 160),
+                                (395, 160),
+                                (5, 440),
+                                (395, 440),
+                                (395, 460),
+                            ] {
+                                let (mut r, mut g, mut b, mut a) = (0, 0, 0, 0);
+                                assert!(SDL_ReadSurfacePixel(
+                                    pixels, x, y, &mut r, &mut g, &mut b, &mut a
+                                ));
+                                colors.push([r, g, b]);
+                            }
+                            SDL_DestroySurface(pixels);
+                        }
+                    })
+            );
+            let [red, green, blue, white] = QUARTERS;
+            assert_eq!(colors, [[0; 3], red, green, blue, white, [0; 3]]);
+            assert_eq!(manager.picture_window(new), Some(before));
+
+            assert!(manager.present_decoded_frame(new, &from_the_pc(new, after)));
+            assert_eq!(manager.picture_window(new), Some(after));
+            what_shows_is_what_a_click_hits(&mut manager, &controller, new, after);
+        });
+    }
+
+    /// 800x600 on the PC, in a frame of 1280x720.
+    #[test]
+    fn a_picture_fills_its_window_on_a_scaled_screen_too() {
+        let (window, frame) = (size(800, 600), size(1280, 720));
+        for (view, output) in [
+            (size(800, 600), (800, 600)),
+            (size(640, 480), (800, 600)),
+            (size(400, 300), (800, 600)),
+        ] {
+            let (part, place) = picture_rects(window, frame, view, output).unwrap();
+            let part = part.expect("the frame has bars");
+            assert_eq!((part.x, part.y, part.w, part.h), (160.0, 0.0, 960.0, 720.0));
+            assert_eq!(
+                (place.x, place.y, place.w, place.h),
+                (0.0, 0.0, 800.0, 600.0)
+            );
+        }
+        // A maximised window, at 100, 125 and 200 %: each pixel of the PC's is one here.
+        for view in [size(1280, 640), size(1024, 512), size(640, 320)] {
+            let (part, _) = picture_rects(size(1280, 640), frame, view, (1280, 640)).unwrap();
+            let part = part.unwrap();
+            assert_eq!((part.x, part.y, part.w, part.h), (0.0, 40.0, 1280.0, 640.0));
+        }
+        // 125 %, and wider than the window on the PC.
+        let (_, place) = picture_rects(window, frame, size(800, 480), (1000, 600)).unwrap();
+        assert_eq!(
+            (place.x, place.y, place.w, place.h),
+            (100.0, 0.0, 800.0, 600.0)
+        );
+        assert!(
+            picture_rects(size(1920, 1080), frame, frame, (1280, 720))
+                .unwrap()
+                .0
+                .is_none()
+        );
+    }
+
+    /// The desktop here may resize one that nobody uses, and its picture may stand still.
+    #[test]
+    fn a_window_beside_the_one_in_use_is_drawn_again_when_its_size_changes() {
+        let (mut controller, stamp) = attached_controller();
+        let mut manager = MultiWindowManager::new(FakeWindowBackend::default());
+        manager.set_presentation_mode(PresentationMode::AppWindows);
+        let two = [(10, EDITOR), (20, BROWSER)];
+        next_list(&mut manager, &mut controller, stamp, 1, &two);
+        let now = Instant::now();
+        manager.open_new_windows(now, false);
+        manager.open_new_windows(now + FIRST_PICTURE_WAIT, false);
+        let used = manager.focused_visible_surface().unwrap();
+        let other = [key(10, 1), key(20, 1)]
+            .into_iter()
+            .find(|k| *k != used)
+            .unwrap();
+        manager.update_local_viewport(used, 500, 300);
+        assert!(
+            manager.backend().redrawn.is_empty(),
+            "its toolbar would flicker"
+        );
+        manager.update_local_viewport(other, 500, 300);
+        assert_eq!(
+            manager.backend().redrawn,
+            [manager.handle_for(other).unwrap()]
+        );
     }
 
     #[test]
@@ -1952,25 +3004,7 @@ mod tests {
         assert_eq!(logical_window_size(base, 1.0), (2560, 1440));
         assert_eq!(logical_window_size(base, 0.0), (2560, 1440));
 
-        let mut desc = SurfaceWindowDescriptor {
-            key: key(1, 1),
-            kind: SurfaceKind::Application,
-            parent: None,
-            modal: false,
-            bounds: base,
-            scale_pct: 100,
-            view_size: ViewSize {
-                width: 2560,
-                height: 1440,
-            },
-            layout: None,
-            visible: true,
-            minimized: false,
-            focused: false,
-            presented_revision: None,
-            frame_cleared: false,
-            title: String::new(),
-        };
+        let mut desc = window_at(base);
         // Modal/scale_pct change with unchanged bounds must not resize.
         desc.modal = true;
         desc.scale_pct = 150;

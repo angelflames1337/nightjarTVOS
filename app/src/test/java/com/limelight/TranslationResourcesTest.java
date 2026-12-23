@@ -55,7 +55,7 @@ public class TranslationResourcesTest {
             "V-Sync", "OK", "Share / Misc", "PIN", "Co-op", "Enter", "Del", "Stereo",
             "Codec", "Back / Select", "Software", "Video", "Audio", "Jitter", "Offline",
             "PCs", "Streaming", "App", "Relay (DERP)", "Store", "Bitrate", "Debug",
-            "Headset", "Overlay", "Frame pacing", "Input-only", "Mouse", "X / West",
+            "Headset", "Overlay", "Frame pacing", "Mouse", "X / West",
             "Paddle 1", "Paddle 2", "Paddle 3", "Paddle 4", "Type", "Options", "Axes",
             "Compact", "Micro", "Direct", "Passphrase", "Home", "Upscaling", "Folder",
             "Layout", "Logs", "Link", "5.1 surround", "7.1 surround", "7.1.4 surround",
@@ -271,7 +271,7 @@ public class TranslationResourcesTest {
         assertTrue(String.join("\n", problems), problems.isEmpty());
     }
 
-    /** The widget and a stream's notes have only toasts, and Android 12 and later cut one after two lines, about this many columns. */
+    /** The widget, a stream's notes and what is said after sleep have only toasts, and Android 12 and later cut one after two lines, about this many columns. */
     @Test
     public void whatOnlyAToastSaysFitsTwoLinesInEveryLanguage() throws Exception {
         List<File> dirs = new ArrayList<>(java.util.Arrays.asList(translatedDirs()));
@@ -279,11 +279,14 @@ public class TranslationResourcesTest {
         for (File dir : dirs) {
             Map<String, Entry> strings = load(dir);
             for (String name : new String[] {"widget_wake_away", "widget_wake_no_mac", "widget_wake_failed", "widget_wake_sent",
-                    "scut_pc_gone", "wol_disabled", "stream_wifi_direct_stopped", "stream_wifi_direct_miracast"}) {
+                    "scut_pc_gone", "wol_disabled", "stream_wifi_direct_stopped", "stream_wifi_direct_miracast",
+                    "quick_suspend_not_paused_for_sleep", "quick_suspend_not_paused_for_sleep_named"}) {
                 Entry entry = strings.get(name);
                 assertNotNull(dir.getName() + ": " + name, entry);
                 for (String text : entry.values.values()) {
-                    assertTrue(dir.getName() + ": " + name, width(text.replace("%1$s", "")) <= 90);
+                    // The longest anti-cheat's name the PC sends (core/session quick_suspend/policy.rs).
+                    String filled = name.endsWith("_named") ? "nProtect GameGuard" : "";
+                    assertTrue(dir.getName() + ": " + name, width(text.replace("%1$s", filled)) <= 90);
                 }
             }
         }

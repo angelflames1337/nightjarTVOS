@@ -84,13 +84,14 @@ roles! {
 }
 
 /// OLED black: the night palette on black, as Android's `OledBlackTheme` makes every surface
-/// black. The steps a hover and a press climb to stay grey enough to see.
+/// black. The steps a hover and a press climb to stay grey enough to see, and a group of rows keeps
+/// night's own surface (`shade::TINT_GROUP_FILL`): black on black, only its hairline showed.
 const OLED: [Color32; COUNT] = {
     let mut p = NORMAL;
     p[Index::NIGHT as usize] = t::OLED_COLOR_CANVAS;
     p[Index::SURFACE_LOWEST as usize] = t::OLED_COLOR_CANVAS;
     p[Index::SURFACE_LOW as usize] = t::OLED_COLOR_CANVAS;
-    p[Index::SURFACE as usize] = t::OLED_TINT_GROUP_FILL;
+    p[Index::SURFACE as usize] = t::OLED_COLOR_CANVAS;
     p
 };
 
@@ -520,6 +521,23 @@ pub fn set_theme_look(ctx: &egui::Context, look: Look, still: bool) {
     apply_style(ctx, self::look(), still);
 }
 
+/// Gives a context beside the launcher's (the Work toolbar's) the fonts, the look and the language
+/// the launcher has now, with the faces for `scripts`. Runs before every pass and costs nothing
+/// while all of it stays the same. Without this, every letter is an empty box.
+pub fn follow(ctx: &egui::Context, scripts: ScriptSet) {
+    let key = egui::Id::unique("nightjar-followed-look");
+    let now = (look(), STILL.load(Ordering::Relaxed));
+    let before = ctx.data(|d| d.get_temp::<(Look, bool)>(key));
+    if before.is_none() {
+        ctx.set_fonts(definitions(SystemFonts::default()));
+    }
+    if before != Some(now) {
+        apply_style(ctx, now.0, now.1);
+        ctx.data_mut(|d| d.insert_temp(key, now));
+    }
+    fonts_for_scripts(ctx, crate::strings::current(), scripts);
+}
+
 /// egui's style for `look`, which the roles already have.
 fn apply_style(ctx: &egui::Context, look: Look, still: bool) {
     let high = look == Look::HighContrast;
@@ -642,8 +660,8 @@ mod controls;
 mod fonts;
 
 pub use controls::{
-    VALUE_AFTER_KEY, column_slider, log_slider, logo_image, logo_rgba, mbps_text, percent, slider,
-    step_value,
+    VALUE_AFTER_KEY, bare_slider, column_slider, log_slider, logo_image, logo_rgba, mbps_text,
+    percent, slider, step_value,
 };
 pub use fonts::{
     FontLoaderFn, FontValidateFn, LOADED, LOADING, Loading, ScriptSet, SystemFonts, apply, bold,

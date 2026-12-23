@@ -170,6 +170,9 @@ impl HostCapabilities {
             && (permissions.view || permissions.launch);
         evidence.monitor_switch_offered = listed(rubylight_native_api::feature::MONITOR_SWITCH)
             && (permissions.view || permissions.launch);
+        // Changing it takes Launch and Host control, which the host checks and says.
+        evidence.frame_generation_offered = listed(rubylight_native_api::feature::FRAME_GENERATION)
+            && (permissions.view || permissions.launch);
         evidence.dvr_download_offered = listed(rubylight_native_api::feature::DVR_DOWNLOAD)
             && (permissions.view || permissions.launch);
         evidence.workstation_agent_offered =
@@ -351,6 +354,12 @@ impl HostCapabilities {
     /// Whether the host accepts the `&clipboard_sync=1` launch parameter and reports when it
     /// declines to offer clipboard sync on `DESCRIBE`.
     pub fn supports_clipboard_sync_query(&self) -> bool {
+        self.is_legacy_rubylight_evidence()
+    }
+
+    /// Whether to ask the host to say when it restarts for a Windows session switch
+    /// (`rlSessionSwitch=1`, `rubylight_protocol::session_switch`): a Rubylight host.
+    pub fn takes_session_switch_query(&self) -> bool {
         self.is_legacy_rubylight_evidence()
     }
 

@@ -278,6 +278,8 @@ pub enum Command {
     RemoteCheck(u64),
     /// Read a PC's app list if it was never read: Home's Play starts from it.
     LoadApps(u64),
+    /// Start split screen with this setup (`split_screen`).
+    StartSplit(Box<super::split_screen::SplitSetup>),
     /// Open a PC's web UI in the default browser.
     OpenWebUi(String),
     /// Open one of Nightjar's guides (a page under [`GUIDES`]) in the default browser.
@@ -320,6 +322,26 @@ pub enum Command {
         host: u64,
         app: i32,
         version: String,
+    },
+    /// Take the cover that was found earlier for an app whose PC lists none, if this device has one.
+    /// Neither the PC nor a service is asked: this comes from pages that show every game.
+    RequestKeptArt {
+        host: u64,
+        app: i32,
+        version: String,
+    },
+    /// Fetch what an app with a chosen picture would show without it, for the dialog that offers both:
+    /// the PC's cover at `version`, else the one looked up.
+    RequestAutomaticArt {
+        host: u64,
+        app: i32,
+        version: String,
+    },
+    /// Show what was picked in dialog `ask` for these copies of a game from now on.
+    ChoosePicture {
+        ask: u64,
+        copies: Vec<nightjar_policy::console::pictures::PcApp>,
+        picked: crate::cover_choice::Picked,
     },
     /// Fetch wide hero key art when the host library advertises `artwork.hero` (or SteamGridDB has one cached).
     RequestHeroArt {
@@ -410,13 +432,15 @@ pub enum Screen {
     LatencyBenchmark,
     /// Settings → Video → HDR display calibration: interactive 3-step PQ/HDR clip patterns.
     HdrCalibration,
+    /// Split screen's setup: two PCs' games on one screen (`split_screen`).
+    SplitScreen,
 }
 
 impl Screen {
     /// The top-level destination this page belongs to, marked in the top bar.
     pub fn destination(self) -> Screen {
         match self {
-            Self::Home | Self::AllGames | Self::Game { .. } => Self::Home,
+            Self::Home | Self::AllGames | Self::Game { .. } | Self::SplitScreen => Self::Home,
             Self::Hosts
             | Self::Apps(_)
             | Self::HostDetails(_)
@@ -446,6 +470,7 @@ impl Screen {
             Self::Home
             | Self::AllGames
             | Self::Game { .. }
+            | Self::SplitScreen
             | Self::Hosts
             | Self::Apps(_)
             | Self::HostDetails(_)
@@ -478,6 +503,8 @@ impl Screen {
 
 pub enum Dialog {
     None,
+    /// Another cover for a game on this device.
+    Picture(Box<crate::cover_choice::CoverChoice>),
     /// "Why?" of Home's stream tip (`home::tip`).
     TipReason,
     AddHost {

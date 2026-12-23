@@ -10,7 +10,14 @@ import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
 import android.graphics.SurfaceTexture;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Surface;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -24,7 +31,9 @@ import com.limelight.nvstream.jni.Json;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 
 import java.io.IOException;
@@ -340,12 +349,22 @@ public class WorkSessionControllerMediaTest {
     }
 
     private static final class RecordingHost implements WorkSessionController.Host {
+        @Nullable WorkWindowSwitcher switcher;
+        final List<String> errors = new ArrayList<>();
+
+        @Nullable
+        @Override
+        public WorkWindowSwitcher windowSwitcher() {
+            return switcher;
+        }
+
         @Override
         public void bindWorkState(@Nullable WorkHostState state) {
         }
 
         @Override
         public void onWorkError(@NonNull String action, @NonNull NativeApiException error) {
+            errors.add(action);
         }
     }
 
@@ -361,6 +380,7 @@ public class WorkSessionControllerMediaTest {
         WorkVideoDecoder decoder;
         WorkAudioPlayer audioPlayer;
         WorkClipboardBridge clipboardBridge;
+        final RecordingHost host = new RecordingHost();
     }
 
     private Fixture createController() {
@@ -380,7 +400,7 @@ public class WorkSessionControllerMediaTest {
         fixture.audioPlayer = new WorkAudioPlayer(audioFactory);
         fixture.clipboardBridge = new WorkClipboardBridge(clipboard, null);
         fixture.controller = new WorkSessionController(client, bridge, certDer,
-                new RecordingHost(), Runnable::run, mainExecutor,
+                fixture.host, Runnable::run, mainExecutor,
                 fixture.decoder, fixture.audioPlayer, fixture.clipboardBridge);
         ref.set(fixture.controller);
         return fixture;
@@ -578,6 +598,380 @@ public class WorkSessionControllerMediaTest {
         fixture.controller.pollTickOffMainForTest();
         assertFalse(fixture.decoder.isBlanked());
         assertEquals(Collections.singletonList("next"), videoFactory.sinks.get(1).queued);
+    }
+
+    /** The native session knows the windows. The switcher only asks for the next one. */
+    @Test
+    public void theLastPictureStaysWhileTheNextWindowComes() {
+        Fixture fixture = createController();
+        attach(fixture);
+        // As in the app: one surface for whichever window comes.
+        fixture.decoder.setSurface(0, surface());
+        bridge.frames.add(frame(true, 1, "idr"));
+        fixture.controller.pollTickOffMainForTest();
+        bridge.controlOps.clear();
+        assertTrue(bridge.showNextWindow());
+        assertEquals(Collections.singletonList("{\"op\":\"next_window\"}"), bridge.controlOps);
+
+        byte[] bytes = "other".getBytes(StandardCharsets.UTF_8);
+        bridge.frames.add(new WorkVideoDecoder.Frame(8, 1, "h264", 800, 600, 16_000L, true,
+                60L, 1, bytes, 0, bytes.length));
+        fixture.controller.pollTickOffMainForTest();
+        assertEquals("a decoder of its own", 2, videoFactory.sinks.size());
+        assertEquals(0, countContaining(bridge.controlOps, "request_keyframe"));
+    }
+
+    private static void lay(WorkSurfaceHost host, int width, int height) {
+        host.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+        host.layout(0, 0, width, height);
+    }
+
+    private static void finger(WorkSurfaceHost host, int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(100, 200, action, x, y, 0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        host.dispatchTouchEvent(event);
+        event.recycle();
+    }
+
+    /** Touches the corners, the edges and the middle of the picture, then beside it. */
+    private void touchEverywhere(WorkSurfaceHost host, int width, int height) {
+        String what = width + "x" + height + " in " + host.getWidth() + "x" + host.getHeight();
+        // The frame fills the view, and has to keep its shape there.
+        float frameWidth = host.surfaceView().getLayoutParams().width;
+        float frameHeight = host.surfaceView().getLayoutParams().height;
+        assertEquals(what, frameWidth * 720 / 1280, frameHeight, 1f);
+        // Where the PC puts the window in it, that is what shows.
+        float inFrame = Math.min(1280f / width, 720f / height);
+        float shownWidth = width * inFrame * frameWidth / 1280;
+        float shownHeight = height * inFrame * frameHeight / 720;
+        float fits = Math.min((float) host.getWidth() / width, (float) host.getHeight() / height);
+        assertEquals(what + ": as large as it can be", fits * width, shownWidth, 1f);
+        assertEquals(what + ": as large as it can be", fits * height, shownHeight, 1f);
+        float left = (host.getWidth() - shownWidth) / 2;
+        float top = (host.getHeight() - shownHeight) / 2;
+        // As far off as one pixel of the screen or of the window.
+        float nearX = Math.max(1f, width / shownWidth) * 1.5f;
+        float nearY = Math.max(1f, height / shownHeight) * 1.5f;
+        for (float x : new float[]{0.02f, 0.5f, 0.98f}) {
+            for (float y : new float[]{0.02f, 0.5f, 0.98f}) {
+                bridge.pointers.clear();
+                finger(host, MotionEvent.ACTION_DOWN, left + x * shownWidth, top + y * shownHeight);
+                finger(host, MotionEvent.ACTION_UP, left + x * shownWidth, top + y * shownHeight);
+                assertEquals(what, 2, bridge.pointers.size());
+                assertEquals(what, x * width, bridge.pointers.get(0)[2], nearX);
+                assertEquals(what, y * height, bridge.pointers.get(0)[3], nearY);
+            }
+        }
+        boolean beside = left > top;
+        if (Math.max(left, top) < 3) return;
+        float outX = beside ? left / 2 : host.getWidth() / 2f;
+        float outY = beside ? host.getHeight() / 2f : top / 2;
+        bridge.pointers.clear();
+        finger(host, MotionEvent.ACTION_DOWN, outX, outY);
+        finger(host, MotionEvent.ACTION_UP, outX, outY);
+        assertEquals(what + ": there is no window", 0, bridge.pointers.size());
+
+        // A finger that slides out of the picture lifts where it left it.
+        finger(host, MotionEvent.ACTION_DOWN, host.getWidth() / 2f, host.getHeight() / 2f);
+        finger(host, MotionEvent.ACTION_MOVE, beside ? left + 1 : outX, beside ? outY : top + 1);
+        finger(host, MotionEvent.ACTION_MOVE, outX, outY);
+        finger(host, MotionEvent.ACTION_UP, outX, outY);
+        assertEquals(what, 3, bridge.pointers.size());
+        assertEquals(WorkSessionBridge.INPUT_UP, (int) bridge.pointers.get(2)[0]);
+        assertEquals(what, beside ? 0 : width / 2f, bridge.pointers.get(2)[2], nearX * 2);
+        assertEquals(what, beside ? height / 2f : 0, bridge.pointers.get(2)[3], nearY * 2);
+    }
+
+    /** The PC sends each of them in a frame of 1280x720 with black bars. */
+    @Test
+    public void aTouchReachesWhatTheWindowShowsThereWhateverItsShape() {
+        try (ActivityController<WorkSurfaceHostTest.TestScreen> screen =
+                     Robolectric.buildActivity(WorkSurfaceHostTest.TestScreen.class).setup()) {
+            Fixture fixture = createController();
+            attach(fixture);
+            WorkSurfaceHost host = new WorkSurfaceHost(screen.get());
+            fixture.controller.bindPrimarySurfaceHost(host);
+            fixture.decoder.setSurface(0, surface());
+            int window = 20;
+            for (int[] size : new int[][]{{800, 600}, {624, 441}, {1200, 150}, {150, 900},
+                    {320, 200}, {1280, 720}, {1920, 1080}}) {
+                window++;
+                lay(host, 1000, 500);
+                byte[] bytes = "idr".getBytes(StandardCharsets.UTF_8);
+                bridge.frames.add(new WorkVideoDecoder.Frame(window, 1, "h264", 1280, 720,
+                        size[0], size[1], 16_000L, true, 60L, 1, bytes, 0, bytes.length));
+                fixture.controller.pollTickOffMainForTest();
+                assertEquals(window, host.surfaceId());
+                touchEverywhere(host, size[0], size[1]);
+                // The device is turned, and no new picture comes.
+                lay(host, 500, 1000);
+                touchEverywhere(host, size[0], size[1]);
+            }
+        }
+    }
+
+    private static String apps(String state, String presentation) {
+        return NativeApiFixtures.ok("{\"revision\":4,\"generation\":2,\"request_id\":3,\"apps\":["
+                + "{\"app_id\":101,\"state\":\"" + state + "\"" + presentation + "}]}");
+    }
+
+    private String lastOperation() {
+        return Json.parseObject(transport.arguments.get(transport.arguments.size() - 1))
+                .getObject("operation").getString("op");
+    }
+
+    /** The switcher's list is as old as the last read, and programs are also closed at their own X. */
+    @Test
+    public void aTapOnARunningProgramReadsTheListAgainAndThenStartsOrShowsIt() {
+        try (ActivityController<WorkSurfaceHostTest.TestScreen> screen =
+                     Robolectric.buildActivity(WorkSurfaceHostTest.TestScreen.class).setup()) {
+            Fixture fixture = createController();
+            attach(fixture);
+            WorkWindowSwitcher switcher =
+                    new WorkWindowSwitcher(screen.get(), fixture.controller.state());
+            fixture.host.switcher = switcher;
+            transport.reply("pc", "workstation.apps", apps("running", ",\"presentation\":1"));
+            fixture.controller.refreshApps();
+            bridge.controlOps.clear();
+
+            assertTrue(buttonWith(switcher, "101").performClick());
+            assertEquals("list", lastOperation());
+            assertEquals(Collections.singletonList("{\"op\":\"find_window\"}"), bridge.controlOps);
+            bridge.controlOps.clear();
+
+            String isOpen = "App 101 is already open. “Show the next one” leads to it.";
+            assertTrue(buttonWith(switcher, "101").performClick());
+            assertEquals("list", lastOperation());
+            assertEquals("nothing is interrupted", Collections.emptyList(), bridge.controlOps);
+            assertFalse("the only window is on the screen", textsOf(switcher).contains(isOpen));
+            switcher.setWindows(1, 2);
+            assertTrue(textsOf(switcher).contains(isOpen));
+            assertTrue(buttonWith(switcher, "of 2").performClick());
+            assertFalse(textsOf(switcher).contains(isOpen));
+
+            transport.reply("pc", "workstation.apps", apps("running", ""));
+            assertTrue(buttonWith(switcher, "101").performClick());
+            assertEquals("list", lastOperation());
+            assertEquals(Collections.emptyList(), bridge.controlOps);
+            assertTrue(textsOf(switcher).contains("App 101 has no window yet."));
+            transport.reply("pc", "workstation.apps", apps("running", ",\"presentation\":1"));
+            fixture.controller.refreshApps();
+            switcher.render();
+            assertFalse(textsOf(switcher).contains("App 101 has no window yet."));
+            transport.reply("pc", "workstation.apps", apps("running", ""));
+            assertTrue(buttonWith(switcher, "101").performClick());
+            assertTrue(textsOf(switcher).contains("App 101 has no window yet."));
+
+            transport.reply("pc", "workstation.apps", apps("closed", ""));
+            assertTrue(fixture.controller.state().apps().get(0).state.equals("running"));
+            assertTrue(buttonWith(switcher, "101").performClick());
+            assertEquals("launch", lastOperation());
+            assertFalse(textsOf(switcher).contains("App 101 has no window yet."));
+        }
+    }
+
+    /** The PC refuses to start a program a second time, which read like a failure of Work. */
+    @Test
+    public void launchInTheListAnswersForAProgramThatRunsAlready() {
+        try (ActivityController<WorkSurfaceHostTest.TestScreen> screen =
+                     Robolectric.buildActivity(WorkSurfaceHostTest.TestScreen.class).setup()) {
+            Fixture fixture = createController();
+            attach(fixture);
+            WorkWindowSwitcher switcher = new WorkWindowSwitcher(screen.get(), fixture.controller.state());
+            fixture.host.switcher = switcher;
+            WorkSubViews views = new WorkSubViews(screen.get(), fixture.controller.state());
+            views.setAppOpener(fixture.controller::openApp);
+            views.selectTab(WorkSubViews.TAB_APPLICATIONS);
+            String open = apps("running", ",\"presentation\":1");
+            transport.reply("pc", "workstation.apps", open);
+            fixture.controller.refreshApps();
+
+            // One window, and it is on the screen. The bar was hidden.
+            bridge.openWindows = 1;
+            bridge.windowShown = 1;
+            switcher.setWindows(1, 1);
+            fixture.controller.onWorkStateChanged(fixture.controller.state());
+            bridge.controlOps.clear();
+            assertFalse(switcher.isOpen());
+            assertTrue(buttonWith(views.appsList(), "Launch").performClick());
+            assertEquals("list", lastOperation());
+            assertEquals(View.VISIBLE, switcher.getVisibility());
+            assertTrue(textsOf(switcher).contains("App 101 is already open."));
+            // Then another window comes up, and the sentence goes. The bar stays.
+            switcher.setWindows(1, 2);
+            assertTrue(switcher.isOpen());
+            assertFalse(textsOf(switcher).stream().anyMatch(text -> text.contains("already open")));
+
+            // Behind another one, the bar leads to it.
+            switcher.hide();
+            bridge.openWindows = 2;
+            switcher.setWindows(1, 2);
+            assertTrue(buttonWith(views.appsList(), "Launch").performClick());
+            assertEquals("list", lastOperation());
+            assertEquals(View.VISIBLE, switcher.getVisibility());
+            assertTrue(textsOf(switcher).contains("App 101 is already open. “Show the next one” leads to it."));
+
+            switcher.hide();
+            transport.reply("pc", "workstation.apps", apps("running", ""));
+            assertTrue(buttonWith(views.appsList(), "Launch").performClick());
+            assertEquals(View.VISIBLE, switcher.getVisibility());
+            assertTrue(textsOf(switcher).contains("App 101 has no window yet."));
+            views.dispose();
+        }
+    }
+
+    /** Work opens its first program itself, so the list of the visit before may say "closed". */
+    @Test
+    public void launchInTheListAsksThePcFirst() {
+        try (ActivityController<WorkSurfaceHostTest.TestScreen> screen =
+                     Robolectric.buildActivity(WorkSurfaceHostTest.TestScreen.class).setup()) {
+            Fixture fixture = createController();
+            attach(fixture);
+            WorkSubViews views = new WorkSubViews(screen.get(), fixture.controller.state());
+            views.setAppOpener(fixture.controller::openApp);
+            views.selectTab(WorkSubViews.TAB_APPLICATIONS);
+            transport.reply("pc", "workstation.apps", apps("closed", ""));
+            fixture.controller.refreshApps();
+            transport.reply("pc", "workstation.apps", apps("running", ",\"presentation\":1"));
+            assertTrue(buttonWith(views.appsList(), "Launch").performClick());
+            assertEquals("list", lastOperation());
+
+            transport.reply("pc", "workstation.apps", apps("closed", ""));
+            assertTrue(buttonWith(views.appsList(), "Launch").performClick());
+            assertEquals("launch", lastOperation());
+            views.dispose();
+        }
+    }
+
+    /** The PC answers a start without control with 403, and that ends the visit. */
+    @Test
+    public void aVisitWithoutControlStartsNoProgram() {
+        Fixture fixture = createController();
+        attach(fixture);
+        transport.reply("pc", "workstation.status", NativeApiFixtures.ok(
+                STATUS_ACTIVE.replace("\"control\":true", "\"control\":false")));
+        fixture.controller.refresh(true);
+        assertFalse(fixture.controller.state().grants().control);
+        transport.reply("pc", "workstation.apps", apps("closed", ""));
+        fixture.controller.openApp(101);
+        assertEquals("list", lastOperation());
+        assertNotNull(fixture.controller.attachedTicketToken());
+    }
+
+    @Test
+    public void lookingForAWindowDisturbsNeitherInputNorPicture() {
+        Fixture fixture = createController();
+        attach(fixture);
+        long[] now = {0L};
+        fixture.controller.clockNs = () -> now[0];
+        fixture.controller.setHostVersionSupplier(() -> "8.1.1");
+        fixture.decoder.setSurface(7, surface());
+        bridge.openWindows = 1;
+        bridge.frames.add(frame(true, 1, "1"));
+        fixture.controller.pollTickOffMainForTest();
+        transport.reply("pc", "workstation.apps", apps("running", ""));
+        fixture.controller.launchApp(101);
+        assertEquals("launch", lastOperation());
+        bridge.controlOps.clear();
+        int released = bridge.releaseInputCount;
+        int asked = transport.calls.size();
+
+        for (int number = 2; number <= 101; number++) {
+            now[0] += 200_000_000L;
+            // The PC doesn't answer for a while.
+            if (number == 50) transport.replies.remove("pc|workstation.apps");
+            if (number == 80) transport.reply("pc", "workstation.apps", apps("running", ""));
+            bridge.frames.add(frame(false, number, String.valueOf(number)));
+            videoFactory.sinks.get(0).room = 2;
+            fixture.controller.pollTickOffMainForTest();
+        }
+        int reads = transport.calls.size() - asked;
+        assertTrue(reads + " reads in 20 s", reads >= 10 && reads <= 14);
+        assertEquals("list", lastOperation());
+        assertEquals(released, bridge.releaseInputCount);
+        assertEquals(Collections.emptyList(), bridge.controlOps);
+        assertEquals("the same decoder all the time", 1, videoFactory.sinks.size());
+        assertEquals(101, videoFactory.sinks.get(0).queued.size());
+        assertFalse(fixture.decoder.isBlanked());
+        assertEquals(Collections.emptyList(), fixture.host.errors);
+
+        transport.reply("pc", "workstation.apps", apps("running", ",\"presentation\":1"));
+        now[0] += 2_000_000_000L;
+        fixture.controller.pollTickOffMainForTest();
+        assertEquals(Collections.singletonList("{\"op\":\"find_window\"}"), bridge.controlOps);
+    }
+
+    /** There a list that can't be read ends Work, and it can't be read while a dialog is open. */
+    @Test
+    public void onAnOlderPcOnlyATapReadsTheList() {
+        onlyATapReadsTheList("8.1.0");
+    }
+
+    @Test
+    public void onAPcOfUnknownVersionOnlyATapReadsTheList() {
+        onlyATapReadsTheList(null);
+    }
+
+    private void onlyATapReadsTheList(@Nullable String version) {
+        try (ActivityController<WorkSurfaceHostTest.TestScreen> screen =
+                     Robolectric.buildActivity(WorkSurfaceHostTest.TestScreen.class).setup()) {
+            Fixture fixture = createController();
+            attach(fixture);
+            long[] now = {0L};
+            fixture.controller.clockNs = () -> now[0];
+            fixture.controller.setHostVersionSupplier(() -> version);
+            fixture.decoder.setSurface(7, surface());
+            WorkWindowSwitcher switcher =
+                    new WorkWindowSwitcher(screen.get(), fixture.controller.state());
+            fixture.host.switcher = switcher;
+            bridge.openWindows = 1;
+            transport.reply("pc", "workstation.apps", apps("running", ""));
+            fixture.controller.launchApp(101);
+            for (int round = 0; round < 2; round++) {
+                int asked = transport.calls.size();
+                for (int turn = 0; turn < 70; turn++) {
+                    now[0] += 1_000_000_000L;
+                    fixture.controller.pollTickOffMainForTest();
+                }
+                assertEquals(0, countContaining(new ArrayList<>(transport.calls)
+                        .subList(asked, transport.calls.size()), "workstation.apps"));
+                assertTrue(buttonWith(switcher, "101").performClick());
+                assertEquals("list", lastOperation());
+                assertTrue(textsOf(switcher).contains("App 101 has no window yet."));
+            }
+            bridge.controlOps.clear();
+
+            transport.reply("pc", "workstation.apps", NativeApiFixtures.ok(
+                    "{\"revision\":4,\"generation\":2,\"request_id\":3,\"apps\":["
+                    + "{\"app_id\":101,\"state\":\"running\",\"presentation\":1},"
+                    + "{\"app_id\":102,\"state\":\"running\",\"presentation\":1}]}"));
+            assertTrue(buttonWith(switcher, "101").performClick());
+            assertEquals(1, countContaining(bridge.controlOps, "find_window"));
+        }
+    }
+
+    private static List<String> textsOf(ViewGroup views) {
+        List<String> texts = new ArrayList<>();
+        for (int i = 0; i < views.getChildCount(); i++) {
+            View view = views.getChildAt(i);
+            if (view.getVisibility() != View.VISIBLE) continue;
+            if (view instanceof TextView) texts.add(((TextView) view).getText().toString());
+            if (view instanceof ViewGroup) texts.addAll(textsOf((ViewGroup) view));
+        }
+        return texts;
+    }
+
+    private static Button buttonWith(ViewGroup views, String text) {
+        for (int i = 0; i < views.getChildCount(); i++) {
+            View view = views.getChildAt(i);
+            if (view instanceof Button && ((Button) view).getText().toString().contains(text)) {
+                return (Button) view;
+            }
+            Button inside = view instanceof ViewGroup ? buttonWith((ViewGroup) view, text) : null;
+            if (inside != null) return inside;
+        }
+        return null;
     }
 
     /** The old video asked for a keyframe in the round that brings the new one, which starts with one. */
@@ -1306,7 +1700,7 @@ public class WorkSessionControllerMediaTest {
     }
 
     @Test
-    public void distinguishesStoppedFromRefusedForBoundedClipboardRebindAndInputFocusRecovery() {
+    public void distinguishesStoppedFromRefusedForBoundedClipboardRebind() {
         Fixture fixture = createController();
         attach(fixture);
         fixture.controller.pollLive();
@@ -1348,39 +1742,48 @@ public class WorkSessionControllerMediaTest {
         assertFalse("Clipboard refused must latch immediately without auto-rebind",
                 fixture.clipboardBridge.isListening());
         assertEquals(opsBeforeRefused, countContaining(bridge.controlOps, "begin_clipboard"));
+    }
 
-        // 2. Input "stopped" recovers on user focus/tap; "refused" stays latched until takeInput().
+    /**
+     * A key was down when the PC ended the input. Java neither forgets it nor ends anything else, and
+     * asks again as soon as the native session says so or the person comes back to the window.
+     */
+    @Test
+    public void inputThatThePcEndedOrRefusedComesBackByItselfOrWithATap() {
+        Fixture fixture = createController();
+        attach(fixture);
         bridge.surfaces = Collections.singletonList(new WorkSessionBridge.Surface(
                 10L, 1L, WorkSessionBridge.SurfaceKind.APPLICATION, 1L, 0L, 1280, 720, true, true));
         fixture.controller.pollSurfaces();
-        bridge.pollEvent = "stopped";
-        bridge.pollService = "input";
-        fixture.controller.pollLive();
-        bridge.pollEvent = null;
-        bridge.pollService = null;
-        int inputBindsBefore = bridge.inputBegins.size();
-        fixture.controller.pollLive();
-        assertEquals("Input stays stopped until explicit user focus or tap",
-                inputBindsBefore, bridge.inputBegins.size());
-
+        WorkInputRouter router = fixture.controller.inputRouter();
+        assertTrue(router.handleKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_SHIFT_LEFT), true));
+        int releases = bridge.releaseInputCount;
+        Runnable tap = fixture.controller::onUserSurfaceInteraction;
+        Runnable focus = fixture.controller::onFocusGained;
+        Runnable take = fixture.controller::takeInput;
+        Runnable nothing = () -> bridge.inputHeldBack = false;
+        for (String event : new String[]{"stopped", "refused"}) {
+            for (Runnable back : new Runnable[]{nothing, tap, focus, take}) {
+                int begins = bridge.inputBegins.size();
+                bridge.inputHeldBack = true;
+                bridge.pollEvent = event;
+                bridge.pollService = "input";
+                fixture.controller.pollLive();
+                bridge.pollEvent = null;
+                bridge.pollService = null;
+                fixture.controller.pollLive();
+                assertEquals("not yet", begins, bridge.inputBegins.size());
+                back.run();
+                fixture.controller.pollLive();
+                assertEquals(event, begins + 1, bridge.inputBegins.size());
+            }
+        }
+        assertEquals("only a tap or coming back counts as one", 6, bridge.chosenWindows);
+        assertEquals("sound and picture go on", releases, bridge.releaseInputCount);
+        assertEquals("Shift is still down here", 1, router.heldKeyCount());
         fixture.controller.onUserSurfaceInteraction();
-        assertEquals("User surface tap clears inputHostStopped when stopped (not refused)",
-                inputBindsBefore + 1, bridge.inputBegins.size());
-
-        bridge.pollEvent = "refused";
-        bridge.pollService = "input";
-        fixture.controller.pollLive();
-        bridge.pollEvent = null;
-        bridge.pollService = null;
-        int inputBindsAfterRefused = bridge.inputBegins.size();
-        fixture.controller.onUserSurfaceInteraction();
-        fixture.controller.onFocusGained();
-        assertEquals("Input refused must stay latched across tap and focus until takeInput()",
-                inputBindsAfterRefused, bridge.inputBegins.size());
-
-        fixture.controller.takeInput();
-        assertEquals("Explicit takeInput() clears refused input latch",
-                inputBindsAfterRefused + 1, bridge.inputBegins.size());
+        assertEquals("nothing to bring back", 6, bridge.chosenWindows);
     }
 
     @Test

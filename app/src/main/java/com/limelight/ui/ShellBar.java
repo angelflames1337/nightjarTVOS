@@ -36,7 +36,7 @@ import com.limelight.preferences.StreamSettings;
  *     without the native API shows its games there but does not make Home the root.
  * <li>Work is shown while the PC the frame names offers it ({@link ShellPc}). Games and Work are one page: on it a press switches in
  *     place, from anywhere else it opens that page on the one pressed.
- * <li>A page below Games (a game, All games) marks Games, and a press on it goes back up there.
+ * <li>A page below Games (a PC's library, a game, All games) marks Games, and a press on it goes back up there.
  * </ul>
  */
 public final class ShellBar {
@@ -78,7 +78,8 @@ public final class ShellBar {
             case HOME:
                 return new Intent(context, ConsoleHomeActivity.class);
             case WORK:
-                return new Intent(context, ConsoleHomeActivity.class).putExtra(ConsoleHomeActivity.EXTRA_OPEN_WORK, true);
+                return new Intent(context, ConsoleHomeActivity.class).putExtra(ConsoleHomeActivity.EXTRA_OPEN_WORK, true)
+                        .putExtra(ConsoleHomeActivity.EXTRA_WORK_PC, ShellPc.workPc());
             case SETTINGS:
                 return new Intent(context, StreamSettings.class).putExtra(EXTRA_FROM_SHELL, true);
             default:
@@ -121,7 +122,7 @@ public final class ShellBar {
                 params = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             } else {
                 if (large) button.setPaddingRelative(Math.round(14 * density), 0, Math.round(14 * density), 0);
-                params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, bar.getResources().getDimensionPixelSize(R.dimen.touch_target));
+                params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, bar.getResources().getDimensionPixelSize(R.dimen.shell_item_height));
                 params.setMarginStart(i == 0 ? 0 : Math.round(2 * density));
             }
             items.addView(button, params);
@@ -143,7 +144,7 @@ public final class ShellBar {
         PcPicker.attach(activity);
         refresh(activity);
         // A phone's bar is at the foot of the page, away from its top row.
-        if (!stacked) linkTopRow(activity, R.id.home_search, R.id.home_pc);
+        if (!stacked) linkTopRow(activity, R.id.home_search, R.id.home_split, R.id.home_pc);
     }
 
     /** Marks {@code current} as the destination shown: when the page is made, and when Games and Work switch in place. */
@@ -202,7 +203,7 @@ public final class ShellBar {
         boolean own = current == Destination.HOME || current == Destination.WORK;
         View home = activity.findViewById(R.id.shell_home);
         if (home != null) home.setVisibility(own || homeAvailable(activity) ? View.VISIBLE : View.GONE);
-        // Home and a library read what their PC offers themselves (HomeDestinations).
+        // Home reads what its PC offers itself (HomeDestinations).
         View work = activity.findViewById(R.id.shell_work);
         if (work != null && !switchesInPlace(activity)) work.setVisibility(ShellPc.offersWork() ? View.VISIBLE : View.GONE);
         PcPicker.refresh(activity);
@@ -217,9 +218,9 @@ public final class ShellBar {
         linkTopRow(activity.getWindow().getDecorView(), ids);
     }
 
-    /** The PC picker came or went: the top row's end is another one. */
+    /** The PC picker or split screen's button beside it came or went: the top row's end is another one. */
     public static void onPicker(View picker) {
-        if (picker.getParent() instanceof ShellTopBar) linkTopRow((View) picker.getParent(), R.id.home_search, R.id.home_pc);
+        if (picker.getParent() instanceof ShellTopBar) linkTopRow((View) picker.getParent(), R.id.home_search, R.id.home_split, R.id.home_pc);
     }
 
     private static void linkTopRow(View top, int... ids) {
@@ -230,6 +231,8 @@ public final class ShellBar {
         for (int id : ids) {
             View next = top.findViewById(id);
             if (next == null) continue;
+            // Split screen's button is no part of the row until there are two PCs for it.
+            if (id == R.id.home_split && next.getVisibility() != View.VISIBLE) continue;
             previous.setNextFocusRightId(id);
             next.setNextFocusLeftId(previous.getId());
             previous = next;
@@ -280,7 +283,7 @@ public final class ShellBar {
         return destination == Destination.WORK ? Destination.HOME : destination;
     }
 
-    /** Home and a PC's library have both Games and Work; the pages below them have neither. */
+    /** Home has both Games and Work; the pages below it, a PC's library too, have neither. */
     private static boolean switchesInPlace(Activity activity) {
         return activity.findViewById(R.id.home_work_area) != null;
     }

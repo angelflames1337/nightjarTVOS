@@ -78,6 +78,66 @@ fn autofocus_elsewhere_waits_for_a_real_tap_and_dismissal_keeps_host_focus() {
     assert!(!f.is_focused(), "physical keyboard");
 }
 
+/// A window dragged with its field focused (Rubylight#338): the PC tells the new place as soon as
+/// it hears of the tap there, and later when nobody taps.
+#[test]
+fn a_field_tapped_after_a_drag_opens_once_its_new_place_comes() {
+    for (answer, opens) in [(Some(40), true), (Some(600), false), (None, false)] {
+        let mut f = TextField::default();
+        f.notice_ios(&field(1, 12000, 16000), true, true, false);
+        f.finger_down((0.5, 0.1), VideoViewport::default(), TouchMode::MultiTouch);
+        f.finger_up(false);
+        assert!(!f.is_focused(), "a drag");
+        if let Some(after) = answer {
+            tap(&mut f, (0.5, 0.65));
+            assert!(!f.is_focused(), "the field is elsewhere, as far as known");
+            f.ios.tap.as_mut().unwrap().0 -= Duration::from_millis(after);
+        }
+        let mut moved = field(2, 41000, 45000);
+        moved.kind = NoticeKind::Update;
+        f.notice_ios(&moved, true, true, false);
+        assert_eq!(f.is_focused(), opens, "{answer:?} ms after the tap");
+        // Whatever came before, a tap at the place the PC told last opens it.
+        tap(&mut f, (0.5, 0.65));
+        assert!(f.is_focused());
+    }
+}
+
+/// An editor taller than the room above the keyboard, dragged a little: the tap already hits the
+/// place known before, and the new place the PC tells for it must not lose the tapped line.
+#[test]
+fn a_tap_in_a_tall_editor_that_moved_keeps_its_line() {
+    let caret = |top, kind, late| {
+        let mut f = TextField::default();
+        f.notice_ios(&field(1, 6000, 60000), true, true, false);
+        tap(&mut f, (0.5, 0.8));
+        f.started = f.focused;
+        if late {
+            f.ios.caret.as_mut().unwrap().1 -= ASKED;
+        }
+        let mut moved = field(2, top, 62000);
+        moved.kind = kind;
+        f.notice_ios(&moved, true, true, false);
+        f.pan_target(200.0).unwrap().caret
+    };
+    assert_eq!(caret(8000, NoticeKind::Update, false), Some(0.8));
+    assert_eq!(caret(56000, NoticeKind::Update, false), None, "below it");
+    assert_eq!(caret(8000, NoticeKind::Raise, false), None, "another field");
+    assert_eq!(caret(8000, NoticeKind::Update, true), None, "moved later");
+}
+
+/// The search of the PC's console: a tap on its button moves the focus into a new field, which
+/// has to be under the finger to count as tapped.
+#[test]
+fn a_search_opens_the_keyboard_only_in_the_place_of_its_button() {
+    for (top, opens) in [(6000, true), (30000, false)] {
+        let mut f = TextField::default();
+        tap(&mut f, (0.3, 0.1));
+        f.notice_ios(&field(1, top, top + 2000), true, true, false);
+        assert_eq!(f.is_focused(), opens, "a field from {top}");
+    }
+}
+
 #[test]
 fn lower_retires_focus_and_stale_notices_cannot_restore_it() {
     let mut f = TextField::default();

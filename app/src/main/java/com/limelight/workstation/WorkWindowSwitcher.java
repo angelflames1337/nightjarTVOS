@@ -34,6 +34,7 @@ public final class WorkWindowSwitcher extends LinearLayout {
     public interface SelectionListener {
         default void onSelectApp(@NonNull WorkHostState.App app) { }
         default void onSelectDisplay(@NonNull WorkHostState.Display display) { }
+        default void onNextWindow() { }
     }
 
     private final WorkHostState state;
@@ -43,6 +44,13 @@ public final class WorkWindowSwitcher extends LinearLayout {
     @Nullable private Long selectedAppId;
     @Nullable private Long selectedDisplayId;
     private boolean open;
+    private int windowShown;
+    private int openWindows;
+    /** The running program that was tapped and didn't come to the front, and why. */
+    @Nullable private Long explained;
+    private boolean explainedOpen;
+    /** It was tapped elsewhere on the page, where nothing else answers. */
+    private boolean explainedElsewhere;
 
     public WorkWindowSwitcher(@NonNull Context context, @NonNull WorkHostState state) {
         super(context);
@@ -69,11 +77,62 @@ public final class WorkWindowSwitcher extends LinearLayout {
         selectionListener = listener;
     }
 
+    /** With several windows open, says which one is shown and offers the next. */
+    public void setWindows(int shown, int count) {
+        if (windowShown == shown && openWindows == count) return;
+        // An answer to a tap elsewhere is about the windows of that moment.
+        if (explainedElsewhere) explained = null;
+        windowShown = shown;
+        openWindows = count;
+        render();
+    }
+
+    /** Says of a running program that it has no window yet or is open already, while that is so. */
+    void explain(long appId, boolean open) {
+        explained = appId;
+        explainedOpen = open;
+        explainedElsewhere = false;
+        render();
+    }
+
+    /** The same for a tap outside this bar, which is hidden until somebody opens it. */
+    void answer(long appId, boolean open) {
+        explain(appId, open);
+        explainedElsewhere = true;
+        show();
+        post(() -> requestRectangleOnScreen(new Rect(0, 0, getWidth(), getHeight())));
+    }
+
+    private boolean explanationHolds() {
+        if (explained == null) return false;
+        for (WorkHostState.App app : state.apps()) {
+            if (app.appId != explained || !"running".equals(app.state)) continue;
+            // A single open window is the one on the screen.
+            return explainedOpen ? openWindows > 1 || explainedElsewhere : app.presentation == null;
+        }
+        return false;
+    }
+
     /** Rebuilds the strip from the current state without contacting the host. */
     public void render() {
         Context context = getContext();
         strip.removeAllViews();
         int surfaces = 0;
+
+        if (openWindows > 1) {
+            MaterialButton next = WorkStyle.segment(context, context.getString(
+                    R.string.ws_switcher_next_window, windowShown, openWindows));
+            next.setOnClickListener(v -> {
+                explained = null;
+                if (selectionListener != null) selectionListener.onNextWindow();
+                render();
+            });
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            params.setMarginEnd(WorkStyle.dp(context, 6));
+            strip.addView(next, params);
+            surfaces++;
+        }
 
         for (WorkHostState.App app : state.apps()) {
             MaterialButton button = WorkStyle.segment(context,
@@ -82,6 +141,7 @@ public final class WorkWindowSwitcher extends LinearLayout {
             button.setSelected(selectedAppId != null && selectedAppId == app.appId);
             final WorkHostState.App target = app;
             button.setOnClickListener(v -> {
+                explained = null;
                 selectedAppId = target.appId;
                 selectedDisplayId = null;
                 if (selectionListener != null) selectionListener.onSelectApp(target);
@@ -138,6 +198,11 @@ public final class WorkWindowSwitcher extends LinearLayout {
             strip.addView(displays, params);
             emptyView.setText(context.getString(R.string.ws_switcher_empty));
             emptyView.setVisibility(View.VISIBLE);
+        } else if (explanationHolds()) {
+            emptyView.setText(context.getString(!explainedOpen ? R.string.ws_switcher_no_window_yet
+                    : openWindows > 1 ? R.string.ws_switcher_already_open
+                    : R.string.ws_switcher_is_open, explained));
+            emptyView.setVisibility(View.VISIBLE);
         } else {
             emptyView.setVisibility(View.GONE);
         }
@@ -156,6 +221,7 @@ public final class WorkWindowSwitcher extends LinearLayout {
 
     public void hide() {
         open = false;
+        explained = null;
         super.setVisibility(View.GONE);
     }
 

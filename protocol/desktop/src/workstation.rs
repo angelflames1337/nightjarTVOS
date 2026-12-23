@@ -10,9 +10,11 @@ mod browser;
 mod clipboard_retry;
 pub mod dispatch;
 pub mod files;
+mod picture_note;
 pub mod present;
 pub mod projection;
 pub mod runtime;
+mod toolbar_gui;
 pub mod webauthn;
 pub mod windows;
 
@@ -48,9 +50,9 @@ use nightjar_desktop_ui::ui::work::toolbar::{
     WorkAgentAction, WorkAgentActionTarget, WorkAgentHud, WorkAgentOrigin,
 };
 use nightjar_desktop_ui::ui::work::{
-    AppLaunchState, HostWorkIntent, NO_WINDOW_OPEN, PeripheralClass, PresentationMode,
-    WebAuthnBannerAction, WorkAttachmentTag, WorkFileOffer, WorkFileOfferState, WorkIntent,
-    WorkRole, WorkSessionPhase, WorkToolbar, WorkToolbarState,
+    HostWorkIntent, NO_WINDOW_OPEN, PeripheralClass, PresentationMode, WebAuthnBannerAction,
+    WorkAttachmentTag, WorkFileOffer, WorkFileOfferState, WorkIntent, WorkRole, WorkSessionPhase,
+    WorkToolbar, WorkToolbarState,
 };
 use nightjar_policy::workstation::{
     LossReason,
@@ -78,9 +80,6 @@ use self::projection::{
 };
 use self::runtime::{DetachedWorkSession, WorkSessionRuntime};
 use self::windows::{NativeWindowId, SdlWindowBackend};
-
-/// WindowId bit separating approved app surface IDs from virtual display IDs.
-const APP_WINDOW_ID_BASE: u64 = 1u64 << 32;
 
 /// Maximum non-blocking framed TLS records drained per launcher tick so 5 ms
 /// audio blocks (200/s) and large `RWVD` keyframes drain cleanly in one tick.
@@ -529,7 +528,17 @@ pub struct WorkCoordinator {
     toolbar_dialog_identity: Option<AttachmentIdentity>,
     toolbar_window: Option<NativeWindowId>,
     toolbar_hovered: bool,
+    /// The mouse buttons that went down in a program and are still held. Over a single window they and
+    /// the way of the mouse stay the program's, also across the toolbar.
+    program_buttons: u32,
+    /// The same for the buttons that went down on the toolbar.
+    toolbar_buttons: u32,
+    /// The buttons whose last press was the toolbar's. The next presses of a double-click are too, although
+    /// the first may have closed the toolbar.
+    toolbar_pressed: u32,
     toolbar_state: WorkToolbarState,
+    /// What the page said last about a missing picture.
+    told_picture_note: Option<&'static str>,
     /// Latest local Nightjar Desktop MCP bridge HUD snapshot projected into `WorkToolbarState`
     /// while a Work session is active.
     local_agent_hud: Option<nightjar_core::http::native_api::mcp_ipc::AgentHudSnapshot>,
@@ -670,7 +679,11 @@ impl WorkCoordinator {
             toolbar_dialog_identity: None,
             toolbar_window: None,
             toolbar_hovered: false,
+            program_buttons: 0,
+            toolbar_buttons: 0,
+            toolbar_pressed: 0,
             toolbar_state: WorkToolbarState::default(),
+            told_picture_note: None,
             local_agent_hud: None,
             remote_agent_status: None,
             remote_agent_hud: None,
@@ -1573,19 +1586,30 @@ impl WorkCoordinator {
                     changed = true;
                 }
                 if let Some(work) = host.native.work.as_mut()
-                    && work.status_notice.as_deref() == Some(NO_WINDOW_OPEN)
+                    && work
+                        .status_notice
+                        .as_deref()
+                        .is_some_and(picture_note::is_note)
                 {
                     work.status_notice = None;
                     changed = true;
                 }
             }
-            self.toolbar_state.no_window = false;
+            self.toolbar_state.picture_note = None;
+            self.toolbar_state.typing_note = None;
+            self.told_picture_note = None;
             return changed;
         };
         let host_id = rt.host_id();
         let webauthn_bound = rt.has_webauthn_route();
-        let video_notice = rt.take_video_negotiation_notice();
-        let no_window = rt.no_window_open();
+        let window_notice = rt.take_window_notice();
+        let picture_note = rt
+            .no_picture()
+            .map(picture_note::words)
+            .or(rt.no_window_open().then_some(NO_WINDOW_OPEN));
+        let old_layout_goes_on = rt.old_layout_goes_on(Instant::now());
+        let windows_go_on = rt.windows_go_on(Instant::now());
+        let lost_input = rt.lost_input(Instant::now());
         let transfers = rt.file_transfer_snapshots();
         let offers: Vec<WorkFileOffer> = rt
             .media_clipboard()
@@ -1625,23 +1649,35 @@ impl WorkCoordinator {
                 work.readiness.webauthn_channel_bound = webauthn_bound;
                 changed = true;
             }
-            // B1: Surface explicit terminal video negotiation failure to user.
-            if let Some(notice) = video_notice {
+            if let Some(notice) = window_notice {
                 work.status_notice = Some(notice.to_owned());
                 launcher.toast(notice);
                 changed = true;
+            } else if windows_go_on
+                && work.status_notice.as_deref() == Some(picture_note::WINDOW_KEEPS_FAILING)
+            {
+                work.status_notice = None;
+                changed = true;
             }
-            if no_window != self.toolbar_state.no_window {
+            if picture_note != std::mem::replace(&mut self.told_picture_note, picture_note) {
                 // The page says it too, for a Work session that has no window here yet.
-                if no_window {
-                    work.status_notice = Some(NO_WINDOW_OPEN.to_owned());
-                } else if work.status_notice.as_deref() == Some(NO_WINDOW_OPEN) {
+                if let Some(note) = picture_note {
+                    work.status_notice = Some(note.to_owned());
+                    if note != NO_WINDOW_OPEN {
+                        launcher.toast(note);
+                    }
+                } else if work
+                    .status_notice
+                    .as_deref()
+                    .is_some_and(picture_note::is_note)
+                {
                     work.status_notice = None;
                 }
                 changed = true;
             }
             let mut next_toolbar_state = WorkToolbarState::from(&*work);
-            next_toolbar_state.no_window = no_window;
+            next_toolbar_state.picture_note = picture_note.filter(|_| !old_layout_goes_on);
+            next_toolbar_state.typing_note = lost_input.map(picture_note::lost_input);
             next_toolbar_state.agent_hud = self.effective_agent_hud();
             next_toolbar_state.agent_feedback = self
                 .remote_agent_feedback
@@ -4227,7 +4263,9 @@ impl WorkCoordinator {
                 }) {
                     // Resume only from the post-disconnect status. The host refuses
                     // Resume while another controller or viewer keeps it active.
+                    // Nobody comes back by itself after somebody locked the PC.
                     let can_resume = status_is_newer
+                        && status.disconnected.is_none()
                         && status.revision > reset.revision
                         && status.phase
                             == nightjar_core::http::native_api::workstation::WorkPhase::Detached
@@ -4549,7 +4587,7 @@ impl WorkCoordinator {
                 } else if let Some(entry) = self.hosts.get_mut(&host_id) {
                     entry.last_video_display_layout = Some(next_layout);
                 }
-                self.reconcile_work_surfaces(host_id, hosts);
+                self.name_work_windows(host_id, hosts);
             }
             WorkstationEvent::Displays(Err(err)) => {
                 if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut()) {
@@ -4594,7 +4632,7 @@ impl WorkCoordinator {
                     // B1: Renegotiate authenticated host video tracks when running apps change!
                     rt.request_video_renegotiation();
                 }
-                self.reconcile_work_surfaces(host_id, hosts);
+                self.name_work_windows(host_id, hosts);
             }
             WorkstationEvent::Apps(Err(err)) => {
                 if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut()) {
@@ -5066,6 +5104,7 @@ impl WorkCoordinator {
             return;
         };
         let record = host.connect_record();
+        let pc_name = host.display_name().to_owned();
         let window_end = self
             .hosts
             .get(&host_id)
@@ -5097,6 +5136,7 @@ impl WorkCoordinator {
                 if let Some(entry) = self.hosts.get(&host_id) {
                     rt.set_capabilities(entry.extras.capabilities);
                 }
+                rt.windows_mut().name_pc(&pc_name);
                 let role = projection::map_role(ticket.role);
                 let can_control = role == WorkRole::Control;
                 let initial_presentation = projection::presentation_mode_from_scope(&ticket.scope);
@@ -5759,13 +5799,13 @@ impl WorkCoordinator {
             }
             self.toolbar_hovered = false;
             self.toolbar_window = Some(handle);
+            self.program_buttons = 0;
+            self.toolbar_buttons = 0;
+            if let Some(gui) = self.toolbar_gui.as_ref() {
+                let _ = self.toolbar.make_room(&gui.ctx);
+            }
         }
-        let gui = self.toolbar_gui.get_or_insert_with(|| {
-            let mut g = crate::gui::Gui::new();
-            g.set_over_video(false);
-            g.set_ignore_synthetic_pen_mouse(true);
-            g
-        });
+        let gui = self.toolbar_gui.get_or_insert_with(toolbar_gui::new);
         // B2: If an open confirmation dialog does not belong to the live attachment identity,
         // close it and discard any buffered GUI input BEFORE drawing!
         if self.toolbar.has_open_dialog()
@@ -5791,6 +5831,7 @@ impl WorkCoordinator {
                     let was_open = toolbar.has_open_dialog();
                     let open_identity = toolbar_dialog_identity.clone();
                     let mut emitted = Vec::new();
+                    toolbar_gui::follow_launcher(&gui.ctx, state);
                     let output = gui.run(window, renderer, |ui| {
                         emitted = toolbar.show(ui.ctx(), state);
                     });
@@ -5829,6 +5870,34 @@ impl WorkCoordinator {
     /// H3: Emergency `Ctrl+Alt+Shift+R` (`ReleaseInput`) is intercepted BEFORE
     /// toolbar/GUI modal dispatch so no open dialog or text box can ever swallow it.
     pub fn handle_sdl_event(&mut self, event: &SDL_Event) -> bool {
+        let consumed = self.route_sdl_event(event);
+        self.raise_held_key(event);
+        consumed
+    }
+
+    /// A key comes up although nobody took its event for that window: SDL names the one it went down
+    /// in, which may just have closed, and a dialog here keeps the event to itself. A Ctrl that
+    /// stayed held would go down on the PC again with the next letter.
+    fn raise_held_key(&mut self, event: &SDL_Event) {
+        let Some(rt) = self.runtime.as_mut() else {
+            return;
+        };
+        // SAFETY: every event has its type, and one with this type is a key event.
+        let key = unsafe {
+            if SDL_EventType(event.r#type) != SDL_EVENT_KEY_UP {
+                return;
+            }
+            event.key
+        };
+        self.pending_panic_modifiers
+            .retain(|&(scancode, _)| scancode != key.scancode);
+        if rt.media_input().holds(key.scancode, key.r#mod) {
+            let sink = &mut self.video_sink;
+            let _ = rt.handle_sdl_key(key.scancode, key.r#mod, false, false, sink);
+        }
+    }
+
+    fn route_sdl_event(&mut self, event: &SDL_Event) -> bool {
         // SAFETY: `SDL_Event` union's common `r#type` header is valid for every SDL event.
         let kind = SDL_EventType(unsafe { event.r#type });
         let Some(rt) = self.runtime.as_mut() else {
@@ -5924,6 +5993,7 @@ impl WorkCoordinator {
                 }
                 if is_release_input_chord(scancode, mods) {
                     self.toolbar.close_dialog();
+                    self.toolbar.offer_keys();
                     self.toolbar_dialog_identity = None;
                     self.pen_contact = None;
                     self.pending_panic_modifiers.clear();
@@ -6005,28 +6075,51 @@ impl WorkCoordinator {
                         self.overlay_dirty = true;
                     }
                 } else {
+                    let (button, again) = match kind {
+                        SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+                            // SAFETY: `event.button` is the active union member for mouse button events.
+                            let button = unsafe { event.button };
+                            let bit = 1u32.checked_shl(u32::from(button.button)).unwrap_or(0);
+                            (bit, button.down && button.clicks > 1)
+                        }
+                        _ => (0, false),
+                    };
+                    let one_window = self.toolbar.over_one_window();
+                    let programs = one_window && self.program_buttons != 0;
+                    let toolbars = one_window
+                        && (self.toolbar_buttons != 0
+                            || (again && self.toolbar_pressed & button != 0));
+                    if kind == SDL_EVENT_MOUSE_BUTTON_UP {
+                        self.program_buttons &= !button;
+                        self.toolbar_buttons &= !button;
+                    }
                     let wants_input = self.toolbar.has_open_dialog()
                         || match kind {
+                            SDL_EVENT_MOUSE_MOTION
+                            | SDL_EVENT_MOUSE_BUTTON_DOWN
+                            | SDL_EVENT_MOUSE_BUTTON_UP
+                            | SDL_EVENT_MOUSE_WHEEL
+                                if programs || toolbars =>
+                            {
+                                !programs
+                            }
                             SDL_EVENT_MOUSE_MOTION => {
                                 // SAFETY: `event.motion` is the active union member for `SDL_EVENT_MOUSE_MOTION`.
                                 let (x, y) = unsafe { (event.motion.x, event.motion.y) };
                                 let pos = gui.sdl_point_to_egui(x, y, scale);
-                                self.toolbar.hit_test_point(pos)
-                                    || gui.ctx.egui_wants_pointer_input()
+                                self.toolbar.takes_pointer(&gui.ctx, pos)
                             }
                             SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                                 // SAFETY: `event.button` is the active union member for mouse button events.
                                 let (x, y) = unsafe { (event.button.x, event.button.y) };
                                 let pos = gui.sdl_point_to_egui(x, y, scale);
-                                self.toolbar.hit_test_point(pos)
-                                    || gui.ctx.egui_wants_pointer_input()
+                                self.toolbar.takes_pointer(&gui.ctx, pos)
                             }
                             SDL_EVENT_MOUSE_WHEEL => {
                                 // SAFETY: `event.wheel` is the active union member for `SDL_EVENT_MOUSE_WHEEL`.
                                 let (x, y) = unsafe { (event.wheel.mouse_x, event.wheel.mouse_y) };
                                 let pos = gui.sdl_point_to_egui(x, y, scale);
-                                self.toolbar.hit_test_point(pos)
-                                    || gui.ctx.egui_wants_pointer_input()
+                                self.toolbar.takes_pointer(&gui.ctx, pos)
                             }
                             SDL_EVENT_KEY_DOWN
                             | SDL_EVENT_KEY_UP
@@ -6037,6 +6130,10 @@ impl WorkCoordinator {
                     if wants_input {
                         if kind == SDL_EVENT_MOUSE_MOTION {
                             self.toolbar_hovered = true;
+                        }
+                        if kind == SDL_EVENT_MOUSE_BUTTON_DOWN {
+                            self.toolbar_buttons |= button;
+                            self.toolbar_pressed |= button;
                         }
                         let _ = gui.handle(event, scale);
                         self.overlay_dirty = true;
@@ -6054,6 +6151,10 @@ impl WorkCoordinator {
                         {
                             return true;
                         }
+                    } else if kind == SDL_EVENT_MOUSE_BUTTON_DOWN {
+                        self.program_buttons |= button;
+                        self.toolbar_pressed &= !button;
+                        self.overlay_dirty |= self.toolbar.make_room(&gui.ctx);
                     } else if kind == SDL_EVENT_MOUSE_MOTION && self.toolbar_hovered {
                         // Pointer left the top-edge/toolbar into remote content: forward the
                         // motion so egui clears hover state and auto-hide fires cleanly.
@@ -6164,6 +6265,9 @@ impl WorkCoordinator {
                         }
                         SDL_EVENT_WINDOW_FOCUS_GAINED => {
                             rt.handle_window_focus(surface);
+                            if let Some(gui) = self.toolbar_gui.as_ref() {
+                                let _ = self.toolbar.make_room(&gui.ctx);
+                            }
                         }
                         SDL_EVENT_WINDOW_FOCUS_LOST => {
                             let focus_now = SDL_GetKeyboardFocus();
@@ -6176,6 +6280,8 @@ impl WorkCoordinator {
                                 })
                                 .flatten();
                             self.toolbar_hovered = false;
+                            self.program_buttons = 0;
+                            self.toolbar_buttons = 0;
                             self.pen_contact = None;
                             self.pending_panic_modifiers.clear();
                             if focus_loss_leaves_work(handle, current_focus) {
@@ -6398,6 +6504,11 @@ impl WorkCoordinator {
                     true
                 } else {
                     self.pen_contact = Some(PenContactTarget::RemoteSurface { window: handle });
+                    if self.toolbar_window == Some(handle)
+                        && let Some(gui) = self.toolbar_gui.as_ref()
+                    {
+                        self.overlay_dirty |= self.toolbar.make_room(&gui.ctx);
+                    }
                     false
                 }
             }
@@ -6473,39 +6584,9 @@ impl WorkCoordinator {
         true
     }
 
-    fn reconcile_work_surfaces(&mut self, host_id: u64, hosts: &Hosts) {
-        let has_video_tracks = self
-            .runtime
-            .as_ref()
-            .is_some_and(|r| r.host_id() == host_id && r.is_active() && r.has_host_video_tracks());
-        if has_video_tracks {
-            // B1: When host-authenticated `work_video` tracks are live, NEVER overwrite
-            // them with synthetic `APP_WINDOW_ID_BASE` windows and NEVER issue a duplicate
-            // display video renegotiation here (the `Displays` handler already owns display
-            // geometry comparison and single-shot renegotiation!). Refresh titles for surfaces
-            // with authenticated application identities only.
-            if let (Some(rt), Some(work)) = (
-                self.runtime.as_mut().filter(|r| r.host_id() == host_id),
-                hosts.get(host_id).and_then(|h| h.native.work.as_ref()),
-            ) {
-                let keys: Vec<_> = rt.windows().surface_keys();
-                for key in keys {
-                    if let Some(app_id) = rt.authenticated_app_for_surface(key)
-                        && let Some(app) = work.apps.iter().find(|a| a.app_id == app_id)
-                        && !app.name.is_empty()
-                    {
-                        rt.windows_mut()
-                            .set_surface_title(key, format!("Nightjar Work · {}", app.name));
-                    }
-                }
-            }
-            return;
-        }
-
-        // H1: Release renderer-owned toolbar GUI textures BEFORE reconciling surfaces that
-        // may destroy the toolbar's host SDL window/renderer.
-        self.release_toolbar_gui_renderer();
-
+    /// The PC's lists only name windows. Which ones exist is up to its answer to the video request:
+    /// a layout made up here would cancel a request that still waits for that answer.
+    fn name_work_windows(&mut self, host_id: u64, hosts: &Hosts) {
         let Some(rt) = self
             .runtime
             .as_mut()
@@ -6513,91 +6594,18 @@ impl WorkCoordinator {
         else {
             return;
         };
-        let Some(entry) = self.hosts.get(&host_id) else {
+        let Some(work) = hosts.get(host_id).and_then(|h| h.native.work.as_ref()) else {
             return;
         };
-        let mut surfaces = Vec::new();
-        let mut titles = Vec::new();
-        let generation = rt.stamp().generation.max(1);
-
-        if let Some(displays) = &entry.extras.displays {
-            for d in &displays.displays {
-                if d.id == 0 || d.width == 0 || d.height == 0 {
-                    continue;
-                }
-                let key = nightjar_policy::workstation::windows::SurfaceKey::new(
-                    nightjar_policy::workstation::windows::WindowId::new(d.id),
-                    nightjar_policy::workstation::windows::Incarnation::new(generation),
-                );
-                surfaces.push(nightjar_policy::workstation::windows::Surface {
-                    key,
-                    kind: nightjar_policy::workstation::windows::SurfaceKind::Monitor,
-                    parent: None,
-                    modal: false,
-                    bounds: nightjar_policy::workstation::windows::Rect {
-                        x: d.x,
-                        y: d.y,
-                        width: d.width,
-                        height: d.height,
-                    },
-                    scale_pct: d.scale_pct.clamp(50, 500),
-                });
+        for key in rt.windows().surface_keys() {
+            if let Some(app_id) = rt.authenticated_app_for_surface(key)
+                && let Some(app) = work.apps.iter().find(|a| a.app_id == app_id)
+                && !app.name.is_empty()
+            {
+                rt.windows_mut()
+                    .set_surface_title(key, format!("Nightjar Work · {}", app.name));
             }
         }
-
-        if let Some(work) = hosts.get(host_id).and_then(|h| h.native.work.as_ref()) {
-            let running_apps: Vec<_> = work
-                .apps
-                .iter()
-                .filter(|a| a.app_id != 0 && a.state == AppLaunchState::Running)
-                .collect();
-            for (idx, app) in running_apps.into_iter().enumerate() {
-                let win_id = APP_WINDOW_ID_BASE.saturating_add(app.app_id);
-                let key = nightjar_policy::workstation::windows::SurfaceKey::new(
-                    nightjar_policy::workstation::windows::WindowId::new(win_id),
-                    nightjar_policy::workstation::windows::Incarnation::new(generation),
-                );
-                let cascade = (idx as i32) * 48;
-                surfaces.push(nightjar_policy::workstation::windows::Surface {
-                    key,
-                    kind: nightjar_policy::workstation::windows::SurfaceKind::Application,
-                    parent: None,
-                    modal: false,
-                    bounds: nightjar_policy::workstation::windows::Rect {
-                        x: 96 + cascade,
-                        y: 72 + cascade,
-                        width: 1280,
-                        height: 800,
-                    },
-                    scale_pct: 100,
-                });
-                if !app.name.is_empty() {
-                    titles.push((key, format!("Nightjar Work · {}", app.name)));
-                }
-            }
-        }
-
-        // B1: Empty inventory MUST clear previous surfaces instead of leaving them intact!
-        let prev_rev = rt.controller().snapshot().map_or(0, |s| s.revision);
-        let disp_rev = entry.extras.displays.as_ref().map_or(0, |d| d.revision);
-        let apps_rev = entry.extras.apps.as_ref().map_or(0, |a| a.revision);
-        let revision = disp_rev.max(apps_rev).max(prev_rev.saturating_add(1));
-        let focused = rt
-            .controller()
-            .focused()
-            .filter(|k| surfaces.iter().any(|s| s.key == *k))
-            .or_else(|| surfaces.first().map(|s| s.key));
-        let snapshot = nightjar_policy::workstation::windows::SurfaceSnapshot {
-            stamp: rt.stamp(),
-            revision,
-            surfaces,
-            focused,
-        };
-        let _ = rt.reconcile_snapshot(snapshot, &mut self.video_sink);
-        for (key, title) in titles {
-            rt.windows_mut().set_surface_title(key, title);
-        }
-        let _ = self.video_sink.flush_to_windows(rt.windows_mut());
     }
 
     /// Cleanly shuts down any active Work session runtime, live sinks, and auxiliary

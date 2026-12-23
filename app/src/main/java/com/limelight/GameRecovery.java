@@ -42,7 +42,17 @@ final class GameRecovery {
 
     private static final String EXTRA_RECOVERY_ATTEMPTS = "RecoveryAttempts";
 
+    // This recovery chain began when the PC's host restarted for a Windows session switch: its
+    // starts may launch the stream's game again (Windows ended it with the old session), not
+    // only resume it. Carried by every attempt of the chain until one shows video.
+    static final String EXTRA_RECOVERY_RELAUNCH = "rubylight.recoveryRelaunch";
+
+    // The stream that just ended did so for a Windows session switch on the PC (noteTermination).
+    private boolean endedForSessionSwitch;
+
     private boolean reconnectResumesOnly;
+    /** This screen started the next one in its own task, see {@link #handOff}. */
+    boolean handedOffInPlace;
 
     private static final String EXTRA_RECOVERY_STARTED = "RecoveryStarted";
 
@@ -89,6 +99,8 @@ final class GameRecovery {
         again.removeExtra(Game.EXTRA_TRIP_RESUME_STARTED);
         // Only the press that asked for it joins: a recovery checks what it finds.
         again.removeExtra(EXTRA_JOIN_RUNNING);
+        // Only tryAutomaticRecovery hands it on: a return or an output change never starts a game.
+        again.removeExtra(EXTRA_RECOVERY_RELAUNCH);
         putSessionBitrate(again, false);
         if (game.conn != null) {
             again.putExtra(EXTRA_RECOVERY_PACKET_SIZE, game.conn.resumePacketSize())
@@ -237,7 +249,7 @@ final class GameRecovery {
                     if (stopping != null && stopping.isAlive()) {
                         // Never overlap the native global connection with a previous stop.
                         LimeLog.warning("The previous connection did not end within " + stopWait + " ms; not starting over it");
-                        if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+                        game.streamConnection.dismissConnecting();
                         showFailure(R.string.conn_error_title, game.getString(R.string.stream_stop_timeout), Actions.RETRY);
                         return;
                     }
@@ -257,17 +269,29 @@ final class GameRecovery {
      * new stream rather than handing this one a new intent.
      */
     void handOff(Intent next) {
+        if (game instanceof GameSplitSide && SplitScreen.isSide(next)) {
+            // A split screen side starts over where it is: a new activity would leave its half, and the other
+            // side would take the whole screen. Its stop has already ended (startReconnect waited for it).
+            ((GameSplitSide) game).remake(next);
+            return;
+        }
         boolean multiWindow = game.isInMultiWindowMode();
         boolean pictureInPicture = game.isInPictureInPictureMode();
-        boolean inPlace = handsOffInPlace(game.isTaskRoot(), multiWindow, pictureInPicture);
+        // The next screen shows the picture this one holds, so nothing may move between the two. Android slides from one
+        // task to another whatever the app asks for, and leaves out only an animation inside a task.
+        boolean held = RecoveryHold.goesWith(next);
+        boolean inPlace = handsOffInPlace(game.isTaskRoot(), multiWindow || held, pictureInPicture);
         Intent start = handOffIntent(next, game.getComponentName(), inPlace);
         if (inPlace) {
+            // Up to Android 10 this screen gets the start as a new intent too, before its task is cleared.
+            handedOffInPlace = true;
             game.startActivity(start);
             game.finishNow();
         } else {
             game.finishNow();
             game.startActivity(start);
         }
+        if (held) game.overridePendingTransition(0, 0);
     }
 
     /** Whether {@link #handOff} starts the next screen in this stream's own task before this one finishes. */
@@ -302,6 +326,8 @@ final class GameRecovery {
     }
 
     boolean isResumeOnlyStream() {
+        // After a Windows session switch the game is usually gone with the old session: start it again.
+        if (game.getIntent().getBooleanExtra(EXTRA_RECOVERY_RELAUNCH, false)) return false;
         return NightjarPolicyJni.recoveryIsResumeOnly(
                 game.getIntent().getIntExtra(EXTRA_RECOVERY_ATTEMPTS, 0),
                 isTripResume(),
@@ -422,7 +448,7 @@ final class GameRecovery {
         // After the user's own trip the resume skips the failure budget; after a failure it spends it.
         if (!queueAutomaticRecovery(retry, fromAutoSleep, retry.hasExtra(EXTRA_TRIP_BUDGET))) {
             game.displayedFailureDialog = true;
-            if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+            game.streamConnection.dismissConnecting();
             showReconnectDialog(R.string.conn_terminated_title, gaveUpText(gaveUpCause(lastFailureCause,
                     game.getString(R.string.stream_recovery_unreachable))));
         }
@@ -525,6 +551,169 @@ final class GameRecovery {
         return tryAutomaticRecovery(packedOff, false);
     }
 
+    /** The stream ended with {@code errorCode}: whether its recovery may start the game again (a Windows session switch). */
+    void noteTermination(int errorCode) {
+        endedForSessionSwitch = NightjarPolicyJni.recoveryRelaunchesAfter(errorCode);
+        if (endedForSessionSwitch) LimeLog.info("The PC's host restarts for a Windows session switch: the stream reconnects and starts its game again");
+    }
+
+    /**
+     * Whether the next recovery start may launch the game: this stream ended for a session switch, or it is an
+     * attempt of such a chain that has not shown video itself.
+     */
+    private boolean relaunchesNext() {
+        // This screen's own decoder: videoStarted() also reads the chain's mark that an earlier
+        // screen had video, which every attempt after the first carries.
+        MediaCodecDecoderRenderer renderer = game.decoderRenderer;
+        boolean ownVideo = renderer != null && renderer.hasReceivedVideo();
+        return endedForSessionSwitch
+                || (game.getIntent().getBooleanExtra(EXTRA_RECOVERY_RELAUNCH, false) && !ownVideo);
+    }
+
+    // The last picture of the stream that dropped, held for this reconnect; null while none is.
+    private RecoveryHold hold;
+    // Copies the video surface in place of PixelCopy (tests). Android 7 has no such class, so none is named here.
+    StreamScreenshot.PixelCopier holdCopier;
+    // What the hold wrote in the banner; the new stream may write its own there before its first picture.
+    private String holdNotice;
+    // The drop the running hold is for was a lost connection (the reconnect screen's word after it).
+    private boolean holdDropped;
+    // The route check's last word for the PC (silent, or no network), kept for the reconnect screen a hold hands over to.
+    private int routeWord;
+    private final Runnable holdExpired = this::holdExpired;
+    private final Runnable holdPoll = this::pollHeldFirstFrame;
+
+    /**
+     * A stream that showed video dropped: hold its last picture (RecoveryHold), copied from the video surface before
+     * the connection stops. Not without a picture to hold here: on Android 7, with the video on another display, or
+     * under the connecting screen a launch curtain keeps up, the reconnect screen comes at once.
+     */
+    private void beginHoldIfVideo() {
+        // An attempt that failed before its own first picture: still the drop this hold began with.
+        if (hold != null) return;
+        MediaCodecDecoderRenderer renderer = game.decoderRenderer;
+        android.view.Surface surface = game.videoSurface;
+        com.limelight.ui.StreamView view = game.streamView;
+        if (!StreamScreenshot.isSupported() || renderer == null || !renderer.hasReceivedVideo()
+                || game.externalPresentation != null || game.spinner != null
+                || surface == null || !surface.isValid()
+                || view == null || view.getWidth() <= 0 || view.getHeight() <= 0) return;
+        float scale = Math.min(1f, 1920f / Math.max(view.getWidth(), view.getHeight()));
+        RecoveryHold begun = new RecoveryHold();
+        hold = begun;
+        try {
+            android.graphics.Bitmap copy = android.graphics.Bitmap.createBitmap(
+                    Math.max(1, Math.round(view.getWidth() * scale)),
+                    Math.max(1, Math.round(view.getHeight() * scale)),
+                    android.graphics.Bitmap.Config.ARGB_8888);
+            StreamScreenshot.PixelCopier copier = holdCopier != null ? holdCopier : StreamScreenshot::requestPixelCopy;
+            copier.copy(surface, copy, result -> {
+                if (hold != begun) return;
+                if (result != android.view.PixelCopy.SUCCESS) {
+                    LimeLog.info("No last picture to hold: PixelCopy error " + result);
+                    holdExpired();
+                    return;
+                }
+                copy.setHasAlpha(false);
+                begun.picture = view.heldPicture(copy);
+                showHold();
+            }, game.bitrateHandler);
+        } catch (OutOfMemoryError | IllegalArgumentException | IllegalStateException e) {
+            LimeLog.warning("No last picture to hold: " + e);
+            hold = null;
+        }
+    }
+
+    /** From this screen's onCreate, first of all: the picture the stream screen before it handed on for this reconnect. */
+    void takeHold() {
+        hold = RecoveryHold.take(game.getIntent());
+    }
+
+    boolean holdsPicture() {
+        return hold != null;
+    }
+
+    /** While a hold runs: the held picture and the banner in place of the reconnect screen. */
+    void showHold() {
+        if (hold == null) return;
+        game.bitrateHandler.removeCallbacks(holdExpired);
+        if (hold.picture == null) {
+            // The copy is on its way, and until then the screen still shows the picture itself.
+            game.bitrateHandler.postDelayed(holdExpired, RecoveryHold.COPY_MS);
+            return;
+        }
+        if (game.externalPresentation != null) {
+            // This screen's video goes to a display that came in between.
+            holdExpired();
+            return;
+        }
+        game.bitrateHandler.postDelayed(holdExpired, hold.remainingMs());
+        if (game.streamView != null) game.streamView.holdPicture(hold.picture);
+        if (game.notificationOverlayView != null) {
+            boolean sessionSwitch = endedForSessionSwitch
+                    || game.getIntent().getBooleanExtra(EXTRA_RECOVERY_RELAUNCH, false);
+            holdNotice = game.getString(sessionSwitch
+                    ? R.string.stream_recovery_session_switch : R.string.stream_recovery_hold);
+            game.notificationOverlayView.setText(holdNotice);
+            game.requestedNotificationOverlayVisibility = android.view.View.VISIBLE;
+            // Picture-in-picture hides it, and shows it again on the way out.
+            if (!game.isHidingOverlays) game.notificationOverlayView.setVisibility(android.view.View.VISIBLE);
+        }
+        pollHeldFirstFrame();
+    }
+
+    /**
+     * The new stream's first picture on the screen ends the hold: looked for once a refresh, so the held one covers it
+     * for no longer than that. A stream that stopped gets no more pictures.
+     */
+    private void pollHeldFirstFrame() {
+        if (hold == null || game.streamView == null || game.displayedFailureDialog || game.isFinishing() || game.isDestroyed()) return;
+        MediaCodecDecoderRenderer renderer = game.decoderRenderer;
+        if (renderer != null && renderer.hasShownVideo()) {
+            endHold();
+            return;
+        }
+        game.streamView.removeCallbacks(holdPoll);
+        game.streamView.postOnAnimation(holdPoll);
+    }
+
+    /** The hold ran out with no stream back, or there is no picture: the reconnect screen, as without a hold. */
+    private void holdExpired() {
+        if (hold == null) return;
+        endHold();
+        if (game.isFinishing() || game.isDestroyed() || game.connected) return;
+        int word = routeWord != 0 ? routeWord : holdDropped ? R.string.lost_connection : R.string.conn_stage_finding;
+        game.spinner = game.streamConnection.showConnecting(game.getString(word), attemptText(false));
+        if (game.spinner != null) game.spinner.followsLostStream();
+    }
+
+    /**
+     * Back or the menu while a held picture stands where the stream was: the reconnect screen with its Cancel, now
+     * rather than after {@link RecoveryHold#HOLD_MS}. The reconnect goes on. False without a hold, and once the stream
+     * is back, where both do what they always do.
+     */
+    boolean endHoldEarly() {
+        if (hold == null || game.connected) return false;
+        holdExpired();
+        return true;
+    }
+
+    /** Ends the hold: the held picture and its banner go, but not a notice of the stream's own that took its place. */
+    void endHold() {
+        if (hold == null) return;
+        hold = null;
+        game.bitrateHandler.removeCallbacks(holdExpired);
+        if (game.streamView != null) {
+            game.streamView.removeCallbacks(holdPoll);
+            game.streamView.holdPicture(null);
+        }
+        if (game.notificationOverlayView != null
+                && game.notificationOverlayView.getText().toString().equals(holdNotice)) {
+            game.requestedNotificationOverlayVisibility = android.view.View.GONE;
+            game.notificationOverlayView.setVisibility(android.view.View.GONE);
+        }
+    }
+
     /** {@code immediate}: no delay before the attempt (it still spends one); a network came back. */
     boolean tryAutomaticRecovery(boolean packedOff, boolean immediate) {
         if (game.prefConfig == null || (!packedOff && !game.prefConfig.autoReconnect) || game.displayedFailureDialog ||
@@ -551,6 +740,7 @@ final class GameRecovery {
         putSessionBitrate(retry, true);
         // Only a drop after video marks the chain; a restart before it (packed chroma) carries what it had.
         if (videoStarted()) retry.putExtra(EXTRA_RECOVERY_VIDEO, true);
+        if (relaunchesNext()) retry.putExtra(EXTRA_RECOVERY_RELAUNCH, true);
         return queueAutomaticRecovery(retry, packedOff, false, immediate);
     }
 
@@ -706,12 +896,24 @@ final class GameRecovery {
 
         // Even the first queued recovery is a resume, before the next activity has its attempt extras.
         reconnectResumesOnly = true;
+        // A drop after video holds the last frame with a banner (RecoveryHold) before the
+        // reconnect screen; the capture has to come before the connection stops. Not after a
+        // network loss the stream already told of (`immediate`, the network came back): its
+        // reconnect screen says it waits for the network, and offers Cancel.
+        boolean holds = !tripResume && !immediate;
+        if (holds) beginHoldIfVideo();
         game.displayedFailureDialog = true;
         game.touchInput.setInputGrabState(false);
         game.streamConnection.stopConnection();
-        game.spinner = game.streamConnection.showConnecting(
-                game.getString(dropped ? R.string.lost_connection : R.string.conn_stage_finding), attemptText(tripResume));
-        if (game.spinner != null) game.spinner.followsLostStream();
+        if (holds && hold != null) {
+            holdDropped = dropped;
+            routeWord = 0;
+            showHold();
+        } else {
+            game.spinner = game.streamConnection.showConnecting(
+                    game.getString(dropped ? R.string.lost_connection : R.string.conn_stage_finding), attemptText(tripResume));
+            if (game.spinner != null) game.spinner.followsLostStream();
+        }
         retry.putExtra(Game.EXTRA_MICROPHONE_MUTED, game.getIntent().getBooleanExtra(Game.EXTRA_MICROPHONE_MUTED, false))
                 .putExtra(EXTRA_RECONNECT, true);
         pendingRecoveryIntent = retry;
@@ -738,7 +940,7 @@ final class GameRecovery {
                     boolean stopTimedOut = stopping != null && stopping.isAlive();
                     if (stopTimedOut || SystemClock.elapsedRealtime() - deadlineFrom >= windowMs) {
                         game.recoveryHandoffInProgress = false;
-                        if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+                        game.streamConnection.dismissConnecting();
                         if (stopTimedOut) {
                             showFailure(R.string.conn_terminated_title, game.getString(R.string.stream_stop_timeout), Actions.RETRY);
                         } else {
@@ -748,6 +950,9 @@ final class GameRecovery {
                         return;
                     }
                     game.recoveryHandoffInProgress = false;
+                    if (hold != null && hold.picture != null) {
+                        hold.handOver(retry.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION));
+                    }
                     handOff(retry);
                 });
             }, "Automatic stream recovery").start();
@@ -780,9 +985,9 @@ final class GameRecovery {
                 if (shown == word || shown == R.string.open_play_waiting_network) return;
                 shown = word;
                 game.runOnUiThread(() -> {
-                    if (!isCancelled() && game.recoveryHandoffInProgress && game.spinner != null) {
-                        game.spinner.setWord(game.getString(word));
-                    }
+                    if (isCancelled() || !game.recoveryHandoffInProgress) return;
+                    routeWord = word;
+                    if (game.spinner != null) game.spinner.setWord(game.getString(word));
                 });
             }
             @Override public boolean isCancelled() {
@@ -839,7 +1044,7 @@ final class GameRecovery {
                 || reason == R.string.continue_here_browser_stream || reason == R.string.stream_stop_timeout
                 || reason == R.string.startup_resume_failed || reason == R.string.startup_launch_failed
                 || reason == R.string.startup_session_owner || reason == R.string.startup_app_minimized
-                || reason == R.string.startup_quit_failed
+                || reason == R.string.startup_quit_failed || reason == R.string.startup_other_account
                 || reason == R.string.guest_denied || reason == R.string.guest_unanswered
                 || reason == R.string.guest_full || reason == R.string.guest_removed
                 || reason == R.string.guest_time_ended) return Actions.RETRY;
@@ -852,8 +1057,10 @@ final class GameRecovery {
 
     void showStartupFailure(String message, boolean decoderFailed, boolean exhausted) {
         int reason = game.conn == null ? 0 : game.conn.getStartupFailureMessage();
-        showFailure(exhausted ? R.string.conn_terminated_title : R.string.conn_error_title,
-                message, startupActions(reason, decoderFailed, exhausted));
+        // The PC did answer: nothing is wrong with the connection.
+        int title = reason == R.string.startup_other_account ? R.string.startup_other_account_title
+                : exhausted ? R.string.conn_terminated_title : R.string.conn_error_title;
+        showFailure(title, message, startupActions(reason, decoderFailed, exhausted));
     }
 
     /** A guest's place in the game ended: what happened, and Reconnect only where asking again can lead anywhere. */

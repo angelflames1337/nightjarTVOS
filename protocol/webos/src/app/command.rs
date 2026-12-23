@@ -20,6 +20,7 @@ use nightjar_desktop_ui::ui::{
     playing_elsewhere, settings_line,
 };
 use nightjar_policy::continue_here::joins_after_read;
+use nightjar_policy::game_info::names::is_no_game;
 use nightjar_policy::http::{AppControl, AppRole, StreamMove};
 use nightjar_policy::recovery::Backoff;
 
@@ -481,7 +482,9 @@ impl<'a> App<'a> {
                 if let (Some(uuid), Some(h)) = (uuid, self.model.get_mut(host))
                     && let Some(version) = h.begin_art(app, &version)
                 {
-                    self.hosts.load_cover(self.art_frame, &uuid, app, &version);
+                    let no_game = h.app_name(app).is_some_and(is_no_game);
+                    self.hosts
+                        .load_cover(self.art_frame, &uuid, app, &version, no_game);
                 }
             }
             Command::RequestHeroArt { host, app, version } => {
@@ -962,11 +965,13 @@ impl<'a> App<'a> {
         if input_only {
             options.for_input_only();
         }
-        let is_legacy_ndl = crate::ndl::media_path() == crate::ndl::MediaPath::Legacy;
-        let legacy_adjusted = is_legacy_ndl && options.limit_to_legacy_for(&settings);
+        let older_limit = crate::ndl::legacy()
+            .map(|ndl| crate::decoder_limit::older_path(ndl.reports_pictures()));
+        let legacy_adjusted =
+            older_limit.is_some_and(|limit| options.limit_to_legacy_for(&settings, limit));
         let saved_kbps = options.bitrate_kbps;
         if let Some(recovery) = &recovery {
-            options.bitrate_kbps = recovery.bitrate_kbps;
+            recovery.keep_bitrate(&mut options);
         }
         self.tip_due.temporary_bitrate = options.bitrate_kbps != saved_kbps;
         let recovering = recovery.is_some();
@@ -1061,7 +1066,13 @@ impl<'a> App<'a> {
         }
         // One toast shows at a time, so what the start has to say goes in one.
         let mut notices = Vec::new();
-        if legacy_adjusted {
+        let adjusted = legacy_adjusted.then(|| {
+            trf(
+                "This TV plays H.264 with stereo sound. This stream runs at {}×{} and {} fps.",
+                &[&width, &height, &fps],
+            )
+        });
+        if let Some(adjusted) = adjusted.as_deref() {
             logf!(
                 "legacy NDL v1 path: adjusted stream to {}x{}@{} H.264 stereo at {} kbps",
                 width,
@@ -1069,8 +1080,8 @@ impl<'a> App<'a> {
                 fps,
                 bitrate_kbps
             );
-            notices.push(tr("This TV plays H.264 up to 1080p at 60 fps with stereo sound, so this stream uses that."));
-        } else if !is_legacy_ndl
+            notices.push(adjusted);
+        } else if older_limit.is_none()
             && self.legacy_panel_limits
             && (settings.width == 0 || settings.height == 0 || settings.fps == 0)
         {
@@ -1104,6 +1115,16 @@ pub(super) struct Recovery {
     pub(super) backoff: Backoff,
     /// The bitrate the stream had, which the player may have changed in it.
     pub(super) bitrate_kbps: u32,
+    pub(super) bitrate_automatic: bool,
+}
+
+impl Recovery {
+    /// The stream comes back with the bitrate it had, and with who chose it: the limit of an older
+    /// TV ([`StreamOptions::limit_to_legacy`]) looks at both once more when it connects.
+    pub(super) fn keep_bitrate(&self, options: &mut StreamOptions) {
+        options.bitrate_kbps = self.bitrate_kbps;
+        options.bitrate_automatic = self.bitrate_automatic;
+    }
 }
 
 /// What the run's first failed save tells the player (title, text); `told` keeps later ones quiet.

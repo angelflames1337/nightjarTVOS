@@ -233,6 +233,8 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public MoonBridge.AudioConfiguration audioConfiguration;
     /** Preferred Android audio output route: auto, hdmi, speaker, bluetooth, or usb (nightjar#285). */
     public String audioOutputDevice = "auto";
+    /** The stream's sound plays as media instead of as a game, for LE Audio earbuds (nightjar#441). */
+    public boolean soundAsMedia;
     public int framePacing;
     /** Desktop pointer: the Mouse mode is {@link MouseModeChoice#DESKTOP}. */
     public boolean absoluteMouseMode;
@@ -458,6 +460,19 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
         return getDefaultBitrate(getResolutionText(width, height), Integer.toString(fps));
     }
 
+    /** The highest bitrate the chosen codec takes. */
+    int maxBitrateKbps() {
+        return com.limelight.nvstream.StreamConfiguration.maxBitrateKbps(videoFormat == FormatOption.FORCE_PYROWAVE);
+    }
+
+    /**
+     * The bitrate as a stream with the chosen codec starts at it. One chosen for PyroWave stays saved when the codec
+     * changes, but counts and shows as the most the other codec takes, as on the desktop (stream_types.rs, start_bitrate).
+     */
+    void limitBitrateToCodec() {
+        bitrate = Math.min(bitrate, maxBitrateKbps());
+    }
+
     static int framePacingValue(String str) {
         return PreferenceResolution.framePacingValue(str);
     }
@@ -509,6 +524,14 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     /** Writes Sharper colored text into {@code checkbox_yuv444}. */
     static void saveSharpColor(SharedPreferences.Editor editor, boolean automatic) {
         editor.putBoolean(YUV444_PREF_STRING, automatic);
+    }
+
+    /**
+     * Every stream of this process uses stream profile {@code id}, whatever its screen or network; null
+     * for the usual rules. For a split screen side, whose process streams that side alone.
+     */
+    public static void pinProfileForProcess(String id) {
+        PreferenceReader.pinnedProfile = id;
     }
 
     public static PreferenceConfiguration readPreferences(Context context, String hostUuid) {

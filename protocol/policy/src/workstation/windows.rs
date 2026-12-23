@@ -7,9 +7,12 @@
 //! shell, capability invention or fallback path: every decision is a value in,
 //! value out and the host remains the authority for grants and lifecycle.
 
+mod gap;
 mod input;
 mod layout;
+mod picture;
 mod video;
+pub use gap::{InputGap, LocalInput, LostInput};
 pub use input::{BoundSurface, DispatchError, InputBinding, InputBindingError};
 pub(super) use video::VideoState;
 pub use video::{VideoBinding, VideoReservation};
@@ -220,7 +223,7 @@ impl From<SurfaceError> for Error {
     }
 }
 
-/// Client viewport dimensions in logical points.
+/// The size of a client viewport in logical points, or of a frame or a window on the PC in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewSize {
     pub width: u32,
@@ -439,7 +442,7 @@ impl Surface {
             || !(MIN_SCALE_PCT..=MAX_SCALE_PCT).contains(&self.scale_pct)
     }
 
-    /// Fit the surface into a client view preserving aspect ratio; bars are black bars.
+    /// Fit the surface into a client view preserving aspect ratio ([`ViewSize::place`]).
     pub fn fit_in(&self, view: ViewSize) -> Result<ViewLayout, Error> {
         if view.width == 0 || view.height == 0 {
             return Err(Error::InvalidView);
@@ -447,19 +450,11 @@ impl Surface {
         if self.invalid_geometry() {
             return Err(Error::InvalidSnapshot(SurfaceError::InvalidGeometry));
         }
-        let vw = view.width as f32;
-        let vh = view.height as f32;
-        let sw = self.bounds.width as f32;
-        let sh = self.bounds.height as f32;
-        let scale = (vw / sw).min(vh / sh);
-        let content_width = sw * scale;
-        let content_height = sh * scale;
-        Ok(ViewLayout {
-            content_x: (vw - content_width) / 2.0,
-            content_y: (vh - content_height) / 2.0,
-            content_width,
-            content_height,
-        })
+        let size = ViewSize {
+            width: self.bounds.width,
+            height: self.bounds.height,
+        };
+        view.place(size).ok_or(Error::InvalidView)
     }
 
     /// Map a client view point to host surface-local coordinates, returning `Ok(None)` in bars.
@@ -1019,7 +1014,24 @@ impl WindowController {
         })
     }
 
-    /// Queue a key event for the modal-routed focus owner's presented surface.
+    /// Whether the focused surface has this key down on the PC, counting what is still queued.
+    pub fn holds_key(&self, code: u32) -> bool {
+        let Some(surface) = self.focused else {
+            return false;
+        };
+        let held = self.held.contains_key(&HeldInput::Key { surface, code });
+        self.queued.values().fold(held, |held, event| match *event {
+            QueuedEvent::Key {
+                surface: s,
+                code: c,
+                down,
+            } if s == surface && c == code => down,
+            _ => held,
+        })
+    }
+
+    /// Queue a key event for the modal-routed focus owner's presented surface. A key that went down
+    /// while the surface had no input can't come up on the PC, which ends the input over it.
     pub fn queue_key(&mut self, code: u32, down: bool) -> Result<InputId, Error> {
         self.ensure_owner()?;
         if self.snapshot.is_none() {
@@ -1027,6 +1039,9 @@ impl WindowController {
         }
         let surface = self.focused.ok_or(Error::NotPresented)?;
         self.require_surface_presented(surface)?;
+        if !down && !self.holds_key(code) {
+            return Err(Error::InvalidAction);
+        }
         self.queue_event(QueuedEvent::Key {
             surface,
             code,
@@ -1174,7 +1189,7 @@ mod tests {
     use super::*;
     use crate::workstation::{AttachRequest, AttachmentResult, PresentationId, Role};
 
-    fn key(window: u64, incarnation: u64) -> SurfaceKey {
+    pub(super) fn key(window: u64, incarnation: u64) -> SurfaceKey {
         SurfaceKey::new(WindowId::new(window), Incarnation::new(incarnation))
     }
 
@@ -1197,7 +1212,7 @@ mod tests {
         }
     }
 
-    fn attached(role: Role, generation: u64) -> (WindowController, AttachRequest) {
+    pub(super) fn attached(role: Role, generation: u64) -> (WindowController, AttachRequest) {
         let mut controller = WindowController::new();
         controller.negotiate(WorkOffer::Compatible);
         let scope = Scope {
@@ -1219,7 +1234,11 @@ mod tests {
         }
     }
 
-    fn surface(key: SurfaceKey, kind: SurfaceKind, parent: Option<SurfaceKey>) -> Surface {
+    pub(super) fn surface(
+        key: SurfaceKey,
+        kind: SurfaceKind,
+        parent: Option<SurfaceKey>,
+    ) -> Surface {
         Surface {
             key,
             kind,
@@ -1235,7 +1254,7 @@ mod tests {
         }
     }
 
-    fn snapshot(
+    pub(super) fn snapshot(
         request: AttachRequest,
         generation: u64,
         revision: u64,
@@ -1250,7 +1269,7 @@ mod tests {
         }
     }
 
-    fn frame(
+    pub(super) fn frame(
         request: AttachRequest,
         generation: u64,
         surface: SurfaceKey,
@@ -1312,6 +1331,35 @@ mod tests {
         controller.connection_lost();
         assert!(fresh.check(controller.session()).is_err());
         assert!(speakers.check(controller.session()).is_err());
+    }
+
+    /// Its press was dropped while the window had no input, and the PC ends the input over such a
+    /// release.
+    #[test]
+    fn a_key_that_is_not_down_on_the_pc_cannot_come_up_there() {
+        let (mut controller, request) = attached(Role::Control, 10);
+        let (_, app) = two_surfaces();
+        controller
+            .apply_snapshot(snapshot(request, 10, 1, vec![app], Some(app.key)))
+            .unwrap();
+        controller
+            .accept_surface_frame(frame(request, 10, app.key, 1))
+            .unwrap();
+        assert_eq!(controller.queue_key(4, false), Err(Error::InvalidAction));
+
+        // A press counts from the moment it is queued, and so does its release.
+        let press = controller.queue_key(4, true).unwrap();
+        let release = controller.queue_key(4, false).unwrap();
+        assert_eq!(controller.queue_key(4, false), Err(Error::InvalidAction));
+        for id in [press, release] {
+            controller.dispatch(id).unwrap();
+        }
+        let press = controller.queue_key(4, true).unwrap();
+        controller.dispatch(press).unwrap();
+        assert!(controller.holds_key(4) && !controller.holds_key(5));
+        // The PC let go of everything.
+        controller.emergency_release();
+        assert_eq!(controller.queue_key(4, false), Err(Error::InvalidAction));
     }
 
     #[test]

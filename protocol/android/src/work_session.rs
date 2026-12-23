@@ -24,7 +24,7 @@ use nightjar_core::http::native_api::workstation::{
 use nightjar_core::http::{
     ClientIdentity, Evidence, HostCapabilities, HostClient, pem_decode_certificate,
 };
-use nightjar_core::video::{BufferType, Frame as EncodedFrame, FrameType};
+use nightjar_core::video::FrameType;
 use nightjar_core::work_audio::{
     Block as AudioBlock, Direction as AudioDirection, PLAYBACK_EXPIRY,
 };
@@ -44,8 +44,10 @@ use nightjar_core::work_files::{
 use nightjar_core::work_input::{
     PEN_BUTTON_MASK, PEN_FLAG_MASK, PEN_MAX_PRESSURE, PEN_MAX_TILT, PenSample,
 };
+use nightjar_core::work_picture::{NoPicture, PictureWatch};
 use nightjar_core::work_video::{
-    LayoutRenewal, Negotiation as VideoNegotiation, Pending as VideoPending, Video as WorkVideo,
+    Error as VideoError, Front, LayoutRenewal, Negotiation as VideoNegotiation,
+    Pending as VideoPending, Video as WorkVideo,
 };
 use nightjar_core::work_webauthn::{
     CancelReason as WebAuthnCancelReason, MAX_WEBAUTHN_PAYLOAD, Record as WebAuthnRecord,
@@ -66,6 +68,10 @@ use crate::hosts::base64_encode;
 use crate::native_api;
 use crate::slab::{MutexSlab, lock};
 use crate::workspaces::WorkspaceRegistration;
+
+mod typing;
+use typing::Typing;
+pub use typing::TypingNote;
 
 static SESSIONS: MutexSlab<WorkSessionState> = MutexSlab::new();
 
@@ -117,6 +123,8 @@ struct QueuedVideoFrame {
     codec: u8,
     width: u32,
     height: u32,
+    /// The window's own size on the PC, width first. In another shape it has bars in the frame.
+    window_size: (u32, u32),
     timestamp_us: u64,
     idr: bool,
     revision: u64,
@@ -466,10 +474,19 @@ struct WorkSessionState {
     layout_wanted: bool,
     /// When to ask for it, and whether any window is left.
     layout_renewal: LayoutRenewal,
+    /// The window whose pictures go to the decoder. Full desktop shows all it gets.
+    front: Front,
+    /// The host stopped the window in front.
+    front_ended: bool,
     /// Whether the layout to ask for while no window is open is workspace video.
     wanted_workspace: bool,
     /// A window keeps failing and the player doesn't know yet.
     window_failing: bool,
+    /// Says why no picture shows.
+    picture: PictureWatch,
+    typing: Typing,
+    /// Goes to Java with the next poll.
+    log: Vec<LogLine>,
     file_transfers: BTreeMap<u64, ManagedFile>,
     file_preparations: BTreeMap<u64, FilePreparation>,
     cancelled_file_preparations: VecDeque<u64>,
@@ -502,6 +519,7 @@ impl WorkSessionState {
         self.keyframe_requested = false;
         self.layout_wanted = false;
         self.layout_renewal = LayoutRenewal::default();
+        self.picture = PictureWatch::default();
     }
 
     fn clear_video_queue(&mut self) {
@@ -711,9 +729,18 @@ impl WorkSessionState {
                 request_keyframe: false,
             });
         }
+        if !self.video_workspace && !self.front.shows(key) {
+            // There is one decoder, and a picture of another window would restart it. When this
+            // window comes to the front, a new layout starts it with a full picture.
+            return Ok(VideoFeedProjection {
+                queued: false,
+                request_keyframe: false,
+            });
+        }
         let mut request_keyframe = received.request_keyframe;
         let mut queued = false;
         if let Some(picture) = received.picture {
+            self.picture.arrived(Instant::now());
             let revision = picture.revision();
             let surface_key = picture.surface();
             let surface = SurfaceKeyDto::from(surface_key);
@@ -725,7 +752,9 @@ impl WorkSessionState {
                     let Some(codec) = codec_id(track.format) else {
                         return false;
                     };
-                    let bytes = encode_access_unit(track.format, frame);
+                    // The whole picture as the encoder wrote it. Its buffers follow the packets, so
+                    // one can begin in the middle of a slice and nothing belongs between them.
+                    let bytes = frame.data().to_vec();
                     if bytes.is_empty() || bytes.len() > MAX_SINGLE_VIDEO_FRAME_BYTES {
                         return false;
                     }
@@ -734,6 +763,7 @@ impl WorkSessionState {
                         codec,
                         width: track.video_width,
                         height: track.video_height,
+                        window_size: (track.width, track.height),
                         timestamp_us: frame.presentation_time_us,
                         idr: frame.frame_type == FrameType::Idr,
                         revision,
@@ -770,10 +800,27 @@ impl WorkSessionState {
         let controller = lock(&self.controller);
         self.window_failing |= self.layout_renewal.window_ended(window, &controller, now);
         self.layout_wanted = true;
+        self.front_ended |= self.video_workspace || self.front.shows(window);
+        self.front.ended(window);
+        drop(controller);
+        self.picture_ended(window, now);
     }
 
     fn poll_projection(&mut self, event: &str, service: Option<String>) -> PollProjection {
-        let phase = phase_str(lock(&self.controller).session().phase()).to_owned();
+        let now = Instant::now();
+        // While Work is paused nobody polls.
+        if let Some(why) = self.picture.overdue(now, true) {
+            self.log_picture(true, why.line());
+        }
+        let controller = lock(&self.controller);
+        let phase = phase_str(controller.session().phase()).to_owned();
+        let old_layout_goes_on =
+            self.picture.old_one_goes_on(now) && !self.layout_renewal.none_left(&controller);
+        drop(controller);
+        let (input_held_back, typing_note) = self.settle_typing(now);
+        let one_of_several = self.video.is_some() && !self.video_workspace;
+        let (window_shown, windows) =
+            (self.front.position().filter(|_| one_of_several)).unwrap_or_default();
         PollProjection {
             event: event.to_owned(),
             service,
@@ -782,9 +829,22 @@ impl WorkSessionState {
             request_keyframe: std::mem::take(&mut self.keyframe_requested),
             window_failing: std::mem::take(&mut self.window_failing),
             no_window: self.layout_renewal.no_window(),
+            no_picture: self.picture.why().filter(|_| !old_layout_goes_on),
+            log: std::mem::take(&mut self.log),
+            windows,
+            window_shown,
             video_workspace: self.video.is_some() && self.video_workspace,
             negotiation_pending: channel_negotiation_pending(self),
+            input_held_back,
+            typing_note,
         }
+    }
+
+    fn log_picture(&mut self, warning: bool, line: &str) {
+        self.log.push(LogLine {
+            warning,
+            line: format!("Work: {line}"),
+        });
     }
 
     fn dispatch_input_id(&mut self, id: InputId) -> Result<(), String> {
@@ -1019,6 +1079,13 @@ pub struct ReleaseProjection {
     pub held_input_count: usize,
 }
 
+/// A line about Work for the app's own log, the one in the report that a person can share.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLine {
+    pub warning: bool,
+    pub line: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollProjection {
     pub event: String,
@@ -1033,10 +1100,26 @@ pub struct PollProjection {
     /// Work goes on without a window. The next one that opens shows by itself.
     #[serde(default)]
     pub no_window: bool,
+    /// Why no picture shows, or why the last one stands still, unless Work only has no window.
+    #[serde(default)]
+    pub no_picture: Option<NoPicture>,
+    /// Each line once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<LogLine>,
+    /// How many windows are open, and which of them is shown, counted from 1. 0 without one.
+    #[serde(default)]
+    pub windows: usize,
+    #[serde(default)]
+    pub window_shown: usize,
     #[serde(default)]
     pub video_workspace: bool,
     #[serde(default)]
     pub negotiation_pending: bool,
+    /// The PC refused or ended the window's input, and now isn't the time to ask for it again.
+    #[serde(default)]
+    pub input_held_back: bool,
+    #[serde(default)]
+    pub typing_note: Option<TypingNote>,
 }
 
 /// Metadata for one encoded access unit drained into an Android decoder buffer.
@@ -1174,6 +1257,12 @@ enum ChannelOp {
     },
     StopVideo,
     RequestKeyframe,
+    /// Show the next open window instead of the one on the screen.
+    NextWindow,
+    /// A window opened that isn't in the layout yet.
+    FindWindow,
+    /// The person tapped the window in use or came back to it.
+    ChooseWindow,
     #[serde(rename = "begin_webauthn")]
     BeginWebAuthn,
     #[serde(rename = "stop_webauthn")]
@@ -1408,8 +1497,13 @@ pub fn open_session_with_binding(
         keyframe_requested: false,
         layout_wanted: false,
         layout_renewal: LayoutRenewal::default(),
+        front: Front::default(),
+        front_ended: false,
         wanted_workspace: false,
         window_failing: false,
+        picture: PictureWatch::default(),
+        typing: Typing::default(),
+        log: Vec::new(),
         file_transfers: BTreeMap::new(),
         file_preparations: BTreeMap::new(),
         cancelled_file_preparations: VecDeque::new(),
@@ -1571,32 +1665,15 @@ pub fn focus_surface(
         .ok_or_else(|| "unknown or closed Work session handle".to_owned())?
 }
 
-/// Queues and dispatches a HID keyboard event through `WindowController` and
-/// the live `work_input` TLS route when bound.
+/// Sends a HID keyboard event over the live `work_input` TLS route, or keeps it until there is one.
 pub fn send_key(handle: i64, code: u32, down: bool) -> Result<bool, String> {
     SESSIONS
-        .with(handle, |state| {
-            let id = {
-                let mut controller = lock(&state.controller);
-                if state.video.is_some()
-                    && !controller
-                        .focused()
-                        .is_some_and(|key| state.presented_surfaces.contains_key(&key))
-                {
-                    return Err("focused surface has not confirmed a rendered frame".to_owned());
-                }
-                controller
-                    .queue_key(code, down)
-                    .map_err(|err| format!("key input refused: {err:?}"))?
-            };
-            state.dispatch_input_id(id)?;
-            Ok(true)
-        })
+        .with(handle, |state| state.send_key(code, down).map(|()| true))
         .ok_or_else(|| "unknown or closed Work session handle".to_owned())?
 }
 
-/// Queues and dispatches a pointer, touch, or stylus event targeting a surface
-/// through `WindowController` and the live `work_input` TLS route when bound.
+/// Sends a pointer, touch, or stylus event targeting a surface over the live `work_input` TLS
+/// route, or keeps it until there is one.
 pub fn send_pointer(handle: i64, input: PointerInput) -> Result<bool, String> {
     let surface = SurfaceKey::new(
         WindowId::new(input.window_id),
@@ -1608,17 +1685,9 @@ pub fn send_pointer(handle: i64, input: PointerInput) -> Result<bool, String> {
     };
     SESSIONS
         .with(handle, |state| {
-            if state.video.is_some() && !state.presented_surfaces.contains_key(&surface) {
-                return Err("target surface has not confirmed a rendered frame".to_owned());
-            }
-            let id = {
-                let mut controller = lock(&state.controller);
-                controller
-                    .queue_pointer(surface, view, input.x, input.y, input.action)
-                    .map_err(|err| format!("pointer input refused: {err:?}"))?
-            };
-            state.dispatch_input_id(id)?;
-            Ok(true)
+            state
+                .send_pointer(surface, view, (input.x, input.y), input.action)
+                .map(|()| true)
         })
         .ok_or_else(|| "unknown or closed Work session handle".to_owned())?
 }
@@ -1630,6 +1699,7 @@ pub fn send_pointer(handle: i64, input: PointerInput) -> Result<bool, String> {
 pub fn release_input(handle: i64) -> Result<ReleaseProjection, String> {
     SESSIONS
         .with(handle, |state| {
+            state.leave_typing(Instant::now());
             let (released_count, held_input_count) = {
                 let mut controller = lock(&state.controller);
                 let release = controller.emergency_release();
@@ -2090,13 +2160,7 @@ fn begin_video_locked(state: &mut WorkSessionState, workspace: bool) -> Result<(
         return Err("Work channel negotiation is already in progress".to_owned());
     }
     // Host listener refuses RWBN kind 5/6 while Service::Input is bound.
-    if let Some(input_route) = state.routes.input.take()
-        && let Some(channels) = state.channels.as_mut()
-    {
-        let mut controller = lock(&state.controller);
-        let _ = controller.emergency_release();
-        let _ = channels.stop(&mut controller, &input_route);
-    }
+    state.stop_input();
     state.video_revision = state.video_revision.saturating_add(1).max(1);
     let revision = state.video_revision;
     let window_end = state.capabilities.window_end;
@@ -2152,6 +2216,7 @@ fn begin_video_locked(state: &mut WorkSessionState, workspace: bool) -> Result<(
     drop(controller);
     state.keyframe_requested = false;
     state.layout_wanted = false;
+    state.front_ended = false;
     if !used_workspace {
         state.video_workspace = false;
     }
@@ -2215,10 +2280,10 @@ fn finish_pending_video_reply(
     };
     let accepted = {
         let Some(channels) = state.channels.as_mut() else {
-            return refuse_video(state, pending.wanted_workspace);
+            return refuse_video(state, pending.wanted_workspace, VideoError::Unavailable);
         };
         let Ok(tls) = channels.transport().binding() else {
-            return refuse_video(state, pending.wanted_workspace);
+            return refuse_video(state, pending.wanted_workspace, VideoError::Unavailable);
         };
         let mut controller = lock(&state.controller);
         pending.negotiation.accept(&mut controller, tls, reply)
@@ -2233,7 +2298,19 @@ fn finish_pending_video_reply(
             state.clear_video_presentation();
             // It starts with a keyframe: what the old one still asked for would only restart it.
             state.keyframe_requested = false;
-            state.window_failing |= state.layout_renewal.accepted();
+            state.window_failing |= state
+                .layout_renewal
+                .accepted(&lock(&state.controller), Instant::now());
+            // A decoder that fails asks again and again. The report that a person can share has room
+            // for few lines, so another yes before the first picture is no news there.
+            let waiting = state.picture.is_due();
+            if state.picture.agreed(Instant::now()) && !waiting {
+                state.log_picture(false, "the PC agreed to show it");
+            }
+            state
+                .front
+                .accepted(&lock(&state.controller), Instant::now());
+            state.windows_listed();
             if let Some(channels) = state.channels.as_mut() {
                 let mut controller = lock(&state.controller);
                 let _ = channels.sync(&mut controller);
@@ -2241,28 +2318,45 @@ fn finish_pending_video_reply(
             sync_local_routes_with_channels(state);
             ("video_bound", Some("video".to_owned()))
         }
-        Err(_) => {
+        Err(error) => {
             if pending.fallback_to_standard && begin_video_locked(state, false).is_ok() {
                 if let Some(standard) = state.pending_video_reply.as_mut() {
                     standard.wanted_workspace = pending.wanted_workspace;
                 }
                 return ("video_retrying", Some("video".to_owned()));
             }
-            refuse_video(state, pending.wanted_workspace)
+            refuse_video(state, pending.wanted_workspace, error)
         }
     }
 }
 
-/// The host refused a layout. The connection stays, with its sound, clipboard and files.
-/// A host before 8.1 closes it itself, which the next read shows.
+/// The host refused a layout, or its answer is no use here. The connection stays, with its sound,
+/// clipboard and files. A host before 8.1 closes it itself, which the next read shows.
 fn refuse_video(
     state: &mut WorkSessionState,
     wanted_workspace: bool,
+    error: VideoError,
 ) -> (&'static str, Option<String>) {
     let no_window = {
         let controller = lock(&state.controller);
         state.layout_renewal.refused(&controller, Instant::now())
     };
+    let why = if error == VideoError::Denied {
+        NoPicture::Refused
+    } else {
+        NoPicture::UselessAnswer
+    };
+    // The PC always has a desktop. Only app windows can all be closed.
+    if why == NoPicture::Refused && no_window && state.scope_raw != "desktop" {
+        state.picture.no_window();
+    } else if state.picture.failed(why) {
+        let line = format!(
+            "{} (request {}, {error:?})",
+            why.line(),
+            state.video_revision
+        );
+        state.log_picture(true, &line);
+    }
     // A standalone snapshot can already have superseded the old binding.
     let shows_windows = state
         .video
@@ -2279,6 +2373,8 @@ fn refuse_video(
         state.wanted_workspace = wanted_workspace;
         return ("video_waiting", Some("video".to_owned()));
     }
+    // Nobody asks again.
+    state.picture.no_window();
     state.video = None;
     state.video_workspace = false;
     ("refused", Some("video".to_owned()))
@@ -2299,6 +2395,20 @@ fn maybe_send_keyframe_request(state: &mut WorkSessionState) -> bool {
 /// asking for the next one.
 fn maybe_renew_layout(state: &mut WorkSessionState, now: Instant) {
     let no_window = state.layout_renewal.no_window();
+    // A layout releases input. Only the end of the window in front may interrupt somebody who
+    // holds a key or a finger down.
+    let held = !lock(&state.controller).held_inputs().is_empty();
+    if held && !no_window && !state.front_ended {
+        return;
+    }
+    let another_window = state.video.is_some()
+        && !state.video_workspace
+        && !negotiation_busy(state)
+        && state.front.ask(now);
+    if another_window {
+        let _ = begin_video_locked(state, false);
+        return;
+    }
     if !state.layout_wanted || !(no_window || state.video.is_some()) || negotiation_busy(state) {
         return;
     }
@@ -2715,6 +2825,7 @@ fn retire_transport_for_resume(state: &mut WorkSessionState) {
 
 fn pause_for_resume(state: &mut WorkSessionState, deliberate: bool) -> PollProjection {
     retire_transport_for_resume(state);
+    state.leave_typing(Instant::now());
     {
         let mut controller = lock(&state.controller);
         if deliberate {
@@ -2766,8 +2877,14 @@ fn pause_for_resume(state: &mut WorkSessionState, deliberate: bool) -> PollProje
         request_keyframe: false,
         window_failing: false,
         no_window: false,
+        no_picture: None,
+        log: std::mem::take(&mut state.log),
+        windows: 0,
+        window_shown: 0,
         video_workspace: false,
         negotiation_pending: false,
+        input_held_back: false,
+        typing_note: None,
     }
 }
 
@@ -2974,7 +3091,13 @@ pub fn poll_session(handle: i64) -> Result<PollProjection, String> {
                             match svc {
                                 Service::Playback => state.audio_playback_enabled = true,
                                 Service::Microphone => state.audio_mic_enabled = true,
-                                Service::Clipboard | Service::Input => {}
+                                Service::Clipboard => {}
+                                Service::Input => {
+                                    if !state.input_arrived(Instant::now()) {
+                                        let service = Some(service_str(svc).to_owned());
+                                        return Ok(state.poll_projection("stopped", service));
+                                    }
+                                }
                                 Service::WebAuthn => {
                                     let route = state.routes.webauthn.clone();
                                     if let (Some(channels), Some(route)) =
@@ -2993,6 +3116,8 @@ pub fn poll_session(handle: i64) -> Result<PollProjection, String> {
                         }
                         ChannelEvent::Stopped(route) => {
                             let svc = route.service();
+                            // An answer that came too late has a route that never was in use.
+                            let used = state.routes.input.as_ref() == Some(&route);
                             state.routes.clear_matching(&route);
                             match svc {
                                 Service::Playback => {
@@ -3011,6 +3136,9 @@ pub fn poll_session(handle: i64) -> Result<PollProjection, String> {
                                 }
                                 Service::Input => {
                                     let _ = lock(&state.controller).emergency_release();
+                                    if used {
+                                        state.input_ended(Instant::now());
+                                    }
                                 }
                                 Service::WebAuthn => {
                                     state.abort_web_authn_local(WebAuthnCancelReason::Disconnected);
@@ -3034,7 +3162,7 @@ pub fn poll_session(handle: i64) -> Result<PollProjection, String> {
                                     state.incoming_clipboard_image = None;
                                     state.incoming_clipboard_files.clear();
                                 }
-                                Service::Input => {}
+                                Service::Input => state.input_refused(Instant::now()),
                                 Service::WebAuthn => {
                                     state.abort_web_authn_local(WebAuthnCancelReason::Disconnected);
                                 }
@@ -3273,6 +3401,12 @@ pub fn control_channel(handle: i64, op_json: &str) -> Result<SessionSnapshotDto,
                         return Err("presented surface is not in the current snapshot".to_owned());
                     }
                     state.presented_surfaces.insert(key, revision);
+                    state.picture_shown(key);
+                    if let Some(took) = state.picture.shown(Instant::now()) {
+                        let line =
+                            format!("first picture {} ms after the PC's yes", took.as_millis());
+                        state.log_picture(false, &line);
+                    }
                 }
                 ChannelOp::VideoSurfaceBlanked {
                     window,
@@ -3292,13 +3426,8 @@ pub fn control_channel(handle: i64, op_json: &str) -> Result<SessionSnapshotDto,
                             SurfaceKey::new(WindowId::new(window), Incarnation::new(incarnation));
                         lock(&state.controller).focused() == Some(key)
                     };
-                    if stop_input
-                        && let Some(input_route) = state.routes.input.take()
-                        && let Some(channels) = state.channels.as_mut()
-                    {
-                        let mut controller = lock(&state.controller);
-                        let _ = controller.emergency_release();
-                        let _ = channels.stop(&mut controller, &input_route);
+                    if stop_input {
+                        state.stop_input();
                     }
                 }
                 ChannelOp::StopVideo => {
@@ -3318,6 +3447,9 @@ pub fn control_channel(handle: i64, op_json: &str) -> Result<SessionSnapshotDto,
                     state.keyframe_requested = true;
                     let _ = maybe_send_keyframe_request(state);
                 }
+                ChannelOp::NextWindow => state.front.choose_next(Instant::now()),
+                ChannelOp::FindWindow => state.front.find_new(),
+                ChannelOp::ChooseWindow => state.choose_window(Instant::now()),
                 ChannelOp::BeginWebAuthn => {
                     let channels = state
                         .channels
@@ -3448,37 +3580,6 @@ fn parse_rwvd(bytes: &[u8], generation: u64) -> Option<(u64, u64, &[u8])> {
         return None;
     }
     Some((window, incarnation, payload))
-}
-
-/// Turns one authenticated Work video frame into a self-contained access unit:
-/// Annex-B parameter sets (VPS, SPS, PPS) followed by the picture data for
-/// H.264/HEVC, or the raw OBU stream for AV1.
-fn encode_access_unit(format: u32, frame: &EncodedFrame) -> Vec<u8> {
-    const START_CODE: [u8; 4] = [0, 0, 0, 1];
-    let av1 = codec_id(format) == Some(3);
-    let mut out = Vec::new();
-    if !av1 {
-        for kind in [BufferType::Vps, BufferType::Sps, BufferType::Pps] {
-            for (buffer_kind, data) in frame.buffer_slices() {
-                if buffer_kind == kind && !data.is_empty() {
-                    out.extend_from_slice(&START_CODE);
-                    out.extend_from_slice(data);
-                }
-            }
-        }
-    }
-    for (buffer_kind, data) in frame.buffer_slices() {
-        if buffer_kind != BufferType::PicData || data.is_empty() {
-            continue;
-        }
-        if av1 || data.starts_with(&START_CODE) || data.starts_with(&[0, 0, 1]) {
-            out.extend_from_slice(data);
-        } else {
-            out.extend_from_slice(&START_CODE);
-            out.extend_from_slice(data);
-        }
-    }
-    out
 }
 
 /// Initiates authenticated `RWBN` kind `5` / `6` Work video negotiation on the live transport.
@@ -4073,6 +4174,9 @@ pub fn send_pen(
             if !state.tablet_granted {
                 return Err("Tablet peripheral grant is required for pen input".to_owned());
             }
+            if state.keep_pen(target, &sample) {
+                return Ok(true);
+            }
             {
                 let controller = lock(&state.controller);
                 if controller.focused() != Some(target) {
@@ -4104,6 +4208,7 @@ pub fn send_pen(
 pub fn release_pen(handle: i64) -> Result<bool, String> {
     SESSIONS
         .with(handle, |state| {
+            state.pen_left();
             let Some(route) = state.routes.input.clone() else {
                 return Ok(false);
             };
@@ -5668,7 +5773,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_nativeWorkSes
     return_jstring(&env, &reply)
 }
 
-const VIDEO_META_LEN: usize = 10;
+const VIDEO_META_LEN: usize = 12;
 const VIDEO_DRAIN_ERROR: jint = -1;
 const VIDEO_DRAIN_EMPTY: jint = 0;
 const VIDEO_DRAIN_OK: jint = 1;
@@ -5686,6 +5791,8 @@ fn video_meta_array(frame: &QueuedVideoFrame) -> [i64; VIDEO_META_LEN] {
         frame.revision as i64,
         i64::from(frame.frame_number),
         frame.bytes.len() as i64,
+        i64::from(frame.window_size.0),
+        i64::from(frame.window_size.1),
     ]
 }
 
@@ -6481,7 +6588,7 @@ mod tests {
         .clone()
     }
 
-    struct LoopbackFixture {
+    pub(super) struct LoopbackFixture {
         server_id: ClientIdentity,
         client_id: ClientIdentity,
         port: u16,
@@ -6525,7 +6632,7 @@ mod tests {
             }
         }
 
-        fn spawn_scripted(
+        pub(super) fn spawn_scripted(
             token: &str,
             generation: u64,
             script: impl FnOnce(ServerTransport) + Send + 'static,
@@ -6550,7 +6657,7 @@ mod tests {
             }
         }
 
-        fn open_params(
+        pub(super) fn open_params(
             &self,
             token: &str,
             generation: u64,
@@ -6574,7 +6681,7 @@ mod tests {
             }
         }
 
-        fn stop(mut self) {
+        pub(super) fn stop(mut self) {
             if let Some(close_tx) = self.close_tx.take() {
                 let _ = close_tx.send(());
             }
@@ -6584,7 +6691,10 @@ mod tests {
         }
     }
 
-    fn default_test_track(window: u64, incarnation: u64) -> nightjar_core::work_video::Track {
+    pub(super) fn default_test_track(
+        window: u64,
+        incarnation: u64,
+    ) -> nightjar_core::work_video::Track {
         nightjar_core::work_video::Track {
             window,
             incarnation,
@@ -6709,6 +6819,27 @@ mod tests {
         assert!(parse_rwvd(b"RWFT000000000000000000000000000000", 41).is_none());
     }
 
+    /// Java reads these numbers by their place (`JniWorkSessionBridge.VIDEO_META_*`).
+    #[test]
+    fn a_picture_brings_its_frames_and_its_windows_size_along() {
+        let meta = video_meta_array(&QueuedVideoFrame {
+            surface: SurfaceKeyDto {
+                window: 7,
+                incarnation: 2,
+            },
+            codec: 1,
+            width: 1280,
+            height: 720,
+            window_size: (624, 441),
+            timestamp_us: 16_666,
+            idr: true,
+            revision: 9,
+            frame_number: 4,
+            bytes: vec![1; 8],
+        });
+        assert_eq!(meta, [7, 2, 1, 1280, 720, 16_666, 1, 9, 4, 8, 624, 441]);
+    }
+
     /// A burst after a network hiccup brings more pictures than the queue holds between two
     /// drains. The decoder must never get a delta whose reference was dropped.
     #[test]
@@ -6721,6 +6852,7 @@ mod tests {
             codec: 1,
             width: 1280,
             height: 720,
+            window_size: (1280, 720),
             timestamp_us: u64::from(number) * 16_666,
             idr,
             revision: u64::from(number),
@@ -6828,6 +6960,7 @@ mod tests {
                             codec: 1,
                             width: 1280,
                             height: 720,
+                            window_size: (1280, 720),
                             timestamp_us: 33_000 + i as u64 * 16_666,
                             idr: i == 0,
                             revision: 10 + i as u64,
@@ -7362,23 +7495,37 @@ mod tests {
             })
         );
 
-        // Forward key down and touch/stylus pointer down on the focused application surface.
+        // What is pressed before the PC takes input only waits.
         assert!(send_key(opened.handle, 0x04, true).unwrap());
-        assert!(
-            send_pointer(
-                opened.handle,
-                PointerInput {
-                    window_id: 100,
-                    incarnation: 1,
-                    view_width: 1280,
-                    view_height: 720,
-                    x: 320.0,
-                    y: 240.0,
-                    action: PointerAction::Down(1),
-                },
-            )
-            .unwrap()
-        );
+        let tap = PointerInput {
+            window_id: 100,
+            incarnation: 1,
+            view_width: 1280,
+            view_height: 720,
+            x: 320.0,
+            y: 240.0,
+            action: PointerAction::Down(1),
+        };
+        assert!(send_pointer(opened.handle, tap).unwrap());
+        let waiting = surface_snapshot(opened.handle).unwrap();
+        assert_eq!(waiting.held_input_count, 0);
+        SESSIONS
+            .with(opened.handle, |state| {
+                let mut controller = lock(&state.controller);
+                let app = SurfaceKey::new(WindowId::new(100), Incarnation::new(1));
+                let view = ViewSize {
+                    width: 1280,
+                    height: 720,
+                };
+                let press = PointerAction::Down(1);
+                for queued in [
+                    controller.queue_key(0x04, true),
+                    controller.queue_pointer(app, view, 320.0, 240.0, press),
+                ] {
+                    controller.dispatch(queued.unwrap()).unwrap();
+                }
+            })
+            .unwrap();
         let before_release = surface_snapshot(opened.handle).unwrap();
         assert_eq!(before_release.held_input_count, 2);
 
@@ -8003,7 +8150,7 @@ mod tests {
         fixture.stop();
     }
 
-    fn build_encrypted_rwvd_idr(
+    pub(super) fn build_encrypted_rwvd_idr(
         generation: u64,
         window: u64,
         incarnation: u64,
@@ -8026,15 +8173,37 @@ mod tests {
         )
     }
 
+    /// A picture that fits into one packet.
     fn build_encrypted_rwvd(
         generation: u64,
         window: u64,
         incarnation: u64,
         key: &[u8; 16],
         frame_num: u32,
+        seq: u16,
+        picture: (u8, &[u8]),
+    ) -> Vec<u8> {
+        let mut records = build_encrypted_rwvds(
+            generation,
+            (window, incarnation),
+            key,
+            frame_num,
+            seq,
+            picture,
+        );
+        assert_eq!(records.len(), 1);
+        records.remove(0)
+    }
+
+    /// The records of one picture, as many as it needs.
+    fn build_encrypted_rwvds(
+        generation: u64,
+        (window, incarnation): (u64, u64),
+        key: &[u8; 16],
+        frame_num: u32,
         seq_start: u16,
         (frame_type, payload): (u8, &[u8]),
-    ) -> Vec<u8> {
+    ) -> Vec<Vec<u8>> {
         const PACKET_SIZE: usize = 1392;
         const SLICE: usize = PACKET_SIZE - 16;
         let mut data = vec![1, 0, 0, frame_type];
@@ -8048,34 +8217,40 @@ mod tests {
         data.extend_from_slice(&[0, 0]);
         data.extend_from_slice(payload);
 
-        let mut pkt = vec![0u8; PACKET_SIZE + 16];
-        pkt[0] = 0x90;
-        pkt[2..4].copy_from_slice(&seq_start.to_be_bytes());
-        pkt[4..8].copy_from_slice(&(frame_num * 1500).to_be_bytes());
-        // The stream packet index, which counts on with the sequence.
-        pkt[16..20].copy_from_slice(&(u32::from(seq_start) << 8).to_le_bytes());
-        pkt[20..24].copy_from_slice(&frame_num.to_le_bytes());
-        pkt[24] = 1 | 4 | 2; // single packet frame (start + end)
-        pkt[26] = 0x10;
-        let info: u32 = 1 << 22; // shard 0 of 1, 0% FEC
-        pkt[28..32].copy_from_slice(&info.to_le_bytes());
-        pkt[32..32 + data.len()].copy_from_slice(&data);
-
-        let mut iv = [0u8; 12];
-        iv[..8].copy_from_slice(&u64::from(seq_start).to_le_bytes());
+        let shards = data.chunks(SLICE).len();
         let gcm = nightjar_core::crypto::Gcm::new(key);
-        let tag = gcm.seal_in_place(&iv, &mut pkt).unwrap();
-        let mut datagram = Vec::with_capacity(32 + 12 + 4 + 16 + pkt.len());
-        datagram.extend_from_slice(b"RWVD");
-        datagram.extend_from_slice(&[1, 0, 0, 0]);
-        datagram.extend_from_slice(&generation.to_le_bytes());
-        datagram.extend_from_slice(&window.to_le_bytes());
-        datagram.extend_from_slice(&incarnation.to_le_bytes());
-        datagram.extend_from_slice(&iv);
-        datagram.extend_from_slice(&frame_num.to_le_bytes());
-        datagram.extend_from_slice(&tag);
-        datagram.extend_from_slice(&pkt);
-        datagram
+        let record = |(shard, part): (usize, &[u8])| {
+            let seq = seq_start + shard as u16;
+            let mut pkt = vec![0u8; PACKET_SIZE + 16];
+            pkt[0] = 0x90;
+            pkt[2..4].copy_from_slice(&seq.to_be_bytes());
+            pkt[4..8].copy_from_slice(&(frame_num * 1500).to_be_bytes());
+            // The stream packet index, which counts on with the sequence.
+            pkt[16..20].copy_from_slice(&(u32::from(seq) << 8).to_le_bytes());
+            pkt[20..24].copy_from_slice(&frame_num.to_le_bytes());
+            // Picture data, and the picture's first and last packet.
+            pkt[24] = 1 | (u8::from(shard == 0) << 2) | (u8::from(shard + 1 == shards) << 1);
+            pkt[26] = 0x10;
+            let info = (shards << 22 | shard << 12) as u32; // 0% FEC
+            pkt[28..32].copy_from_slice(&info.to_le_bytes());
+            pkt[32..32 + part.len()].copy_from_slice(part);
+
+            let mut iv = [0u8; 12];
+            iv[..8].copy_from_slice(&u64::from(seq).to_le_bytes());
+            let tag = gcm.seal_in_place(&iv, &mut pkt).unwrap();
+            let mut datagram = Vec::with_capacity(32 + 12 + 4 + 16 + pkt.len());
+            datagram.extend_from_slice(b"RWVD");
+            datagram.extend_from_slice(&[1, 0, 0, 0]);
+            datagram.extend_from_slice(&generation.to_le_bytes());
+            datagram.extend_from_slice(&window.to_le_bytes());
+            datagram.extend_from_slice(&incarnation.to_le_bytes());
+            datagram.extend_from_slice(&iv);
+            datagram.extend_from_slice(&frame_num.to_le_bytes());
+            datagram.extend_from_slice(&tag);
+            datagram.extend_from_slice(&pkt);
+            datagram
+        };
+        data.chunks(SLICE).enumerate().map(record).collect()
     }
 
     #[test]
@@ -8371,7 +8546,8 @@ mod tests {
             .expect("drained idr");
         assert_eq!(drained.revision, meta.revision);
 
-        // B1: BeginInput and send_key MUST be refused until renderer confirms frame presentation!
+        // B1: BeginInput MUST be refused until renderer confirms frame presentation, and a key waits
+        // for it: the PC gets this one below, after the input.
         let begin_input_cmd = serde_json::json!({
             "op": "begin_input",
             "window": window_id,
@@ -8379,9 +8555,9 @@ mod tests {
         })
         .to_string();
         assert!(control_channel(opened.handle, &begin_input_cmd).is_err());
-        assert!(send_key(opened.handle, 0x04, true).is_err());
+        assert!(send_key(opened.handle, 0x04, true).unwrap());
 
-        // Confirm rendered presentation receipt -> BeginInput and send_key succeed!
+        // Confirm rendered presentation receipt -> BeginInput succeeds!
         let confirm_cmd = serde_json::json!({
             "op": "confirm_video_presented",
             "window": window_id,
@@ -8396,7 +8572,6 @@ mod tests {
         control_channel(opened.handle, &begin_input_cmd).expect("begin input after render");
         let bound_in = poll_until(opened.handle, "bound");
         assert_eq!(bound_in.service.as_deref(), Some("input"));
-        assert!(send_key(opened.handle, 0x04, true).unwrap());
 
         // 3. Negotiate playback audio + clipboard with file read/write.
         control_channel(
@@ -8728,6 +8903,111 @@ mod tests {
         fixture2.stop();
     }
 
+    /// Most pictures need more than one packet. The decoder has to get exactly what the PC's
+    /// encoder wrote: a byte more in the middle of a slice damages the picture and all after it.
+    #[test]
+    fn a_picture_of_many_packets_reaches_the_decoder_unchanged() {
+        // One unit behind its start code. Its data never looks like another start code.
+        let unit = |header: &[u8], len: usize| {
+            let mut unit = [&[0, 0, 0, 1], header].concat();
+            unit.extend((unit.len()..len).map(|i| (i * 7 % 251 + 1) as u8));
+            unit
+        };
+        // The second slice's start code lies across the seam: the third packet begins with 0 0 1.
+        let seam = 1368 + 1376;
+        let two = |header: &[u8]| [unit(header, seam - 1), unit(header, 2500)].concat();
+        let h264 = [
+            [unit(&[0x67], 9), unit(&[0x68], 8), unit(&[0x65], 9000)].concat(),
+            two(&[0x41]),
+            unit(&[0x41], 40),
+        ];
+        let hevc = [
+            [
+                unit(&[0x40, 1], 12),
+                unit(&[0x42, 1], 20),
+                unit(&[0x44, 1], 9),
+                unit(&[0x26, 1], 9000),
+            ]
+            .concat(),
+            two(&[0x02, 1]),
+            unit(&[0x02, 1], 40),
+        ];
+        // AV1 has no start codes. Here one packet begins with those bytes by chance.
+        let av1 = [
+            unit(&[0x0a], 9000)[4..].to_vec(),
+            two(&[0x32])[4..].to_vec(),
+            unit(&[0x32], 40)[4..].to_vec(),
+        ];
+        pictures_reach_the_decoder("android_work_video_large_h264", 57, 0x0001, h264);
+        pictures_reach_the_decoder("android_work_video_large_hevc", 58, 0x0100, hevc);
+        pictures_reach_the_decoder("android_work_video_large_av1", 59, 0x1000, av1);
+    }
+
+    /// The first picture is a keyframe.
+    fn pictures_reach_the_decoder(
+        token: &str,
+        generation: u64,
+        format: u32,
+        pictures: [Vec<u8>; 3],
+    ) {
+        let window = ((1u64 << 63) + 17, (1u64 << 63) + 6);
+        let track = nightjar_core::work_video::Track {
+            format,
+            ..default_test_track(window.0, window.1)
+        };
+        let (tok, sent) = (token.to_owned(), pictures.clone());
+        let fixture = LoopbackFixture::spawn_scripted(token, generation, move |mut transport| {
+            let raw = transport.receive().expect("rwbn video");
+            assert_eq!((&raw[..4], raw[5]), (&b"RWBN"[..], 5));
+            let streams = transport
+                .respond(|srv, raw, send| -> Result<_, WorkChannelError> {
+                    let verified = srv.receive(&tok, generation, raw)?;
+                    let (streams, reply) = verified.video([0x63; 16], &[track], &[], None)?;
+                    if !send(&reply) {
+                        return Err(WorkChannelError::Unavailable);
+                    }
+                    Ok(streams)
+                })
+                .expect("video bind");
+            let mut seq = 1;
+            for (number, bytes) in (1..).zip(&sent) {
+                let picture = (if number == 1 { 2 } else { 1 }, &bytes[..]);
+                let key = &*streams[0].key;
+                let records = build_encrypted_rwvds(generation, window, key, number, seq, picture);
+                for record in &records {
+                    transport.send(record).unwrap();
+                }
+                seq += records.len() as u16;
+            }
+            while transport.receive().is_ok() {}
+        });
+        let opened =
+            open_session(fixture.open_params(token, generation, Role::Control, false)).unwrap();
+        begin_video(opened.handle, false).expect("begin video");
+        poll_until(opened.handle, "video_bound");
+
+        for (number, bytes) in (1..).zip(&pictures) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let meta = loop {
+                if let Some(meta) = peek_video_frame(opened.handle).unwrap() {
+                    break meta;
+                }
+                assert!(Instant::now() < deadline, "{token}: {number} is missing");
+                assert!(!poll_session(opened.handle).unwrap().request_keyframe);
+            };
+            assert_eq!((meta.frame_number, meta.idr), (number, number == 1));
+            let mut got = vec![0; meta.length];
+            drain_video_frame(opened.handle, &mut got).unwrap();
+            // Zeros can fill up the last packet. A decoder skips them.
+            assert!(got.len() >= bytes.len(), "{token}: {number} is short");
+            let (picture, filling) = got.split_at(bytes.len());
+            assert!(picture == bytes, "{token}: {number} changed");
+            assert!(filling.iter().all(|&byte| byte == 0));
+        }
+        close_session(opened.handle, CloseReason::Disconnect).unwrap();
+        fixture.stop();
+    }
+
     /// Java drains nothing while it reads a round of events or opens a codec. The pictures of
     /// that time wait; a queue that overflows all the same restarts the video once, not twice.
     #[test]
@@ -8831,6 +9111,134 @@ mod tests {
         assert_eq!((meta.incarnation, meta.idr), (incarnation + 1, true));
         assert!(!poll_session(opened.handle).unwrap().negotiation_pending);
 
+        close_session(opened.handle, CloseReason::Disconnect).unwrap();
+        fixture.stop();
+    }
+
+    /// Two programs change all the time. Android has one decoder, which would restart with every
+    /// picture of the other one. The player goes to the next window twice, and then the one in
+    /// front ends.
+    #[test]
+    fn only_the_window_in_front_reaches_the_decoder() {
+        let token = "android_work_video_front";
+        let generation = 56u64;
+        let (first, second) = ((1u64 << 63) + 16, (1u64 << 63) + 17);
+        let incarnation = (1u64 << 63) + 8;
+        let tok = token.to_owned();
+        let layouts = [
+            vec![first, second],
+            vec![first, second],
+            vec![first, second],
+            vec![first],
+        ];
+        let rounds = layouts.len() as u8;
+
+        let fixture = LoopbackFixture::spawn_scripted(token, generation, move |mut transport| {
+            for (round, windows) in layouts.into_iter().enumerate() {
+                let raw = transport.receive().expect("rwbn video");
+                assert_eq!((&raw[..4], raw[5]), (&b"RWBN"[..], 5));
+                let tracks: Vec<_> = windows
+                    .iter()
+                    .map(|window| default_test_track(*window, incarnation + round as u64))
+                    .collect();
+                let streams = transport
+                    .respond(|srv, raw, send| -> Result<_, WorkChannelError> {
+                        let verified = srv.receive(&tok, generation, raw)?;
+                        let nonce = [0x91 + round as u8; 16];
+                        let (streams, reply) = verified.video(nonce, &tracks, &[], None)?;
+                        if !send(&reply) {
+                            return Err(WorkChannelError::Unavailable);
+                        }
+                        Ok(streams)
+                    })
+                    .expect("video bind");
+                for number in 1..=20u32 {
+                    for (track, stream) in tracks.iter().zip(&streams) {
+                        let (window, incarnation) = (track.window, track.incarnation);
+                        let (key, sequence) = (&*stream.key, number as u16);
+                        let picture = if number == 1 {
+                            build_encrypted_rwvd_idr(
+                                generation,
+                                window,
+                                incarnation,
+                                key,
+                                number,
+                                sequence,
+                            )
+                        } else {
+                            build_encrypted_rwvd(
+                                generation,
+                                window,
+                                incarnation,
+                                key,
+                                number,
+                                sequence,
+                                (1, &[0, 0, 0, 1, 0x41, 0x9a, 0x24, 0x6c, 0x41]),
+                            )
+                        };
+                        transport.send(&picture).unwrap();
+                    }
+                }
+                if round == 2 {
+                    // The window in front ends.
+                    let (track, key) = (&tracks[1], &*streams[1].key);
+                    let mut end = b"RWVD\x01\0\0\0".to_vec();
+                    end.extend_from_slice(&generation.to_le_bytes());
+                    end.extend_from_slice(&track.window.to_le_bytes());
+                    end.extend_from_slice(&track.incarnation.to_le_bytes());
+                    end.extend_from_slice(&nightjar_core::work_video::end_of_track(key, track));
+                    transport.send(&end).unwrap();
+                }
+            }
+            while let Ok(raw) = transport.receive() {
+                assert_ne!(
+                    (&raw[..4], raw[5]),
+                    (&b"RWBN"[..], 5),
+                    "a layout for nothing"
+                );
+            }
+        });
+
+        let opened =
+            open_session(fixture.open_params(token, generation, Role::Control, false)).unwrap();
+        let capabilities = WorkstationCapabilities {
+            window_end: true,
+            ..Default::default()
+        };
+        set_capabilities(opened.handle, capabilities, false).unwrap();
+        begin_video(opened.handle, false).expect("begin video");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for round in 0..rounds {
+            // The last one, the next one, the last one again, the one left.
+            let front = [second, first, second, first][usize::from(round)];
+            for number in 1..=20 {
+                let meta = loop {
+                    assert!(Instant::now() < deadline, "round {round}: picture {number}");
+                    let poll = poll_session(opened.handle).unwrap();
+                    assert!(!poll.request_keyframe, "round {round}");
+                    if poll.windows > 0 {
+                        let shown = if front == first { 1 } else { 2 };
+                        let windows = if round == 3 { 1 } else { 2 };
+                        let position = (poll.window_shown, poll.windows);
+                        assert!(number == 1 || position == (shown, windows), "round {round}");
+                    }
+                    if let Some(meta) = peek_video_frame(opened.handle).unwrap() {
+                        break meta;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                assert_eq!(
+                    (meta.window, meta.frame_number, meta.idr),
+                    (front, number, number == 1),
+                    "round {round}"
+                );
+                drain_video_frame(opened.handle, &mut vec![0; meta.length]).unwrap();
+            }
+            if round < 2 {
+                control_channel(opened.handle, r#"{"op":"next_window"}"#).unwrap();
+            }
+        }
         close_session(opened.handle, CloseReason::Disconnect).unwrap();
         fixture.stop();
     }
@@ -9014,6 +9422,7 @@ mod tests {
                 assert_eq!(poll.service.as_deref(), Some("video"));
             }
             assert_eq!(poll.no_window, refusals > 0 && layouts < 2);
+            assert_eq!(poll.no_picture, None, "no window is no fault");
             assert!(!poll.window_failing, "it was closed");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -9021,6 +9430,115 @@ mod tests {
         assert!(surface_snapshot(opened.handle).unwrap().video_live);
 
         close_session(opened.handle, CloseReason::Disconnect).unwrap();
+        fixture.stop();
+    }
+
+    /// The PC always has its desktop, so a refusal isn't about windows.
+    #[test]
+    fn a_pc_that_refuses_its_desktop_is_named_until_it_agrees() {
+        let token = "android_work_desktop_refused";
+        let generation = 56u64;
+        let track = default_test_track((1u64 << 63) + 16, (1u64 << 63) + 8);
+        let tok = token.to_owned();
+        let fixture = LoopbackFixture::spawn_scripted(token, generation, move |mut transport| {
+            transport.receive().expect("first request");
+            let refused = transport.respond(|srv, raw, _| -> Result<(), WorkChannelError> {
+                srv.receive(&tok, generation, raw)?;
+                Err(WorkChannelError::Denied)
+            });
+            assert!(refused.is_err());
+            let mut agree = |id, track| {
+                transport.receive().expect("another request");
+                transport
+                    .respond(|srv, raw, send| -> Result<_, WorkChannelError> {
+                        let verified = srv.receive(&tok, generation, raw)?;
+                        let (streams, reply) = verified.video([id; 16], &[track], &[], None)?;
+                        if !send(&reply) {
+                            return Err(WorkChannelError::Unavailable);
+                        }
+                        Ok(streams)
+                    })
+                    .expect("video bind")
+            };
+            agree(
+                0x91,
+                default_test_track(track.window, track.incarnation - 1),
+            );
+            let streams = agree(0x92, track);
+            transport
+                .send(&build_encrypted_rwvd_idr(
+                    generation,
+                    track.window,
+                    track.incarnation,
+                    &streams[0].key,
+                    1,
+                    1,
+                ))
+                .unwrap();
+            while transport.receive().is_ok() {
+                let _ = transport.respond(|srv, raw, _| -> Result<(), WorkChannelError> {
+                    srv.receive(&tok, generation, raw)?;
+                    Err(WorkChannelError::Denied)
+                });
+            }
+        });
+
+        let mut params = fixture.open_params(token, generation, Role::Control, false);
+        params.scope = "desktop".to_owned();
+        let handle = open_session(params).unwrap().handle;
+        begin_video(handle, false).expect("begin video");
+        let refused = poll_until(handle, "video_waiting");
+        assert_eq!(refused.no_picture, Some(NoPicture::Refused));
+        let json = serde_json::to_value(&refused).unwrap();
+        assert_eq!(json["no_picture"], "refused", "the name Java reads");
+        let told = json!([{
+            "warning": true,
+            "line": "Work: the PC refused to show it (request 1, Denied)",
+        }]);
+        assert_eq!(json["log"], told, "for the report a person can share");
+
+        let agreed = poll_until(handle, "video_bound");
+        assert_eq!(agreed.no_picture, None);
+        let told = LogLine {
+            warning: false,
+            line: "Work: the PC agreed to show it".to_owned(),
+        };
+        assert_eq!(agreed.log, [told], "the refusal was told once");
+        // The decoder failed before it showed a picture, and asks for another start.
+        control_channel(handle, r#"{"op":"request_keyframe"}"#).unwrap();
+        let again = poll_until(handle, "video_bound");
+        assert_eq!(again.log, [], "one yes is enough for the report");
+        let picture_due = || {
+            SESSIONS
+                .with(handle, |state| state.picture.is_due())
+                .unwrap()
+        };
+        poll_until(handle, "video");
+        assert!(picture_due(), "it arrived, but nothing shows it yet");
+        let revision = peek_video_frame(handle).unwrap().unwrap().revision;
+        let confirm = json!({
+            "op": "confirm_video_presented",
+            "window": track.window,
+            "incarnation": track.incarnation,
+            "revision": revision,
+        });
+        control_channel(handle, &confirm.to_string()).unwrap();
+        assert!(!picture_due());
+
+        // It refuses the next layout. The picture before goes on, or stands there without a word.
+        control_channel(handle, r#"{"op":"request_keyframe"}"#).unwrap();
+        let refused = poll_until(handle, "video_waiting");
+        assert_eq!(refused.no_picture, None, "a picture showed just now");
+        SESSIONS
+            .with(handle, |state| {
+                let long_ago = Instant::now().checked_sub(Duration::from_secs(6));
+                state.picture.shown(long_ago.unwrap());
+            })
+            .unwrap();
+        let old = poll_session(handle).unwrap();
+        assert_eq!(old.no_picture, Some(NoPicture::Refused));
+
+        close_session(handle, CloseReason::Disconnect).unwrap();
         fixture.stop();
     }
 

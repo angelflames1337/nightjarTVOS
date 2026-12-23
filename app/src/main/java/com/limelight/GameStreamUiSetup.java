@@ -101,8 +101,17 @@ final class GameStreamUiSetup {
         return Math.round(desiredRefreshRate * 100);
     }
 
+    /**
+     * The rate x 100 the screen can show this stream at: what the app asks it for, which with VRR can
+     * be a rate chosen in Settings, and never more than the screen has.
+     */
+    static int screenRateX100(float askedHz, float panelMaxHz) {
+        return Math.round(100 * (panelMaxHz > 0 ? Math.min(askedHz, panelMaxHz) : askedHz));
+    }
+
     static boolean onCreate(Game game, GameConnection conn, Bundle savedInstanceState) {
         game.grabbedInput = false;
+        game.streamRecovery.takeHold();
         if (savedInstanceState != null) {
             LimeLog.info("Stream restored after process death");
             game.messages.alert(R.string.stream_restore_help, Toast.LENGTH_LONG);
@@ -130,8 +139,15 @@ final class GameStreamUiSetup {
         game.setContentView(R.layout.activity_game);
         game.streamRecovery.readRecoveryBudget(SystemClock.elapsedRealtime());
         boolean recovering = game.streamRecovery.isRecoveryAttempt();
-        game.spinner = conn.showConnecting(game.getString(recovering ? R.string.conn_stage_finding : R.string.conn_establishing_title),
-                recovering ? game.streamRecovery.attemptText(game.streamRecovery.isTripResume()) : null);
+        // An automatic reconnect within its hold shows the last frame and a banner instead
+        // (RecoveryHold, shown once the overlay views exist below).
+        final boolean holdingLastFrame = game.streamRecovery.holdsPicture();
+        if (!holdingLastFrame) {
+            game.spinner = conn.showConnecting(game.getString(recovering ? R.string.conn_stage_finding : R.string.conn_establishing_title),
+                    recovering ? game.streamRecovery.attemptText(game.streamRecovery.isTripResume()) : null);
+        } else {
+            readCoverInto(game, conn, null);
+        }
 
         StreamLayers.Network startNetwork = null;
         String seenNetwork = game.getIntent().getStringExtra(Game.EXTRA_STREAM_NETWORK);
@@ -156,6 +172,9 @@ final class GameStreamUiSetup {
                 startNetwork == null ? null : StreamScreen.from(game.getIntent()));
         if (DualScreen.isSecond(game.getIntent())) {
             DualScreen.configureSecond(game.prefConfig, game.getWindowManager().getDefaultDisplay());
+        }
+        if (SplitScreen.isSide(game.getIntent())) {
+            SplitScreen.configureSide(game.prefConfig, game.getIntent());
         }
         conn.showMenuHint(game.spinner);
         game.prefConfig.packed444 = PackedFallback.effective(
@@ -227,6 +246,7 @@ final class GameStreamUiSetup {
                 backgroundTouchView);
 
         game.notificationOverlayView = game.findViewById(R.id.notificationOverlay);
+        if (holdingLastFrame) game.streamRecovery.showHold();
         game.streamMenuHint = game.findViewById(R.id.streamMenuHint);
         game.streamMenuHint.getViewTreeObserver().addOnGlobalLayoutListener(() ->
                 game.overlays.placeStreamMenuHint());
@@ -405,6 +425,7 @@ final class GameStreamUiSetup {
         if (game.prefConfig.onscreenController) gamepadMask |= 1;
         boolean secondScreen = DualScreen.isSecond(game.getIntent());
         if (secondScreen) gamepadMask = 0;
+
         LimeLog.info("Controllers: " + ControllersChoice.key(game.prefConfig.sendControllers, game.prefConfig.multiController)
                 + " from main settings, " + connectedControllers + " connected, gamepad mask 0x"
                 + Integer.toHexString(gamepadMask) + (secondScreen ? " (second screen)" : ""));
@@ -443,6 +464,8 @@ final class GameStreamUiSetup {
                 .setApp(game.app)
                 .setResumeOnly(game.streamRecovery.isResumeOnlyStream())
                 .setAutomaticReconnect(game.streamRecovery.isRecoveryAttempt())
+                // The second screen comes back with the first one, which starts the game for both.
+                .setReturnsAfterSessionSwitch(game.prefConfig.autoReconnect && !DualScreen.isSecond(game.getIntent()))
                 .setResumePacketSize(game.getIntent().getIntExtra(GameRecovery.EXTRA_RECOVERY_PACKET_SIZE, -1),
                         game.getIntent().getLongExtra(GameRecovery.EXTRA_RECOVERY_PACKET_NETWORK, 0))
                 .setJoinRunning(game.streamRecovery.isJoinRunningStream())
@@ -468,6 +491,8 @@ final class GameStreamUiSetup {
                 .setPlayStationGamepadMask(playStationGamepadMask)
                 .setEmulatedController(game.prefConfig.emulatedController)
                 .setClientRefreshRateX100(clientRefreshRateX100(launchRefreshRateX100, streamRefreshRate, game.desiredRefreshRate))
+                .setScreenRateX100(mediaStream && !smallStream
+                        ? screenRateX100(game.desiredRefreshRate, game.panelMaxRefreshRate) : 0)
                 .setVirtualDisplay(!smallStream && game.prefConfig.virtualDisplay, game.prefConfig.virtualDisplayScale)
                 .setVirtualDisplayDpi(game.prefConfig.virtualDisplayDpi)
                 .setImageEnhancements(game.prefConfig.rtxHdr, game.prefConfig.rtxVideo)
@@ -477,7 +502,7 @@ final class GameStreamUiSetup {
                 .setHostDisplay(game.prefConfig.hostDisplay)
                 .setAudioConfiguration(smallStream ? MoonBridge.AUDIO_CONFIGURATION_STEREO : game.prefConfig.audioConfiguration)
                 .setSpatialSound(game.prefConfig.spatialSound && !smallStream && !game.prefConfig.muteAudio,
-                        game.prefConfig.audioOutputDevice)
+                        game.prefConfig.audioOutputDevice, game.prefConfig.soundAsMedia)
                 .setColorSpace(game.decoderRenderer.getPreferredColorSpace())
                 .setColorRange(game.decoderRenderer.getPreferredColorRange())
                 .setPersistGamepadsAfterDisconnect(!game.prefConfig.multiController)
@@ -585,7 +610,8 @@ final class GameStreamUiSetup {
         // Always bind UsbDriverService for primary streams so plug-and-play Steam Controller (2026)
         // USB devices work with zero extra settings; UsbDriverService.shouldClaimDevice still gates
         // Xbox/DualSense/Switch Pro behind their existing preferences.
-        if (!DualScreen.isSecond(game.getIntent())
+        // The driver's service lives in the main process: a stream in a process of its own never binds it.
+        if (!DualScreen.isSecond(game.getIntent()) && !SplitScreen.isSide(game.getIntent())
                 && game.app.getRole() != NvApp.Role.REMOTE_MONITOR) {
             game.usbDriverReleased = false;
             game.usbDriverServiceBound = game.bindService(
@@ -627,7 +653,7 @@ final class GameStreamUiSetup {
             }
         }
         if (mediaStream && !game.decoderRenderer.isAvcSupported()) {
-            if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+            conn.dismissConnecting();
             conn.streamFailed = true;
             conn.setEndedWithError(true);
             game.displayedFailureDialog = true;
@@ -639,9 +665,9 @@ final class GameStreamUiSetup {
         return true;
     }
 
+    /** Reads the game's cover for {@code screen}, and a small copy for the menu; without a screen only the copy. */
     static void readCoverInto(Game game, GameConnection conn, ConnectingScreen screen) {
-        if (screen == null) return;
-        if (conn.connectingCover != null) { screen.showCover(conn.connectingCover); return; }
+        if (screen != null && conn.connectingCover != null) { screen.showCover(conn.connectingCover); return; }
         Intent intent = game.getIntent();
         String uuid = intent.getStringExtra(Game.EXTRA_PC_UUID);
         String art = intent.getStringExtra(Game.EXTRA_APP_ART_KEY);
@@ -666,10 +692,11 @@ final class GameStreamUiSetup {
                 } else if (scaledMenu != null && scaledMenu != cover) {
                     scaledMenu.recycle();
                 }
-                if (!game.connected && !screen.isDismissed()) {
+                boolean shown = screen != null && !screen.isDismissed();
+                if (!game.connected && shown) {
                     conn.connectingCover = cover;
                 }
-                if (!screen.isDismissed()) {
+                if (shown) {
                     screen.showCover(cover);
                 } else if (conn.menuCover != cover && conn.connectingCover != cover) {
                     cover.recycle();

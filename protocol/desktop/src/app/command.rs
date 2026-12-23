@@ -64,14 +64,22 @@ impl App {
                     self.command(Command::QuitAndLaunch { host, app, named })
                 }
                 Some(PinPending::ContinueHere { host, app }) => self.hosts.continue_here(host, app),
+                Some(PinPending::Split { setup, side }) => {
+                    // The answer is kept with the start, which asks for the other side's PC next.
+                    self.forget_pin_grant();
+                    self.start_split_or_say(*setup, side + 1);
+                }
                 None => {}
             },
             Command::PinCancelled => {
                 eprintln!("nightjar: stream start cancelled at the PIN");
-                if let Some(PinPending::Launch {
-                    from: LaunchFrom::CommandLine,
-                    ..
-                }) = self.pin_pending.take()
+                if let Some(
+                    PinPending::Launch {
+                        from: LaunchFrom::CommandLine,
+                        ..
+                    }
+                    | PinPending::Split { .. },
+                ) = self.pin_pending.take()
                     && let Some(cli) = self.cli.as_mut()
                 {
                     cli.cancel();
@@ -1025,16 +1033,30 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
             Command::RequestArt { host, app, version } => {
                 self.hosts.request_art(host, app, &version, &self.store)
             }
+            Command::RequestKeptArt { host, app, version } => {
+                self.hosts.request_kept_art(host, app, &version)
+            }
             Command::RequestHeroArt { host, app, version } => {
                 self.hosts
                     .request_hero_art(host, app, &version, &self.store)
             }
+            Command::RequestAutomaticArt { host, app, version } => self
+                .hosts
+                .request_automatic_art(host, app, &version, &self.store),
+            Command::ChoosePicture {
+                ask,
+                copies,
+                picked,
+            } => self.choose_picture(ask, copies, picked),
             Command::CloseGame(host) => self.hosts.session_action(host, ActionId::CloseGame),
             Command::UpdateGame { host, app } => self.hosts.update_game(host, app),
             Command::LoadApps(host) => {
                 if matches!(self.hosts.get(host).map(|h| &h.apps), Some(Apps::NotLoaded)) {
                     self.hosts.load_apps(host);
                 }
+            }
+            Command::StartSplit(setup) => {
+                self.start_split_or_say(*setup, 0);
             }
             Command::OpenApps(host) => {
                 if !matches!(self.hosts.get(host).map(|h| &h.apps), Some(Apps::Loaded(_))) {
@@ -1088,6 +1110,13 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 }
             }
             Command::CancelConnect => {
+                // The input that ended a split screen side does not cancel the other's reconnect.
+                if self.split_taking_over() {
+                    eprintln!(
+                        "nightjar: split screen: a cancel right after the other side ended is ignored"
+                    );
+                    return;
+                }
                 if let Some(cli) = self.cli.as_mut() {
                     cli.cancel();
                 }

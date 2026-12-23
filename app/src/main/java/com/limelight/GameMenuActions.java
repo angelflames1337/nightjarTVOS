@@ -69,12 +69,23 @@ final class GameMenuActions {
     }
 
     void showTerminalDialog(android.app.Dialog dialog) {
+        // The stream's last word: no reconnect screen comes over it once a held picture's time is up.
+        game.streamRecovery.endHold();
         showStreamDialog(dialog, true, null);
     }
 
     private void showStreamDialog(android.app.Dialog dialog, boolean terminal, Runnable onDismiss) {
         if (game.streamMenu == dialog) {
             streamMenuTerminal = terminal;
+            return;
+        }
+        // On a split screen side it stands over the whole screen. One that says how the stream ended stays in its half.
+        if (!terminal && splitSide() != null && !splitSide().splitStage.ready()) {
+            // Callers reach for its buttons right after this.
+            dialog.create();
+            splitSide().splitStage.with(() -> {
+                if (game.foreground && game.connected) showStreamDialog(dialog, false, onDismiss);
+            });
             return;
         }
         game.keyboardInput.hidePcKeyboard();
@@ -93,6 +104,8 @@ final class GameMenuActions {
         if (previous != null) {
             previous.dismiss();
         }
+        // The Control Center is over, whoever drove it: this side's own player answers.
+        if (terminal && splitSide() != null) splitSide().split.panelClosed();
         dialog.setOnDismissListener(ignored -> {
             if (onDismiss != null) {
                 onDismiss.run();
@@ -110,17 +123,23 @@ final class GameMenuActions {
             }
             game.suppressPipRefCount--;
             game.videoOutput.updatePipAutoEnter();
+            // The stream has the focus again before it runs what was chosen.
+            if (splitSide() != null) splitSide().splitStage.leaveIfUnused();
             if (!wasCurrent) {
                 return;
             }
             Runnable action = game.streamMenuAction;
+            boolean plays = game.foreground && game.connected && !game.isFinishing();
+            // What the choice opens is part of the same visit to the menu: its driver stays until that closed too.
+            if (action == null || !plays) splitPanelClosed();
             game.streamMenuAction = null;
-            if (game.foreground && game.connected && !game.isFinishing()) {
+            if (plays) {
                 game.windowFocusActions.add(() -> {
                     game.touchInput.setInputGrabState(game.restoreInputAfterMenu);
                     game.videoOutput.hideSystemUi(1000);
                     if (action != null) {
                         action.run();
+                        splitPanelClosed();
                     }
                 }, SystemClock.uptimeMillis());
                 View decorView = game.getWindow().getDecorView();
@@ -130,8 +149,57 @@ final class GameMenuActions {
                 }
             }
         });
-        ActionSheet.keepSystemBarsHidden(dialog, game);
-        com.limelight.ui.StreamGlass.show(dialog);
+        Runnable show = () -> {
+            ActionSheet.keepSystemBarsHidden(dialog, game);
+            com.limelight.ui.StreamGlass.show(dialog);
+        };
+        if (terminal && splitSide() != null) splitSide().splitStage.inHalf(show);
+        else show.run();
+        if (splitSide() != null) splitSide().split.watch(dialog);
+    }
+
+    /** This stream as a split screen side, or null when it has the screen to itself. */
+    private GameSplitSide splitSide() {
+        return game instanceof GameSplitSide ? (GameSplitSide) game : null;
+    }
+
+    // On a split screen side, the one Control Center is free again once nothing of it is open here.
+    private void splitPanelClosed() {
+        if (splitSide() != null && game.streamMenu == null) splitSide().split.panelClosed();
+    }
+
+    /** The stream's open menu or dialog, what the PC asks before the game can start, or the connecting screen; null for none. */
+    android.app.Dialog openDialog() {
+        if (game.streamMenu != null) return game.streamMenu;
+        if (game.streamConnection != null && game.streamConnection.launchConfirmationDialog != null) {
+            return game.streamConnection.launchConfirmationDialog;
+        }
+        return game.spinner == null ? null : game.spinner.dialog();
+    }
+
+    /** The Control Center, or a dialog of the stream's, is open here. */
+    boolean streamDialogOpen() {
+        return game.streamMenu != null && game.streamMenu.isShowing();
+    }
+
+    /** The connecting or reconnect screen stands over the stream. */
+    boolean connectingShown() {
+        return game.spinner != null && game.spinner.dialog().isShowing();
+    }
+
+    /** Opens the Control Center on {@code module}, as the other side's left it; false when this side cannot now. */
+    boolean showStreamMenuOn(String module) {
+        if (!game.foreground || !game.connected || game.streamMenu != null) return false;
+        if (module != null) menuSession.openOn(module);
+        showStreamMenu(true);
+        return true;
+    }
+
+    /** Closes the Control Center, and what it opened, without choosing anything: it shows the other side now. */
+    void closeStreamMenu() {
+        if (streamMenuSheet != null) {
+            streamMenuSheet.sheet().dismiss();
+        }
     }
 
     /** The stream menu is open: its bitrate slider already shows an applied rate, and a toast would cover its ways out. */
@@ -260,7 +328,22 @@ final class GameMenuActions {
     };
 
     void showStreamMenu(boolean byController) {
+        if (game.streamRecovery.endHoldEarly()) return;
+        // This side's controller plays on under a Control Center the other side drives: its menu buttons close it.
+        if (byController && splitSide() != null && streamMenuOpen()) {
+            closeStreamMenu();
+            return;
+        }
         if (!game.foreground || !game.connected || game.streamMenu != null) {
+            return;
+        }
+        if (splitSide() != null && !splitSide().splitStage.ready()) {
+            SplitStage stage = splitSide().splitStage;
+            if (!stage.opening()) stage.with(() -> {
+                showStreamMenu(byController);
+                // The stream ended while the screen opened.
+                if (game.streamMenu == null && !stage.opening()) splitSide().split.panelStaysThere();
+            });
             return;
         }
         game.restoreInputAfterMenu = game.grabbedInput;
@@ -279,11 +362,14 @@ final class GameMenuActions {
         streamMenuSheet.sheet().setMenuCombo(com.limelight.nvstream.jni.NightjarInputJni.menuComboMask(
                 game.prefConfig.gamepadMenuCombo, game.prefConfig.gamepadQuitCombo));
         showStreamDialog(streamMenuSheet.sheet());
+        if (splitSide() != null) splitSide().split.panelOpened();
         if (byController) streamMenuSheet.sheet().focusFirstActionFromController();
         hostActions.refreshHostAudio();
         hostActions.refreshPrivacyCurtain();
         hostActions.refreshSessionDisplays();
         hostActions.quickSuspend.refresh();
+        hostActions.frameGeneration.refresh();
+        readOtherPcs();
         doctor.watchProblems();
     }
 
@@ -302,8 +388,10 @@ final class GameMenuActions {
         hostActions.quickSuspend.onControlState(requestId, state, reason, suspendedCount, suspendedSinceUnixMs);
     }
 
-    void resetQuickSuspend() {
+    /** The stream's connection ended: what the PC said counts for that one only. */
+    void forgetPcStates() {
         hostActions.quickSuspend.reset();
+        hostActions.frameGeneration.reset();
     }
 
     boolean isQuickSuspendOfferedForAutoSuspend() {
@@ -366,6 +454,10 @@ final class GameMenuActions {
         }
         options.quickSuspendOffered = hostActions.quickSuspend.offered();
         options.quickSuspendPaused = hostActions.quickSuspend.paused();
+        options.splitScreenOffered = game.app.getRole() == com.limelight.nvstream.http.NvApp.Role.STREAM && !DualScreen.isSecond(game.getIntent())
+                && game.externalPresentation == null
+                && (splitSide() != null ? !splitSide().split.alone() : GameSplitSide.available(game) && anotherPcOffered());
+        options.split = splitSide() != null && !splitSide().split.alone() ? splitSide().splitOptions() : null;
         options.micButtonAvailable = game.micButton != null;
         options.micButtonShown = game.micButton != null && game.prefConfig.micButton;
         options.menuButtonAvailable = game.menuButton != null;
@@ -448,6 +540,7 @@ final class GameMenuActions {
             options.streamVolumeChange = this::setLocalStreamVolume;
             options.streamMuteAvailable = true;
         }
+        options.frameGeneration = hostActions.frameGeneration;
         if (hostActions.offersMonitorSwitch()) {
             options.monitorDisplays = hostActions.sessionDisplays();
         }
@@ -487,6 +580,7 @@ final class GameMenuActions {
             case HEADPHONE_SURROUND: hostActions.toggleHostAudio(com.limelight.nativeapi.NativeCapabilities.HEADPHONE_SURROUND); return true;
             case PRIVACY_CURTAIN: hostActions.cyclePrivacyCurtain(); return true;
             case STREAM_MUTE: toggleLocalStreamMute(); return true;
+            case FRAME_GENERATION: hostActions.frameGeneration.toggle(); return true;
             default: return false;
         }
     }
@@ -528,6 +622,7 @@ final class GameMenuActions {
             case VIDEO_OUTPUT: action = game.videoOutput::showVideoOutputDialog; break;
             case BITRATE: action = game.adaptation::showBitrateDialog; break;
             case RATE_CHANGE: action = game.adaptation::showRateChangeDialog; break;
+            case GAME_FRAME_RATE: action = hostActions.frameGeneration::chooseBase; break;
             case AUTOMATIC_QUALITY: action = game.adaptation::showAdaptiveQualityDialog; break;
             case AUTOMATIC_BITRATE: action = game.adaptation::toggleAdaptiveBitrateFromMenu; break;
             case SERVER_COMMANDS: action = () -> showServerCommands(details); break;
@@ -545,6 +640,12 @@ final class GameMenuActions {
             case UPDATE_HOST: action = this::confirmUpdateHost; break;
             case SWITCH_DISPLAY: action = hostActions::showSwitchDisplayPicker; break;
             case SCREENSHOT: action = this::captureStreamScreenshot; break;
+            case SPLIT_SCREEN: action = this::showSplitScreen; break;
+            case SPLIT_SELECTOR: action = () -> { if (splitSide() != null) splitSide().split.setSelector(true); }; break;
+            case SPLIT_LAYOUT: action = () -> { if (splitSide() != null) splitSide().split.setLayout(splitSide().otherLayout()); }; break;
+            case SPLIT_OUTPUT: action = () -> { if (splitSide() != null) splitSide().pickSoundOutput(); }; break;
+            case SPLIT_MICROPHONE: action = hostActions::showMicInput; break;
+            case SPLIT_END: action = this::leaveStream; break;
             case KEEP_PLAYING: action = game.lifecycle::keepPlayingDuringCall; break;
             case SUSPEND_GAME:
             case RESUME_GAME: action = () -> hostActions.quickSuspend.choose(item); break;
@@ -617,8 +718,7 @@ final class GameMenuActions {
      * stream menu or dialog from here: B goes back, A chooses, the D-pad moves the focus.
      */
     void steerStreamMenu(int keyCode) {
-        android.app.Dialog dialog = game.streamMenu;
-        if (dialog == null && game.spinner != null) dialog = game.spinner.dialog();
+        android.app.Dialog dialog = openDialog();
         if (dialog == null || !dialog.isShowing() || dialog.getWindow() == null) return;
         if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
             dialog.onBackPressed();
@@ -841,6 +941,99 @@ final class GameMenuActions {
                 game.app.getAppUuid(), game.app.getStableId(), game.app.getAppId());
         return com.limelight.nvstream.jni.NightjarPolicyJni.exitQuitsOnLeave(chosen, game.app.getRole().ordinal(),
                 game.connected, DualScreen.isSecond(game.getIntent()));
+    }
+
+    // Whether another PC is paired, for a second side; null until the saved PCs were read, once a stream.
+    private Boolean anotherPairedPc;
+    private boolean readingOtherPcs;
+
+    // The saved PCs are a file: they are read beside the stream, and the menu shows the offer once it knows.
+    // Returns the thread that reads, for its test; null when there is nothing left to read.
+    Thread readOtherPcs() {
+        if (anotherPairedPc != null || readingOtherPcs || splitSide() != null) return null;
+        readingOtherPcs = true;
+        String here = game.getIntent().getStringExtra(Game.EXTRA_PC_UUID);
+        android.content.Context context = game.getApplicationContext();
+        Thread reader = new Thread(() -> {
+            boolean another = anotherPairedPc(context, here);
+            game.runOnUiThread(() -> {
+                readingOtherPcs = false;
+                anotherPairedPc = another;
+                if (another) refreshStreamMenu();
+            });
+        }, "Split screen PCs");
+        reader.start();
+        return reader;
+    }
+
+    boolean anotherPcOffered() {
+        return Boolean.TRUE.equals(anotherPairedPc);
+    }
+
+    private static boolean anotherPairedPc(android.content.Context context, String here) {
+        com.limelight.computers.ComputerDatabaseManager database = null;
+        try {
+            database = new com.limelight.computers.ComputerDatabaseManager(context);
+            for (ComputerDetails pc : database.getAllComputers()) {
+                if (pc.serverCert != null && pc.uuid != null && !pc.uuid.equals(here)) return true;
+            }
+        } catch (RuntimeException e) {
+            com.limelight.LimeLog.warning("Split screen: the saved PCs could not be read: " + e.getMessage());
+        } finally {
+            if (database != null) database.close();
+        }
+        return false;
+    }
+
+    /** Split screen from the stream menu: a second PC beside this one, which keeps its game on the first side. */
+    private void showSplitScreen() {
+        if (splitSide() != null) return;
+        android.content.ServiceConnection link = new android.content.ServiceConnection() {
+            @Override
+            public void onServiceConnected(android.content.ComponentName name, android.os.IBinder service) {
+                com.limelight.computers.ComputerManagerService.ComputerManagerBinder manager =
+                        (com.limelight.computers.ComputerManagerService.ComputerManagerBinder) service;
+                // The saved PCs are a file, and a manager made just now reads it first: not on the stream's own thread.
+                new Thread(() -> {
+                    java.util.List<ComputerDetails> saved = manager.getSavedComputers();
+                    game.runOnUiThread(() -> {
+                        if (game.isFinishing() || game.isDestroyed()) unbind();
+                        else showSetup(saved, manager);
+                    });
+                }, "Split screen setup").start();
+            }
+
+            private void showSetup(java.util.List<ComputerDetails> saved,
+                                   com.limelight.computers.ComputerManagerService.ComputerManagerBinder manager) {
+                android.content.Intent stream = game.getIntent();
+                String uuid = stream.getStringExtra(Game.EXTRA_PC_UUID);
+                ComputerDetails pc = game.conn.getHostDetails();
+                for (ComputerDetails one : saved) {
+                    if (one.uuid != null && one.uuid.equals(uuid)) pc = one;
+                }
+                pc = SplitScreenSetup.streaming(pc, stream.getStringExtra(Game.EXTRA_HOST),
+                        stream.getIntExtra(Game.EXTRA_PORT, com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT),
+                        stream.getIntExtra(Game.EXTRA_HTTPS_PORT, 0));
+                SplitScreenSetup.showBeside(game, saved, stream.getStringExtra(Game.EXTRA_UNIQUEID), manager,
+                        pc, game.app, this::leaveForSplitScreen, this::unbind);
+            }
+
+            private void unbind() {
+                // An activity that is gone took its connections with it.
+                if (!game.isDestroyed()) game.unbindService(this);
+            }
+
+            private void leaveForSplitScreen() {
+                // The game keeps running on the PC: the first side resumes it in its half.
+                if (game.connected && game.conn != null) game.conn.announceDisconnect();
+                game.finish();
+            }
+
+            @Override
+            public void onServiceDisconnected(android.content.ComponentName name) {}
+        };
+        game.bindService(new android.content.Intent(game, com.limelight.computers.ComputerManagerService.class), link,
+                android.content.Context.BIND_AUTO_CREATE);
     }
 
     /**

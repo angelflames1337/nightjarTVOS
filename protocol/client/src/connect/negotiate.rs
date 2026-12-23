@@ -203,6 +203,8 @@ pub struct TwoStepOutcome {
     pub keep_sdr10: bool,
     pub sharp_input: Option<sharp_color::Input>,
     pub sharp_pick: Option<sharp_color::Pick>,
+    /// Why a stream that asked for 4:4:4 starts without it ([`sharp_color::without_444`]).
+    pub without_444: Option<String>,
     pub notices: Vec<NegotiationNotice>,
 }
 
@@ -218,6 +220,7 @@ pub fn negotiate_two_step(
     let mut offered = cfg.initial_formats;
     let mut sharp_input_out = None;
     let mut sharp_pick_out = None;
+    let mut without_444 = None;
     let mut packed_444 = false;
     let mut native_444 = false;
     let mut keep_sdr10 = cfg.sdr10;
@@ -235,7 +238,9 @@ pub fn negotiate_two_step(
         );
         let probe_formats =
             negotiate_video_formats(packed_formats(offered, input.hdr), cfg.host_scm);
-        let pick = sharp_color::decide(&input, || platform.prepare_packed_modes(probe_formats));
+        let (pick, why) =
+            sharp_color::decide_and_say(&input, || platform.prepare_packed_modes(probe_formats));
+        without_444 = why;
         packed_444 = matches!(pick, sharp_color::Pick::Packed { .. });
         native_444 = matches!(pick, sharp_color::Pick::Native { .. });
         offered = formats_after_pick(&pick, offered, input.hdr);
@@ -317,6 +322,7 @@ pub fn negotiate_two_step(
         keep_sdr10,
         sharp_input: sharp_input_out,
         sharp_pick: sharp_pick_out,
+        without_444,
         notices,
     }
 }
@@ -392,6 +398,58 @@ mod tests {
         assert!(out.native_444);
         assert!(!out.packed_444);
         assert_eq!(out.video_capabilities, 0x42);
+    }
+
+    /// nightjar#360: a problem report names the reason, not only that there is no 4:4:4.
+    #[test]
+    fn a_start_without_444_says_why() {
+        let start = |cfg: fn(&mut TwoStepConfig)| {
+            let mut config = TwoStepConfig {
+                initial_formats: VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265 | VIDEO_FORMAT_H265_MAIN10,
+                host_scm: SCM_H264 | SCM_HEVC | SCM_HEVC_MAIN10,
+                host_hdr_formats: 0,
+                frame_warp: false,
+                sharp_color: true,
+                sdr10: false,
+                pyrowave: false,
+                packed_engine: true,
+                host_packed: Some(1),
+                packed_refused_before: false,
+            };
+            cfg(&mut config);
+            negotiate_two_step(config, &mut StubPlatform)
+        };
+        let says = |cfg: fn(&mut TwoStepConfig)| start(cfg).without_444;
+        assert_eq!(
+            says(|c| c.sdr10 = true).as_deref(),
+            Some("no 4:4:4 decoder on this device; no packed mode passed this device's check")
+        );
+        assert_eq!(
+            says(|c| {
+                c.initial_formats |= VIDEO_FORMAT_H265_REXT8_444;
+                c.sdr10 = true;
+                c.host_packed = Some(0);
+            })
+            .as_deref(),
+            Some("the PC offers no native 4:4:4; the PC offers no packed mode")
+        );
+        assert_eq!(
+            says(|c| c.packed_engine = false).as_deref(),
+            Some("HDR goes before native 4:4:4; packed 4:4:4 failed earlier in this session")
+        );
+        assert_eq!(
+            says(|c| c.pyrowave = true).as_deref(),
+            Some("PyroWave is chosen, so no other 4:4:4 is asked for")
+        );
+        // What nobody asked for, and a 4:4:4 stream, need no reason.
+        assert_eq!(says(|c| c.sharp_color = false), None);
+        assert_eq!(
+            says(|c| {
+                c.initial_formats = VIDEO_FORMAT_H265 | VIDEO_FORMAT_H265_REXT8_444;
+                c.host_scm |= SCM_HEVC_REXT8_444;
+            }),
+            None
+        );
     }
 
     struct PackedStubPlatform;

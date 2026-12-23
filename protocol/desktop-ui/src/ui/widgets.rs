@@ -567,6 +567,19 @@ pub(crate) fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// Where the shades of `list` go: over all it shows, up to the scroll bar. A bar without room of its own
+/// lies over the edge of what is shown.
+fn under_fades<R>(ui: &Ui, list: &egui::scroll_area::ScrollAreaOutput<R>) -> Rect {
+    let scroll = ui.spacing().scroll;
+    let bar = if scroll.allocated_width() > 0.0 {
+        0.0
+    } else {
+        scroll.bar_width + scroll.bar_outer_margin
+    };
+    let view = list.inner_rect;
+    view.with_max_x(view.right() - bar)
+}
+
 /// Shades the edge of a scroll area that has more beyond it into `fill` (what it sits on), so a
 /// row cut there reads as "more" and not as broken. Over the rows only, not the scroll bar.
 pub(super) fn scroll_fades<R>(
@@ -574,15 +587,7 @@ pub(super) fn scroll_fades<R>(
     list: &egui::scroll_area::ScrollAreaOutput<R>,
     fill: Color32,
 ) {
-    let scroll = ui.spacing().scroll;
-    let view = list.inner_rect;
-    let view = Rect::from_min_max(
-        view.min,
-        Pos2::new(
-            view.right() - scroll.bar_width - scroll.bar_outer_margin,
-            view.bottom(),
-        ),
-    );
+    let view = under_fades(ui, list);
     let offset = list.state.clamped_offset().y;
     if offset > 0.5 {
         let rect = Rect::from_min_size(view.min, vec2(view.width(), space::XL));
@@ -606,15 +611,7 @@ fn scroll_bottom_fade<R>(
     fill: Color32,
     height: f32,
 ) {
-    let scroll = ui.spacing().scroll;
-    let view = list.inner_rect;
-    let view = Rect::from_min_max(
-        view.min,
-        Pos2::new(
-            view.right() - scroll.bar_width - scroll.bar_outer_margin,
-            view.bottom(),
-        ),
-    );
+    let view = under_fades(ui, list);
     let offset = list.state.clamped_offset().y;
     let hidden = list.content_size.y - list.inner_rect.height();
     if offset < hidden - 0.5 {
@@ -964,9 +961,12 @@ impl<'a> Combo<'a> {
                 });
                 if let Some(option) = focused {
                     focus_ring_inside(ui.painter(), option.rect, radius::CONTROL);
-                    // Space also picks an option. Close only when it was pressed inside the list,
-                    // so Space on the button can still open it.
-                    if ui.input(|i| i.key_pressed(Key::Space)) && option.clicked() {
+                    // egui closes the list only on the pointer's click. Enter (a controller's A) and
+                    // Space pick an option too. Close only when it was pressed inside the list, so
+                    // the same key on the button can still open it.
+                    if ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
+                        && option.clicked()
+                    {
                         ui.close();
                     }
                 }
@@ -1211,6 +1211,57 @@ mod tests {
             has_mesh,
             "standalone group_row background must be flushed at end of pass"
         );
+    }
+
+    /// A controller's A arrives as Enter: it opens the list, picks from it and closes it.
+    #[test]
+    fn enter_and_space_open_a_list_and_close_it_with_their_pick() {
+        for key in [Key::Enter, Key::Space] {
+            let ctx = egui::Context::default();
+            let mut picked = 0;
+            let mut frame = |pressed: Option<Key>| {
+                let events = pressed.map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 600.0))),
+                    events: events.into_iter().collect(),
+                    ..Default::default()
+                };
+                let mut list = None;
+                ctx.run_ui(input, |ui| {
+                    let shown =
+                        Combo::from_id_salt("side")
+                            .selected_text("Pick")
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut picked, 1, "Left");
+                                ui.selectable_value(&mut picked, 2, "Right");
+                            });
+                    list = Some(shown.response.id);
+                })
+                .textures_delta
+                .clear();
+                let list = list.expect("the list's button");
+                (list, egui::ComboBox::is_open(&ctx, list), picked)
+            };
+            let (button, ..) = frame(None);
+            ctx.memory_mut(|m| m.request_focus(button));
+            frame(None);
+            frame(Some(key));
+            frame(None);
+            assert!(frame(None).1, "{key:?} opens the list");
+            frame(Some(Key::ArrowDown));
+            frame(None);
+            frame(Some(key));
+            frame(None);
+            let (_, open, picked) = frame(None);
+            assert_eq!(picked, 2, "{key:?} picks the second entry");
+            assert!(!open, "{key:?} closes the list");
+        }
     }
 
     #[test]

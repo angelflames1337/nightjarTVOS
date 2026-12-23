@@ -300,7 +300,11 @@ pub fn menu_with_danger(
     }
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
         let next = (cur_idx + 1) % item_ids.len();
-        ctx.memory_mut(|m| m.request_focus(item_ids[next]));
+        // The list moves the focus itself: egui's own move on the same key would go one further.
+        ctx.memory_mut(|m| {
+            m.request_focus(item_ids[next]);
+            m.move_focus(egui::FocusDirection::None);
+        });
         feedback_hook::report(ctx, nightjar_policy::ui_feedback_contract::Event::FocusTick);
     } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
         let prev = if cur_idx == 0 {
@@ -308,7 +312,10 @@ pub fn menu_with_danger(
         } else {
             cur_idx - 1
         };
-        ctx.memory_mut(|m| m.request_focus(item_ids[prev]));
+        ctx.memory_mut(|m| {
+            m.request_focus(item_ids[prev]);
+            m.move_focus(egui::FocusDirection::None);
+        });
         feedback_hook::report(ctx, nightjar_policy::ui_feedback_contract::Event::FocusTick);
     }
 
@@ -511,6 +518,57 @@ pub fn reset_focus_state(ctx: &Context, id: Id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_and_down_move_one_line_at_a_time() {
+        let ctx = Context::default();
+        crate::theme::own_palette();
+        crate::theme::apply(&ctx);
+        let id = Id::unique("test-step-popover");
+        let items: Vec<PopoverItem> = (0..6)
+            .map(|i| PopoverItem {
+                id: format!("item-{i}"),
+                label: format!("Item {i}"),
+                count: None,
+                selected: i == 0,
+                leading: PopoverLeading::None,
+            })
+            .collect();
+        let anchor = Rect::from_min_size(pos2(20.0, 20.0), vec2(180.0, 32.0));
+        let mut open = true;
+        let mut frame = |key: Option<Key>| {
+            let events = key.map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                events: events.into_iter().collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let _ = menu(ui.ctx(), id, anchor, &items, &mut open);
+            })
+            .textures_delta
+            .clear();
+            ctx.memory(|m| m.focused())
+        };
+        let row = |i: usize| Some(id.with(("row", i, &format!("item-{i}"))));
+        frame(None);
+        assert_eq!(frame(None), row(0));
+        for (key, at) in [
+            (Key::ArrowDown, 1),
+            (Key::ArrowDown, 2),
+            (Key::ArrowDown, 3),
+            (Key::ArrowUp, 2),
+        ] {
+            frame(Some(key));
+            assert_eq!(frame(None), row(at), "{key:?}");
+        }
+    }
 
     #[test]
     fn wheel_scroll_is_not_snapped_back_while_focus_remains_unchanged() {

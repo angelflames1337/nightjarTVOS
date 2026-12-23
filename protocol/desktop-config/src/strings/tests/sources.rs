@@ -1,7 +1,7 @@
 //! Source inventories for the desktop localization table tests (`SOURCES` and `MARKED_ONLY`).
 
 /// The UI sources, up to their test modules.
-pub(super) const SOURCES: [(&str, &str); 164] = [
+pub(super) const SOURCES: [(&str, &str); 170] = [
     ("strings.rs", include_str!("../../strings.rs")),
     ("app_types.rs", include_str!("../../app_types.rs")),
     ("clips.rs", include_str!("../../clips.rs")),
@@ -10,6 +10,10 @@ pub(super) const SOURCES: [(&str, &str); 164] = [
     (
         "open_play.rs",
         include_str!("../../../../desktop/src/open_play.rs"),
+    ),
+    (
+        "pictures.rs",
+        include_str!("../../../../desktop/src/pictures.rs"),
     ),
     (
         "full_chroma.rs",
@@ -36,6 +40,18 @@ pub(super) const SOURCES: [(&str, &str); 164] = [
         include_str!("../../../../desktop/src/game_shortcut.rs"),
     ),
     ("ui.rs", include_str!("../../../../desktop-ui/src/ui.rs")),
+    (
+        "ui/split_screen.rs",
+        include_str!("../../../../desktop-ui/src/ui/split_screen.rs"),
+    ),
+    (
+        "ui/split_screen/setup.rs",
+        include_str!("../../../../desktop-ui/src/ui/split_screen/setup.rs"),
+    ),
+    (
+        "app/split.rs",
+        include_str!("../../../../desktop/src/app/split.rs"),
+    ),
     (
         "ui/files.rs",
         include_str!("../../../../desktop-ui/src/ui/files.rs"),
@@ -275,6 +291,10 @@ pub(super) const SOURCES: [(&str, &str); 164] = [
     (
         "ui/dialogs/pairing_panel.rs",
         include_str!("../../../../desktop-ui/src/ui/dialogs/pairing_panel.rs"),
+    ),
+    (
+        "ui/dialogs/picture_dialog.rs",
+        include_str!("../../../../desktop-ui/src/ui/dialogs/picture_dialog.rs"),
     ),
     (
         "ui/dialogs/session_dialogs.rs",
@@ -530,6 +550,10 @@ pub(super) const SOURCES: [(&str, &str); 164] = [
         include_str!("../../../../desktop-ui/src/ui/hub_conflict.rs"),
     ),
     (
+        "ui/frame_generation.rs",
+        include_str!("../../../../desktop-ui/src/ui/frame_generation.rs"),
+    ),
+    (
         "ui/party_audio.rs",
         include_str!("../../../../desktop-ui/src/ui/party_audio.rs"),
     ),
@@ -625,7 +649,7 @@ pub(super) const SOURCES: [(&str, &str); 164] = [
 ];
 
 /// Read for its marked texts and its toasts only: the stream code keeps its own overlay lines.
-pub(super) const MARKED_ONLY: [(&str, &str); 68] = [
+pub(super) const MARKED_ONLY: [(&str, &str); 69] = [
     ("assist.rs", include_str!("../../assist.rs")),
     (
         "app/launch_probe.rs",
@@ -806,6 +830,10 @@ pub(super) const MARKED_ONLY: [(&str, &str); 68] = [
     (
         "workstation/files.rs",
         include_str!("../../../../desktop/src/workstation/files.rs"),
+    ),
+    (
+        "workstation/picture_note.rs",
+        include_str!("../../../../desktop/src/workstation/picture_note.rs"),
     ),
     (
         "workstation/projection.rs",

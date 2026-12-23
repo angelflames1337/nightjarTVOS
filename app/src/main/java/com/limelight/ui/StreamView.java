@@ -1,6 +1,11 @@
 package com.limelight.ui;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.Region;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.util.AttributeSet;
@@ -34,6 +39,19 @@ public class StreamView extends FrameLayout {
     private boolean pressPosted;
     private SurfaceView surfaceView;
     private TextureView textureView;
+    private HeldPicture heldPicture;
+
+    /** A copy of the whole decoded picture, with the padding it had around the stream ({@link #setDecodedPadding}). */
+    public static final class HeldPicture {
+        private final Bitmap copy;
+        private final float paddedScaleX, paddedScaleY;
+
+        private HeldPicture(Bitmap copy, float paddedScaleX, float paddedScaleY) {
+            this.copy = copy;
+            this.paddedScaleX = paddedScaleX;
+            this.paddedScaleY = paddedScaleY;
+        }
+    }
 
     public void initializeSurface(boolean useTextureView) {
         if (useTextureView) {
@@ -118,6 +136,53 @@ public class StreamView extends FrameLayout {
             paddedScaleY = scaleY;
             requestLayout();
         }
+    }
+
+    /** {@code copy}, taken of this view's video as it is laid out now, for {@link #holdPicture} here or in the next stream's view. */
+    public HeldPicture heldPicture(Bitmap copy) {
+        return new HeldPicture(copy, paddedScaleX, paddedScaleY);
+    }
+
+    /** Draws a picture over the video, exactly where the video is in every scaling mode; null takes it away. */
+    public void holdPicture(HeldPicture picture) {
+        if (picture == heldPicture) return;
+        heldPicture = picture;
+        // The window's see-through region (gatherTransparentRegion) is worked out at layout only.
+        requestLayout();
+        invalidate();
+    }
+
+    public boolean holdsPicture() {
+        return heldPicture != null;
+    }
+
+    /**
+     * A SurfaceView tells Android that the window shows nothing where the video is, and Android then leaves out what
+     * this view draws there: the next stream's screen stayed black under its held picture (Retroid, Android 13).
+     */
+    @Override
+    public boolean gatherTransparentRegion(Region region) {
+        boolean opaque = super.gatherTransparentRegion(region);
+        if (heldPicture != null && region != null) {
+            int[] at = new int[2];
+            getLocationInWindow(at);
+            region.op(at[0], at[1], at[0] + getWidth(), at[1] + getHeight(), Region.Op.DIFFERENCE);
+        }
+        return opaque;
+    }
+
+    @Override
+    protected void dispatchDraw(Canvas canvas) {
+        super.dispatchDraw(canvas);
+        if (heldPicture == null) return;
+        android.view.View video = textureView != null ? textureView : surfaceView;
+        canvas.save();
+        // The desktop zoom moves only the video in this view.
+        if (video != null) canvas.concat(video.getMatrix());
+        canvas.clipRect(0, 0, getWidth(), getHeight());
+        canvas.drawBitmap(heldPicture.copy, null, new Rect(0, 0, Math.round(getWidth() * heldPicture.paddedScaleX),
+                Math.round(getHeight() * heldPicture.paddedScaleY)), new Paint(Paint.FILTER_BITMAP_FLAG));
+        canvas.restore();
     }
 
     @Override

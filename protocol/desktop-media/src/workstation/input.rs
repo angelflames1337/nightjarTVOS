@@ -11,9 +11,8 @@ pub use nightjar_core::work_input::{
     PEN_BUTTON_BARREL, PEN_BUTTON_ERASER, PEN_BUTTON_MASK, PEN_BUTTON_TIP, PEN_FLAG_IN_RANGE,
     PEN_FLAG_INVERTED, PEN_FLAG_MASK, PEN_MAX_PRESSURE, PEN_MAX_TILT, PenSample,
 };
-use nightjar_policy::workstation::{
-    InputId,
-    windows::{Error as WindowError, ReleaseReport, WindowController},
+use nightjar_policy::workstation::windows::{
+    Error as WindowError, ReleaseReport, WindowController,
 };
 use sdl3_sys::everything::*;
 
@@ -207,6 +206,11 @@ fn is_hid_modifier(code: u16) -> bool {
     (0xE0..=0xE7).contains(&code)
 }
 
+/// Shift, Ctrl, Alt or the Windows key.
+pub fn is_modifier(scancode: SDL_Scancode) -> bool {
+    sdl_scancode_to_hid(scancode).is_some_and(is_hid_modifier)
+}
+
 /// Stateful dispatch result from [`WorkInputTranslator::translate_key_stateful`], carrying any
 /// held remote modifier releases that must be sent before a local OS shortcut takes over, and
 /// any deferred Smart-mode `LGUI`/`RGUI` modifier presses that must precede a remote `Win+<key>`
@@ -216,6 +220,13 @@ pub struct WorkKeyDispatch {
     pub modifier_releases: Vec<u16>,
     pub modifier_presses: Vec<u16>,
     pub key: TranslatedKey,
+}
+
+/// Where keys go: over an input to the PC, or into what waits for one.
+pub trait KeySink {
+    /// Whether this key is down there.
+    fn holds(&self, code: u16) -> bool;
+    fn queue(&mut self, code: u16, down: bool) -> Result<(), WindowError>;
 }
 
 /// Result of translating one local keyboard event for Workstation Mode.
@@ -338,12 +349,37 @@ impl WorkInputTranslator {
         &self,
         scancode: SDL_Scancode,
         modifiers: SDL_Keymod,
+        pressed: bool,
     ) -> (SDL_Scancode, SDL_Keymod) {
+        let scancode = self.meant_pad_key(scancode, modifiers, pressed);
         if self.swap_macos_modifiers && !is_release_input_chord(scancode, modifiers) {
             crate::stream::swap_macos_modifier_key(scancode, modifiers)
         } else {
             (scancode, modifiers)
         }
+    }
+
+    /// Only this device knows its Num Lock, so the PC gets the key that the pad stands for. A key
+    /// that is held keeps its meaning, also if Num Lock changes meanwhile. A Mac has no Num Lock
+    /// and always means the digits.
+    fn meant_pad_key(
+        &self,
+        scancode: SDL_Scancode,
+        modifiers: SDL_Keymod,
+        pressed: bool,
+    ) -> SDL_Scancode {
+        let Some(other) = pad_key_without_num_lock(scancode) else {
+            return scancode;
+        };
+        let held = |key| {
+            sdl_scancode_to_hid(key).is_some_and(|code| self.held_remote_keys.contains(&code))
+        };
+        let without = if pressed {
+            !cfg!(target_os = "macos") && (modifiers & SDL_KMOD_NUM) == 0
+        } else {
+            !held(scancode) && held(other)
+        };
+        if without { other } else { scancode }
     }
 
     pub fn is_released_locally(&self) -> bool {
@@ -393,9 +429,34 @@ impl WorkInputTranslator {
         controller.emergency_release()
     }
 
+    /// The PC let go of everything: it ended the input or refused it, or another window gets it.
+    /// Shift, Ctrl, Alt and the Windows key are still down here and go down there again with the
+    /// next key or click. Any other key has to be pressed again.
+    pub fn let_go(&mut self, controller: &mut WindowController) -> ReleaseReport {
+        self.held_remote_keys.retain(|&code| is_hid_modifier(code));
+        self.pen.clear();
+        controller.emergency_release()
+    }
+
+    /// Presses the Shift, Ctrl, Alt and Windows keys that are down here but not there. That waits
+    /// for the next key or click: an Alt alone opens a menu.
+    pub fn press_modifiers(&self, sink: &mut impl KeySink) {
+        for &code in &self.held_remote_keys {
+            if is_hid_modifier(code) && !sink.holds(code) {
+                let _ = sink.queue(code, true);
+            }
+        }
+    }
+
     /// Returns the HID key codes currently tracked as pressed on the remote Workstation.
     pub fn held_remote_keys(&self) -> &BTreeSet<u16> {
         &self.held_remote_keys
+    }
+
+    /// Whether the key that comes up now is one of them.
+    pub fn holds(&self, scancode: SDL_Scancode, modifiers: SDL_Keymod) -> bool {
+        sdl_scancode_to_hid(self.meant_key(scancode, modifiers, false).0)
+            .is_some_and(|code| self.held_remote_keys.contains(&code))
     }
 
     /// Translates an SDL3 keyboard event through [`WorkShortcutPolicy`] into either
@@ -412,7 +473,7 @@ impl WorkInputTranslator {
         down: bool,
         repeat: bool,
     ) -> WorkKeyDispatch {
-        let (scancode, modifiers) = self.meant_key(scancode, modifiers);
+        let (scancode, modifiers) = self.meant_key(scancode, modifiers, down && !repeat);
         let effective_mode = self.shortcut_policy.effective_mode();
         if effective_mode != WorkShortcutMode::Smart {
             self.pending_smart_gui = None;
@@ -783,49 +844,50 @@ impl WorkInputTranslator {
         })
     }
 
-    /// Translates a keyboard event, queues what it means onto `controller` and hands each queued
-    /// input to `send` before the next one is queued. A key the queue refuses is not counted as
-    /// held, one whose release it refuses still is; the Win key of a chord stays held when only
-    /// the other key is refused, as on the keyboard. [`TranslatedKey::ReleaseInput`] queues
-    /// nothing: the caller releases what is held.
+    /// Translates a keyboard event and queues what it means into `sink`. A key the queue refuses is
+    /// not counted as held, one whose release it refuses still is; the Win key of a chord stays held
+    /// when only the other key is refused, as on the keyboard. A key that isn't down there can't
+    /// come up there, and counts as let go. [`TranslatedKey::ReleaseInput`] queues nothing: the
+    /// caller releases what is held.
     pub fn queue_sdl_key(
         &mut self,
-        controller: &mut WindowController,
+        sink: &mut impl KeySink,
         scancode: SDL_Scancode,
         modifiers: SDL_Keymod,
         down: bool,
         repeat: bool,
-        mut send: impl FnMut(&mut WindowController, InputId),
     ) -> Result<TranslatedKey, WindowError> {
-        let was_held = sdl_scancode_to_hid(self.meant_key(scancode, modifiers).0)
+        let was_held = sdl_scancode_to_hid(self.meant_key(scancode, modifiers, down && !repeat).0)
             .is_some_and(|code| self.held_remote_keys.contains(&code));
         let dispatch = self.translate_key_stateful(scancode, modifiers, down, repeat);
-        let mut queue = |controller: &mut WindowController, code: u16, down: bool| {
-            let id = controller.queue_key(u32::from(code), down)?;
-            send(controller, id);
-            Ok(())
+        let queue = |sink: &mut _, code, down| match KeySink::queue(sink, code, down) {
+            Err(WindowError::InvalidAction) if !down => Ok(()),
+            queued => queued,
         };
         for code in dispatch.modifier_releases {
-            if queue(controller, code, false).is_err() {
+            if queue(sink, code, false).is_err() {
                 self.held_remote_keys.insert(code);
             }
         }
         for code in dispatch.modifier_presses {
-            if queue(controller, code, true).is_err() {
+            if queue(sink, code, true).is_err() {
                 self.held_remote_keys.remove(&code);
                 // Still to be sent, with the next key of the chord.
                 self.pending_smart_gui = Some(code);
             }
         }
-        if let TranslatedKey::HidKey { code, down } = dispatch.key
-            && let Err(err) = queue(controller, code, down)
-        {
-            if was_held {
-                self.held_remote_keys.insert(code);
-            } else {
-                self.held_remote_keys.remove(&code);
+        if let TranslatedKey::HidKey { code, down } = dispatch.key {
+            if down && !is_hid_modifier(code) {
+                self.press_modifiers(sink);
             }
-            return Err(err);
+            if let Err(err) = queue(sink, code, down) {
+                if was_held {
+                    self.held_remote_keys.insert(code);
+                } else {
+                    self.held_remote_keys.remove(&code);
+                }
+                return Err(err);
+            }
         }
         Ok(dispatch.key)
     }
@@ -888,6 +950,25 @@ pub fn sdl_mouse_button_to_work(button: u8) -> Option<u16> {
     }
 }
 
+/// What a digit or the point on the numeric pad stands for without Num Lock. The 5 has no
+/// meaning then.
+fn pad_key_without_num_lock(scancode: SDL_Scancode) -> Option<SDL_Scancode> {
+    Some(match scancode {
+        SDL_SCANCODE_KP_0 => SDL_SCANCODE_INSERT,
+        SDL_SCANCODE_KP_1 => SDL_SCANCODE_END,
+        SDL_SCANCODE_KP_2 => SDL_SCANCODE_DOWN,
+        SDL_SCANCODE_KP_3 => SDL_SCANCODE_PAGEDOWN,
+        SDL_SCANCODE_KP_4 => SDL_SCANCODE_LEFT,
+        SDL_SCANCODE_KP_5 => SDL_SCANCODE_UNKNOWN,
+        SDL_SCANCODE_KP_6 => SDL_SCANCODE_RIGHT,
+        SDL_SCANCODE_KP_7 => SDL_SCANCODE_HOME,
+        SDL_SCANCODE_KP_8 => SDL_SCANCODE_UP,
+        SDL_SCANCODE_KP_9 => SDL_SCANCODE_PAGEUP,
+        SDL_SCANCODE_KP_PERIOD => SDL_SCANCODE_DELETE,
+        _ => return None,
+    })
+}
+
 /// Maps an SDL3 scancode directly to its USB HID Usage Page 0x07 code.
 /// SDL3 scancode values are defined directly from USB HID Usage Page 0x07, so we
 /// filter strictly to the wire-accepted ranges (`0x04..=0xA4` and `0xE0..=0xE7`)
@@ -917,6 +998,40 @@ mod tests {
             WindowId,
         },
     };
+
+    /// The way to a PC that takes every key at once, or leaves it in the queue.
+    struct Way<'a> {
+        controller: &'a mut WindowController,
+        sends: bool,
+    }
+
+    impl KeySink for Way<'_> {
+        fn holds(&self, code: u16) -> bool {
+            self.controller.holds_key(u32::from(code))
+        }
+
+        fn queue(&mut self, code: u16, down: bool) -> Result<(), WindowError> {
+            let id = self.controller.queue_key(u32::from(code), down)?;
+            if self.sends {
+                self.controller.dispatch(id)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn to_pc(controller: &mut WindowController) -> Way<'_> {
+        Way {
+            controller,
+            sends: true,
+        }
+    }
+
+    fn into_queue(controller: &mut WindowController) -> Way<'_> {
+        Way {
+            controller,
+            sends: false,
+        }
+    }
 
     fn ready_controller() -> (WindowController, SurfaceKey) {
         let mut controller = WindowController::new();
@@ -980,17 +1095,13 @@ mod tests {
         let mut translator = WorkInputTranslator::new();
 
         // Normal key A (HID 0x04) queues and becomes held after dispatch.
-        let dispatch = |controller: &mut WindowController, id| {
-            controller.dispatch(id).unwrap();
-        };
         translator
             .queue_sdl_key(
-                &mut controller,
+                &mut to_pc(&mut controller),
                 SDL_SCANCODE_A,
                 SDL_KMOD_NONE,
                 true,
                 false,
-                dispatch,
             )
             .unwrap();
         assert_eq!(controller.held_inputs().len(), 1);
@@ -998,7 +1109,13 @@ mod tests {
         // Ctrl+Alt+Shift+R intercepts locally and releases held keys immediately.
         let mods = SDL_KMOD_LCTRL | SDL_KMOD_LALT | SDL_KMOD_LSHIFT;
         let release = translator
-            .queue_sdl_key(&mut controller, SDL_SCANCODE_R, mods, true, false, dispatch)
+            .queue_sdl_key(
+                &mut to_pc(&mut controller),
+                SDL_SCANCODE_R,
+                mods,
+                true,
+                false,
+            )
             .unwrap();
         assert_eq!(release, TranslatedKey::ReleaseInput);
         translator.release_all_held(&mut controller);
@@ -1549,28 +1666,23 @@ mod tests {
 
         // Also verify queue_sdl_key queues the held modifier release onto WindowController.
         let (mut controller, _) = ready_controller();
-        let dispatch = |controller: &mut WindowController, id| {
-            controller.dispatch(id).unwrap();
-        };
         translator
             .queue_sdl_key(
-                &mut controller,
+                &mut to_pc(&mut controller),
                 SDL_SCANCODE_LALT,
                 SDL_KMOD_NONE,
                 true,
                 false,
-                dispatch,
             )
             .unwrap();
         assert_eq!(controller.held_inputs().len(), 1);
         let tab = translator
             .queue_sdl_key(
-                &mut controller,
+                &mut to_pc(&mut controller),
                 SDL_SCANCODE_TAB,
                 SDL_KMOD_LALT,
                 true,
                 false,
-                dispatch,
             )
             .unwrap();
         assert_eq!(tab, TranslatedKey::Ignored);
@@ -1811,15 +1923,23 @@ mod tests {
             .shortcut_policy_mut()
             .set_mode(WorkShortcutMode::Smart);
         let (mut controller, _surface) = ready_controller();
+        translator
+            .queue_sdl_key(
+                &mut to_pc(&mut controller),
+                SDL_SCANCODE_LALT,
+                SDL_KMOD_NONE,
+                true,
+                false,
+            )
+            .unwrap();
         // Press LGUI (deferred in Smart mode).
         assert_eq!(
             translator.queue_sdl_key(
-                &mut controller,
+                &mut into_queue(&mut controller),
                 SDL_SCANCODE_LGUI,
                 SDL_KMOD_NONE,
                 true,
                 false,
-                |_, _| {},
             ),
             Ok(TranslatedKey::Ignored)
         );
@@ -1836,12 +1956,11 @@ mod tests {
         assert!(
             translator
                 .queue_sdl_key(
-                    &mut controller,
+                    &mut into_queue(&mut controller),
                     SDL_SCANCODE_E,
                     SDL_KMOD_LGUI,
                     true,
                     false,
-                    |_, _| {},
                 )
                 .is_err()
         );
@@ -1855,12 +1974,11 @@ mod tests {
         assert!(
             translator
                 .queue_sdl_key(
-                    &mut controller,
+                    &mut into_queue(&mut controller),
                     SDL_SCANCODE_E,
                     SDL_KMOD_LGUI,
                     true,
                     false,
-                    |_, _| {},
                 )
                 .is_err()
         );
@@ -1871,15 +1989,76 @@ mod tests {
         translator.held_remote_keys.insert(0xE2);
         translator
             .queue_sdl_key(
-                &mut controller,
+                &mut into_queue(&mut controller),
                 SDL_SCANCODE_TAB,
                 SDL_KMOD_LALT,
                 true,
                 false,
-                |_, _| {},
             )
             .unwrap();
         assert!(translator.held_remote_keys().contains(&0xE2));
+    }
+
+    /// Keys as they come out, and which of them are down there.
+    #[derive(Default)]
+    struct Keys {
+        log: Vec<(u16, bool)>,
+        down: BTreeSet<u16>,
+    }
+
+    impl KeySink for Keys {
+        fn holds(&self, code: u16) -> bool {
+            self.down.contains(&code)
+        }
+
+        fn queue(&mut self, code: u16, down: bool) -> Result<(), WindowError> {
+            if down {
+                self.down.insert(code);
+            } else if !self.down.remove(&code) {
+                return Err(WindowError::InvalidAction);
+            }
+            self.log.push((code, down));
+            Ok(())
+        }
+    }
+
+    /// The window had no input for a moment. A Shift that went down before it writes a capital
+    /// after it, and Ctrl+S doesn't write an S into the text.
+    #[test]
+    fn a_modifier_held_through_a_gap_goes_down_again_with_the_next_key_only() {
+        let (mut controller, _surface) = ready_controller();
+        let mut translator = WorkInputTranslator::new();
+        let mut pc = Keys::default();
+        let key = |translator: &mut WorkInputTranslator, pc: &mut Keys, scancode, down| {
+            translator
+                .queue_sdl_key(pc, scancode, SDL_KMOD_NONE, down, false)
+                .unwrap();
+        };
+        for scancode in [SDL_SCANCODE_LSHIFT, SDL_SCANCODE_LALT, SDL_SCANCODE_A] {
+            key(&mut translator, &mut pc, scancode, true);
+        }
+        translator.let_go(&mut controller);
+        assert!(!translator.is_released_locally());
+        let mut pc = Keys::default();
+        // Somebody still holds the A. It writes nothing until it is pressed again.
+        translator
+            .queue_sdl_key(&mut pc, SDL_SCANCODE_A, SDL_KMOD_NONE, true, true)
+            .unwrap();
+        // Neither the A nor the Alt is down there any more.
+        for scancode in [SDL_SCANCODE_A, SDL_SCANCODE_LALT] {
+            key(&mut translator, &mut pc, scancode, false);
+        }
+        assert_eq!(pc.log, []);
+        key(&mut translator, &mut pc, SDL_SCANCODE_B, true);
+        key(&mut translator, &mut pc, SDL_SCANCODE_C, true);
+        assert_eq!(pc.log, [(0xE1, true), (0x05, true), (0x06, true)]);
+        for scancode in [SDL_SCANCODE_LSHIFT, SDL_SCANCODE_B, SDL_SCANCODE_C] {
+            key(&mut translator, &mut pc, scancode, false);
+        }
+        assert_eq!(pc.log[3..], [(0xE1, false), (0x05, false), (0x06, false)]);
+        assert!(translator.held_remote_keys().is_empty());
+        translator.press_modifiers(&mut pc);
+        assert_eq!(pc.log.len(), 6);
     }
 
     /// nightjar#311: a game stream swapped Command and Option, a Work window did not.
@@ -1926,5 +2105,30 @@ mod tests {
         let plain =
             translator.translate_key_stateful(SDL_SCANCODE_LGUI, SDL_KMOD_LGUI, true, false);
         assert_eq!(plain.key, hid(0xE3, true));
+    }
+
+    #[test]
+    fn the_numeric_pad_follows_num_lock() {
+        let mut translator = WorkInputTranslator::new();
+        let mut key = |scancode, modifiers, down| {
+            translator
+                .translate_key_stateful(scancode, modifiers, down, false)
+                .key
+        };
+        let sent = |code, down| TranslatedKey::HidKey { code, down };
+        let (on, off) = (SDL_KMOD_NUM, SDL_KMOD_NONE);
+        assert_eq!(key(SDL_SCANCODE_KP_7, on, true), sent(0x5f, true));
+        // Switched off while the key is down: the same key comes up.
+        assert_eq!(key(SDL_SCANCODE_KP_7, off, false), sent(0x5f, false));
+        if cfg!(target_os = "macos") {
+            assert_eq!(key(SDL_SCANCODE_KP_7, off, true), sent(0x5f, true));
+            return;
+        }
+        assert_eq!(key(SDL_SCANCODE_KP_7, off, true), sent(0x4a, true));
+        assert_eq!(key(SDL_SCANCODE_KP_7, on, false), sent(0x4a, false));
+        assert_eq!(key(SDL_SCANCODE_KP_PERIOD, off, true), sent(0x4c, true));
+        assert_eq!(key(SDL_SCANCODE_KP_5, off, true), TranslatedKey::Ignored);
+        assert_eq!(key(SDL_SCANCODE_KP_5, on, true), sent(0x5d, true));
+        assert_eq!(key(SDL_SCANCODE_KP_PLUS, off, true), sent(0x57, true));
     }
 }

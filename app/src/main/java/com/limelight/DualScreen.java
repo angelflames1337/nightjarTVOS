@@ -54,12 +54,14 @@ final class DualScreen {
     }
 
     /**
-     * Where a stream keeps its decoder's crashes and the marker that it is running. The second one has its own: in the
-     * first's it would take that stream, which runs in another process, for one that crashed.
+     * Where a stream keeps its decoder's crashes and the marker that it is running. The second one has its own, and so
+     * has each split screen side: in a shared one a process that looks at it (the other side as it starts, or Home) would
+     * take a stream that runs in another process for one that crashed.
      */
     static SharedPreferences crashRecord(Game game) {
-        return game.getSharedPreferences(
-                isSecond(game.getIntent()) ? "DecoderTombstoneSecond" : "DecoderTombstone", Context.MODE_PRIVATE);
+        Intent intent = game.getIntent();
+        String own = isSecond(intent) ? "Second" : SplitScreen.isSide(intent) ? "Split" + (SplitScreen.side(intent) + 1) : "";
+        return game.getSharedPreferences("DecoderTombstone" + own, Context.MODE_PRIVATE);
     }
 
     /** A settings change made from a stream (its menu, its touch mode, its overlay). */
@@ -70,11 +72,12 @@ final class DualScreen {
     /**
      * Saves a change a stream made to its settings, unless the stream is the second screen's: its process
      * holds the settings as they were when it started, so a write from it would undo whatever the first
-     * screen changed since. The second screen keeps its change in memory for its own stream. Every
+     * screen changed since. The second screen keeps its change in memory for its own stream. The
+     * same goes for a split screen side ({@link SplitScreen}), whose process is its own too. Every
      * settings write from a stream goes through here. Returns whether the change was saved.
      */
     static boolean saveSettings(SharedPreferences prefs, Intent intent, SettingsChange change) {
-        if (isSecond(intent)) {
+        if (isSecond(intent) || SplitScreen.isSide(intent)) {
             return false;
         }
         SharedPreferences.Editor editor = prefs.edit();
@@ -197,6 +200,7 @@ final class DualScreen {
                 .putExtra(Game.EXTRA_APP_UUID, appUuid);
         intent.removeExtra(Game.EXTRA_REPLACED_APP_NAME);
         intent.removeExtra(Game.EXTRA_MAGNIFIER_OPEN);
+        intent.removeExtra(GameRecovery.EXTRA_RECOVERY_RELAUNCH);
         intent.removeExtra(GameVideoOutput.EXTRA_OUTPUT_DISPLAY);
         LaunchSource.put(intent, LaunchSource.DUAL_SCREEN);
         launch(game, intent, second.getDisplayId());

@@ -17,6 +17,7 @@ import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiException;
 import com.limelight.nativeapi.NativeWorkstation;
 import com.limelight.nativeapi.NativeWorkstationAgent;
+import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.jni.Json;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -48,6 +49,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * Owns the explicit Work destination lifecycle: it projects {@link NativeWorkstation.Status}
@@ -101,11 +103,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
     private static final Map<WorkHostState, WeakReference<WorkSessionController>> ACTIVE_BY_STATE =
             Collections.synchronizedMap(new WeakHashMap<>());
 
-    /** Whether any Workstation session is open, also one paused under a file picker or another screen. */
-    public static boolean isAnyLive() {
-        return !ACTIVE_BY_STATE.isEmpty();
-    }
-
     /** Returns the live controller owning {@code state}, or null when none is bound. */
     @Nullable
     public static WorkSessionController forState(@Nullable WorkHostState state) {
@@ -139,6 +136,15 @@ public final class WorkSessionController implements WorkHostState.Listener {
     private volatile boolean agentControlAllowed;
     private final AtomicLong agentAuthGeneration = new AtomicLong(0L);
     private volatile LongSupplier externalAuthEpoch = () -> 0L;
+    private final WorkWindowSearch windowSearch = new WorkWindowSearch();
+    /** Tests set their own. */
+    LongSupplier clockNs = System::nanoTime;
+    /**
+     * Before this version a list of programs that can't be read ends Work on the PC, and it can't be
+     * read while a program shows a dialog, a menu or a tool tip.
+     */
+    private static final String LISTS_SAFELY = "8.1.1";
+    private volatile Supplier<String> hostVersion = () -> null;
     private volatile BooleanSupplier externalAuthAllowed = () -> true;
     private final AtomicBoolean agentSafetyReaperStarted = new AtomicBoolean(false);
     private volatile long agentSafetyShutdownTimeoutMs = AGENT_SAFETY_SHUTDOWN_TIMEOUT_MS;
@@ -196,8 +202,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
     private boolean videoBound;
     private volatile boolean videoHostStopped;
     private boolean inputRequested;
-    private boolean inputHostStopped;
-    private boolean inputHostRefused;
     private boolean playbackRequested;
     private boolean clipboardRequested;
     private boolean lastClipboardRead;
@@ -556,14 +560,20 @@ public final class WorkSessionController implements WorkHostState.Listener {
         this.videoDecoder.setPresentationListener(new WorkVideoDecoder.FramePresentationListener() {
             @Override
             public boolean onFrameRendered(long window, long incarnation, long revision,
-                                           int width, int height) {
+                                           int width, int height,
+                                           int frameWidth, int frameHeight) {
                 return WorkSessionController.this.onVideoFrameRendered(window, incarnation,
-                        revision, width, height);
+                        revision, width, height, frameWidth, frameHeight);
             }
 
             @Override
             public void onPresentationBlanked(long window) {
                 WorkSessionController.this.onVideoSurfaceBlanked(window);
+            }
+
+            @Override
+            public void onWindowChanging(long window) {
+                WorkSessionController.this.blankSurface(window, true);
             }
         });
         this.audioPlayer = audioPlayer != null ? audioPlayer : new WorkAudioPlayer();
@@ -834,13 +844,12 @@ public final class WorkSessionController implements WorkHostState.Listener {
         }
     }
 
-    /** Clears non-refused host-stopped input latch when the user focuses or taps the surface. */
+    /** Brings an input back that the PC refused or ended, when the user focuses or taps the surface. */
     public void onUserSurfaceInteraction() {
         if (released || paused || manualInputReleased || state.isInputReleased()) return;
-        if (inputHostStopped && !inputHostRefused) {
-            inputHostStopped = false;
-            inputRequested = false;
-            if (bridge.isConnected()) syncLiveMediaGrants();
+        if (bridge.isConnected() && bridge.isInputHeldBack()) {
+            bridge.chooseWindow();
+            syncLiveMediaGrants();
         }
     }
 
@@ -934,7 +943,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
     }
 
     private boolean onVideoFrameRendered(long window, long incarnation, long revision,
-                                         int width, int height) {
+                                         int width, int height, int frameWidth, int frameHeight) {
         if (!bridge.isConnected() || released || paused) return false;
         final WorkHostState.AttachmentIdentity identity = state.currentAttachmentIdentity();
         if (identity == null) return false;
@@ -954,11 +963,13 @@ public final class WorkSessionController implements WorkHostState.Listener {
             WorkSurfaceHost primary = boundPrimarySurface;
             if (primary != null && (primary.surfaceId() == 0L || primary.surfaceId() == window
                     || !hasExternalDisplay(window))) {
+                primary.setFrameSize(frameWidth, frameHeight);
                 primary.setSurfaceTarget(window, incarnation, width, height);
                 primary.setBlanked(false);
             }
             if (presentation != null) {
-                presentation.setSurfaceIncarnation(window, incarnation);
+                presentation.setPicture(window, incarnation, width, height,
+                        frameWidth, frameHeight);
                 presentation.setBlanked(window, false);
             }
             syncLiveMediaGrants();
@@ -967,6 +978,11 @@ public final class WorkSessionController implements WorkHostState.Listener {
     }
 
     private void onVideoSurfaceBlanked(long window) {
+        blankSurface(window, false);
+    }
+
+    /** {@code soon}: the first picture of another window is about to take the place. */
+    private void blankSurface(long window, boolean soon) {
         long inc = (window == 0L || window == presentedWindow) ? presentedIncarnation : 0L;
         if (window == 0L || window == presentedWindow) {
             presentedWindow = 0L;
@@ -981,10 +997,14 @@ public final class WorkSessionController implements WorkHostState.Listener {
             WorkSurfaceHost primary = boundPrimarySurface;
             if (primary != null && (window == 0L || primary.surfaceId() == 0L
                     || primary.surfaceId() == window)) {
-                primary.setBlanked(true);
-                primary.setSurfaceTarget(0L, 0L, 0, 0);
+                if (soon) {
+                    primary.setBlankedSoon();
+                } else {
+                    primary.setBlanked(true);
+                    primary.setSurfaceTarget(0L, 0L, 0, 0);
+                }
             }
-            if (window == 0L || inputRouter.surfaceId() == window) {
+            if (!soon && (window == 0L || inputRouter.surfaceId() == window)) {
                 inputRouter.setSurface(0L, 0L, 0, 0);
             }
             if (presentation != null) {
@@ -1113,6 +1133,11 @@ public final class WorkSessionController implements WorkHostState.Listener {
      */
     public void setAgentAuthAllowedSupplier(@Nullable BooleanSupplier supplier) {
         this.externalAuthAllowed = supplier == null ? () -> true : supplier;
+    }
+
+    /** Reads the PC's Rubylight version, null while it is unknown. */
+    public void setHostVersionSupplier(@NonNull Supplier<String> supplier) {
+        hostVersion = supplier;
     }
 
     /** Viewers keep the status banner. The toolbar HUD includes an unconditional takeover chip. */
@@ -1503,6 +1528,11 @@ public final class WorkSessionController implements WorkHostState.Listener {
         act("launch app", () -> state.launchApp(appId));
     }
 
+    /** Starts a program of the list, or answers in the window bar if it runs already. */
+    public void openApp(long appId) {
+        act("launch app", () -> showOrStartAgain(appId, true));
+    }
+
     public void closeAppWindow(long appId) {
         act("close window", () -> state.closeAppWindow(appId));
     }
@@ -1664,11 +1694,8 @@ public final class WorkSessionController implements WorkHostState.Listener {
             } else {
                 releasedByFocusLoss = false;
             }
-        } else if (!manualInputReleased && !state.isInputReleased()
-                && inputHostStopped && !inputHostRefused) {
-            inputHostStopped = false;
-            inputRequested = false;
-            if (bridge.isConnected()) syncLiveMediaGrants();
+        } else {
+            onUserSurfaceInteraction();
         }
         maybeFlushPendingClipboardFileOp();
     }
@@ -1690,8 +1717,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
         else inputRouter.takeInput();
         videoHostStopped = false;
         inputRequested = false;
-        inputHostStopped = false;
-        inputHostRefused = false;
+        if (bridge.isConnected() && bridge.isInputHeldBack()) bridge.chooseWindow();
         playbackRequested = false;
         clipboardRequested = false;
         lastClipboardRead = false;
@@ -3068,8 +3094,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
             videoBound = true;
             // Installing a new VideoLease retires prior input/playback/clipboard consents on host.
             inputRequested = false;
-            inputHostStopped = false;
-            inputHostRefused = false;
             playbackRequested = false;
             clipboardRequested = false;
             clipboardHostStopped = false;
@@ -3107,8 +3131,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
         }
         if ("bound".equals(event) && "input".equals(service)) {
             inputRequested = true;
-            inputHostStopped = false;
-            inputHostRefused = false;
         }
         if ("bound".equals(event) && "clipboard".equals(service)) {
             clipboardHostStopped = false;
@@ -3129,12 +3151,9 @@ public final class WorkSessionController implements WorkHostState.Listener {
             }
         }
         if ((isStopped || isRefused) && "input".equals(service)) {
+            // The native session let go of everything on the PC and says when to ask again. What is
+            // held down here stays: releaseInput would end the sound and the picture's proof too.
             inputRequested = false;
-            inputHostStopped = true;
-            if (isRefused) {
-                inputHostRefused = true;
-            }
-            inputRouter.releaseHeldInput();
         }
         if ("bound".equals(event) && "microphone".equals(service)) {
             microphoneBound = true;
@@ -3170,15 +3189,51 @@ public final class WorkSessionController implements WorkHostState.Listener {
         }
     }
 
+    /** Names the side Work's picture fails on and what helps. */
+    @Nullable
+    private String whyBlank(@Nullable String noPicture, boolean noWindow) {
+        if ("refused".equals(noPicture)) {
+            return str("ws_no_picture_refused", "The PC can’t show Work right now.");
+        }
+        if ("useless_answer".equals(noPicture)) {
+            return str("ws_no_picture_answer", "Nightjar can’t use the PC’s answer.");
+        }
+        if ("not_shown".equals(noPicture)) {
+            return str("ws_no_picture_not_shown", "This device can’t show the picture of Work.");
+        }
+        if ("none_came".equals(noPicture)) {
+            return str("ws_no_picture_none_came", "No picture has come from the PC yet.");
+        }
+        return noWindow ? str("ws_no_window", "No window open in Work") : null;
+    }
+
+    @Nullable
+    private String whatWasLost(@Nullable String typingNote) {
+        if ("lost".equals(typingNote)) {
+            return str("ws_typing_lost",
+                    "Some of what you typed or clicked may not have reached the PC.");
+        }
+        return "tap".equals(typingNote)
+                ? str("ws_typing_tap", "Your typing doesn’t reach this window right now.") : null;
+    }
+
     private void syncLiveMediaGrants() {
         if (released || paused) return;
         boolean attached = bridge.isConnected() && state.hasAttachment()
                 && !state.isDetached() && !state.isBlocked() && !state.isEnded();
         boolean noWindow = attached && bridge.isNoWindowOpen();
         if (boundPrimarySurface != null) {
-            boundPrimarySurface.setBlankMessage(
-                    noWindow ? str("ws_no_window", "No window open in Work") : null);
+            boundPrimarySurface.setBlankMessage(attached ? whyBlank(bridge.noPicture(), noWindow)
+                    : null);
+            boolean types = attached && state.grants().control && !state.isInputReleased();
+            boundPrimarySurface.setTypingNote(types ? whatWasLost(bridge.typingNote()) : null);
         }
+        WorkWindowSwitcher switcher = host.windowSwitcher();
+        if (switcher != null) {
+            switcher.setWindows(attached ? bridge.windowShown() : 0,
+                    attached ? bridge.openWindows() : 0);
+        }
+        lookForNewWindows(attached, noWindow);
         boolean inputReleased = state.isInputReleased();
         if (!attached) {
             videoRequested = false;
@@ -3202,8 +3257,9 @@ public final class WorkSessionController implements WorkHostState.Listener {
         }
 
         // 2. Focused presented surface input negotiation (BeginInput) — only after rendered frame.
-        if (attached && !noWindow && !inputReleased && state.grants().control && !inputHostStopped
-                && !inputRequested && !bridge.isInputLive() && !bridge.isNegotiationInFlight()) {
+        if (attached && !noWindow && !inputReleased && state.grants().control
+                && !bridge.isInputHeldBack() && !inputRequested && !bridge.isInputLive()
+                && !bridge.isNegotiationInFlight()) {
             long[] target = resolvePresentedInputTarget();
             if (target != null) {
                 bridge.focusSurface(target[0], target[1]);
@@ -3615,8 +3671,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
         videoBound = false;
         videoHostStopped = false;
         inputRequested = false;
-        inputHostStopped = false;
-        inputHostRefused = false;
         presentedWindow = 0L;
         presentedIncarnation = 0L;
         presentedRevision = 0L;
@@ -3940,7 +3994,12 @@ public final class WorkSessionController implements WorkHostState.Listener {
                     if (context != null && WorkFreeformLauncher.launch(context, app.appId, null)) {
                         return;
                     }
-                    state.launchApp(app.appId);
+                    if ("running".equals(app.state)) showOrStartAgain(app.appId, false);
+                    else state.launchApp(app.appId);
+                }
+
+                @Override public void onNextWindow() {
+                    if (bridge.isConnected() && videoBound && !released) bridge.showNextWindow();
                 }
 
                 @Override public void onSelectDisplay(@NonNull WorkHostState.Display display) {
@@ -3968,6 +4027,65 @@ public final class WorkSessionController implements WorkHostState.Listener {
                     state.setPresentationKind(WorkHostState.PresentationKind.FULL_DESKTOP);
                 }
             };
+
+    private long nowMs() {
+        return clockNs.getAsLong() / 1_000_000L;
+    }
+
+    @Override
+    public void onAppLaunched(long appId) {
+        if (state.presentationKind() == WorkHostState.PresentationKind.FULL_DESKTOP) return;
+        if (HostCapabilities.rubylightAtLeast(hostVersion.get(), LISTS_SAFELY)) {
+            windowSearch.start(appId, nowMs());
+        } else {
+            windowSearch.forget(appId);
+        }
+    }
+
+    /** Beside input and picture, until every program started here has its window. */
+    private void lookForNewWindows(boolean attached, boolean noWindow) {
+        if (!attached || state.presentationKind() == WorkHostState.PresentationKind.FULL_DESKTOP) {
+            windowSearch.clear();
+            return;
+        }
+        long now = nowMs();
+        windowSearch.windows(bridge.openWindows(), noWindow, now);
+        if (!windowSearch.read(now)) return;
+        state.readApps(apps -> {
+            if (apps == null) windowSearch.failed();
+            else if (windowSearch.listed(apps, nowMs())) findNewWindow();
+        });
+    }
+
+    private void findNewWindow() {
+        if (bridge.isConnected() && !released) bridge.findNewWindow();
+    }
+
+    /** The list may be old: a program that says "running" can be closed by now, and the other way round. */
+    private void showOrStartAgain(long appId, boolean elsewhere) {
+        state.readApps(apps -> {
+            if (apps == null) {
+                state.refreshApps();
+                return;
+            }
+            WorkHostState.App found = null;
+            for (WorkHostState.App app : apps) if (app.appId == appId) found = app;
+            if (found == null || !"running".equals(found.state)) {
+                // Without control the PC refuses a start, and that refusal ends the whole visit.
+                if (state.grants().control) state.launchApp(appId);
+                return;
+            }
+            boolean open = found.presentation != null;
+            WorkWindowSwitcher switcher = host.windowSwitcher();
+            if (elsewhere && switcher != null) switcher.answer(appId, open);
+            if (open && windowSearch.chosen(apps, appId, nowMs())) {
+                findNewWindow();
+                return;
+            }
+            if (!open) onAppLaunched(appId);
+            if (!elsewhere && switcher != null) switcher.explain(appId, open);
+        });
+    }
 
     @Override
     public void onWorkError(@NonNull String action, @NonNull NativeApiException error) {

@@ -2,7 +2,9 @@
 //! Every request is an object with an `op`; every answer is `{"ok": ...}` or `{"error": "invalid",
 //! "detail": why}`. The app's `GameInfoModelTest` and this module's test read the same contract file.
 //!
-//! - `{"op": "clean", "name": n, "game_id": id | null, "store": {"source", "id"} | null}`: `{"clean": text, "key": key, "steam": id | null}`
+//! - `{"op": "built_in"}`: `{"pictures": [{"bytes": n, "sha256": hex}]}`, the pictures a PC brings itself
+//! - `{"op": "clean", "name": n, "game_id": id | null, "store": {"source", "id"} | null}`: `{"clean": text, "key": key, "steam": id | null,
+//!   "game": bool}`; `game` is false for an entry never looked up by itself, such as the desktop
 //! - `{"op": "start", "game": {"name", "steam"}, "keys": {...}, "wants": {...}, "session": s | null,
 //!   "wall_secs": t, "now_ms": t}`: `{"job": job, "step": step}`
 //! - `{"op": "next", "job": job, "reply": {"status", "body", "retry_after"} | null, "now_ms": t}`:
@@ -16,13 +18,20 @@
 //!   `{"genres": [{"value", "count"}], "lengths": [{"value", "count"}], "shown": [place]}`
 //! - `{"op": "facts", "facts": f}`: `{"length": l | null, "hastily": h | null, "normally": h | null,
 //!   "completely": h | null}` with hours as text
+//! - `{"op": "find_games", "key": k, "words": w, "steam": id | null, "replies": [reply]}` with the replies so far:
+//!   `{"send": request}`, `{"got": {"games": [{"id", "name", "year"}], "first": id | null}}` or
+//!   `{"trouble": {"why": "key" | "offline" | "busy", "wait_ms": before the list asks by itself again}}`
+//! - `{"op": "find_covers", "key": k, "game": id, "page": p, "reply": reply | null}`: `{"send": request}`,
+//!   `{"got": {"covers": [{"id", "url", "thumb", "author"}], "more": bool}}` or `{"trouble": ...}`
 //! - `{"op": "files", "key": k, "url": u | null}`: `{"record": name, "image": name | null}`
 //! - `{"op": "redact", "text": t, "secrets": [s]}`: `{"text": t}`
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::built_in;
 use super::cache::{Facts, Record, image_file, record_file};
+use super::choices;
 use super::job::{Game, Job, Keys, Reply, Session, Wants};
 use super::library::{self, Length};
 use super::names;
@@ -32,6 +41,7 @@ use super::redact::redact;
 #[allow(clippy::large_enum_variant)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Call {
+    BuiltIn,
     Clean {
         name: String,
         #[serde(default)]
@@ -80,6 +90,21 @@ enum Call {
         #[serde(default)]
         url: Option<String>,
     },
+    FindGames {
+        key: String,
+        words: String,
+        #[serde(default)]
+        steam: Option<u64>,
+        #[serde(default)]
+        replies: Vec<Reply>,
+    },
+    FindCovers {
+        key: String,
+        game: u64,
+        page: u64,
+        #[serde(default)]
+        reply: Option<Reply>,
+    },
     Redact {
         text: String,
         secrets: Vec<String>,
@@ -96,6 +121,7 @@ struct StoreEntry {
 
 fn answer(call: Call) -> Value {
     match call {
+        Call::BuiltIn => json!({"pictures": built_in::BUILT_IN}),
         Call::Clean {
             name,
             game_id,
@@ -105,7 +131,8 @@ fn answer(call: Call) -> Value {
                 game_id.as_deref(),
                 store.as_ref().map(|s| (s.source.as_str(), s.id.as_str())),
             );
-            json!({"clean": names::clean(&name), "key": names::key(&name, steam), "steam": steam})
+            let game = steam.is_some() || !names::is_no_game(&name);
+            json!({"clean": names::clean(&name), "key": names::key(&name, steam), "steam": steam, "game": game})
         }
         Call::Start {
             game,
@@ -182,6 +209,18 @@ fn answer(call: Call) -> Value {
         Call::Files { key, url } => {
             json!({"record": record_file(&key), "image": url.as_deref().map(image_file)})
         }
+        Call::FindGames {
+            key,
+            words,
+            steam,
+            replies,
+        } => json!(choices::games(&key, &words, steam, &replies)),
+        Call::FindCovers {
+            key,
+            game,
+            page,
+            reply,
+        } => json!(choices::covers(&key, game, page, reply.as_ref())),
         Call::Redact { text, secrets } => {
             let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
             json!({"text": redact(&text, &secrets)})

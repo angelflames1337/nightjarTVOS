@@ -329,7 +329,8 @@ impl Launcher {
                     host,
                     app,
                     title,
-                    cover: entry.and_then(|e| cover_of(e, host, app)),
+                    entry,
+                    this_copy: true,
                     badge: match playing {
                         Some(console::Playing::Running) => Badge::Running,
                         Some(console::Playing::Suspended) => Badge::Suspended,
@@ -353,7 +354,8 @@ impl Launcher {
                     host: item.host,
                     app: item.app_id,
                     title: &item.title,
-                    cover: entry.and_then(|e| cover_of(e, item.host, item.app_id)),
+                    entry,
+                    this_copy: true,
                     badge: entry.map_or(Badge::None, badge_of),
                     game: entry.map_or_else(|| key.clone(), |e| e.key.clone()),
                     key,
@@ -598,14 +600,15 @@ impl Launcher {
         first: bool,
         commands: &mut Vec<Command>,
     ) -> bool {
-        let art = item
-            .cover
-            .and_then(|(host, app)| shown_cover_art(view, host, app, true));
-        let (host, app) = item.cover.unwrap_or((item.host, item.app));
+        let cover = item.cover(view.hosts);
+        let art = cover.and_then(|c| shown_cover_art(view, c.host, c.app, true));
+        let (host, app) = cover.map_or((item.host, item.app), |c| (c.host, c.app));
         let id = Id::unique(("cover-in", host, app));
-        let response = poster(ui, id, item.title, art, item.badge, caption, width);
-        if item.cover.is_some() {
-            request_cover(ui, view, host, app, &response, commands);
+        let (key, badge) = (&item.key, item.badge);
+        let response = poster(ui, key, id, item.title, art, badge, caption, width);
+        if ui.is_rect_visible(response.rect) {
+            let own = cover.is_some_and(|c| c.own);
+            request_listed_cover(ui, view, host, app, own, commands);
         }
         self.focus_card(&response, &item.key, &item.game, first);
         if response.has_focus() {
@@ -640,13 +643,34 @@ impl Launcher {
     }
 }
 
-/// The copy whose cover stands for a game on `host`: its own where it has one, else the best there is.
-fn cover_of(entry: &console::Entry, host: u64, app: u32) -> Option<(u64, u32)> {
-    let own = entry
-        .copies
-        .iter()
-        .find(|c| c.host == host && c.app_id == app && c.has_cover);
-    own.or_else(|| entry.cover()).map(|c| (c.host, c.app_id))
+/// Whether a copy of a game has a cover to show: its PC's, or a picture chosen on this device.
+fn has_cover(hosts: &Hosts, copy: &console::Copy) -> bool {
+    let chosen = |pc: &Host| pc.chosen_art(copy.app_id as i32).is_some();
+    copy.has_cover || hosts.get(copy.host).is_some_and(chosen)
+}
+
+/// The copy of a game whose cover stands for it.
+#[derive(Clone, Copy)]
+pub(super) struct CoverCopy {
+    pub host: u64,
+    pub app: u32,
+    /// Whether the cover is its own ([`has_cover`]), not one that was looked up.
+    pub own: bool,
+}
+
+/// The copy whose cover stands for a game, if one has a cover. One that was looked up only stands in where
+/// no copy has its own.
+pub(super) fn cover_of(hosts: &Hosts, entry: &console::Entry) -> Option<CoverCopy> {
+    let found = |c: &console::Copy| {
+        let pc = hosts.get(c.host);
+        pc.is_some_and(|pc| pc.found_cover(c.app_id as i32))
+    };
+    let own = entry.cover_among(|copy| has_cover(hosts, copy));
+    own.or_else(|| entry.cover_among(found)).map(|c| CoverCopy {
+        host: c.host,
+        app: c.app_id,
+        own: own.is_some(),
+    })
 }
 
 /// What the store of a game's copy on `host` has to finish first.
@@ -662,8 +686,10 @@ pub(super) struct CoverItem<'a> {
     pub host: u64,
     pub app: u32,
     pub title: &'a str,
-    /// The PC and app its art is from, if one has any.
-    pub cover: Option<(u64, u32)>,
+    /// The game in the library, whose cover it shows, if it is still there.
+    pub entry: Option<&'a console::Entry>,
+    /// Whether it stands for the very copy it opens, whose cover then comes first.
+    pub this_copy: bool,
     pub badge: Badge,
     /// Its focus key on this page.
     pub key: String,
@@ -680,12 +706,26 @@ impl<'a> CoverItem<'a> {
             host: best.host,
             app: best.app_id,
             title: &entry.title,
-            cover: entry.cover().map(|c| (c.host, c.app_id)),
+            entry: Some(entry),
+            this_copy: false,
             badge: badge_of(entry),
             key,
             game: entry.key.clone(),
             star: None,
         }
+    }
+
+    /// The copy its art is from, if one has any. Worked out for a card that is drawn: a shelf can hold
+    /// thousands of games.
+    fn cover(&self, hosts: &Hosts) -> Option<CoverCopy> {
+        let entry = self.entry?;
+        let (host, app) = (self.host, self.app);
+        let is_own = |c: &console::Copy| (c.host, c.app_id) == (host, app) && has_cover(hosts, c);
+        if self.this_copy && entry.copies.iter().any(is_own) {
+            let own = true;
+            return Some(CoverCopy { host, app, own });
+        }
+        cover_of(hosts, entry)
     }
 }
 

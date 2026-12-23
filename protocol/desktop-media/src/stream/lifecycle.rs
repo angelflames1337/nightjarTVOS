@@ -442,7 +442,7 @@ impl Streaming {
             menu_kept: MenuSettings::of(&settings),
             overlay: Overlay::default(),
             last_measures: overlay::Measures::default(),
-            decoder_fallback_notice: None,
+            software_decoding: Default::default(),
             hardware_poll: HardwarePoll::default(),
             hardware: None,
             power_watch: power_watch::PowerWatch::start(),
@@ -491,6 +491,7 @@ impl Streaming {
             curtain,
             pending_command: None,
             bitrate_busy: false,
+            bitrate_again: None,
             packed_hint_shown: false,
             bitrate_kbps,
             adaptive_bitrate: false,
@@ -585,6 +586,7 @@ impl Streaming {
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
             lut: color_lut,
+            split: None,
             lens: render::Lens::default(),
         };
         streaming.report_keyboard_layout();

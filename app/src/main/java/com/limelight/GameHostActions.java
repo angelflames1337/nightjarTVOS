@@ -7,7 +7,6 @@ import android.content.Intent;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -52,6 +51,8 @@ final class GameHostActions {
     private boolean latencyTestRunning;
     // Suspend game and Resume game in the stream menu, on a host that offers Quick Suspend.
     final com.limelight.ui.StreamMenuSuspendSection quickSuspend;
+    // Generated frames on Picture, on a PC with Lossless Scaling.
+    final com.limelight.ui.StreamMenuFrameGeneration frameGeneration;
     // Open Couch Party Audio sheet while shown over the stream; UI thread.
     private com.limelight.ui.PartyAudioSheet partyAudioSheet;
     private com.limelight.nativeapi.NativePartyAudio.State lastPartyAudioState;
@@ -67,6 +68,54 @@ final class GameHostActions {
         this.game = game;
         this.menu = menu;
         this.quickSuspend = new com.limelight.ui.StreamMenuSuspendSection(game, new QuickSuspendHost());
+        this.frameGeneration = new com.limelight.ui.StreamMenuFrameGeneration(game, new FrameGenerationHost());
+    }
+
+    private final class FrameGenerationHost implements com.limelight.ui.StreamMenuFrameGeneration.Host {
+        @Override public boolean offered() {
+            return game.conn != null && game.app.getRole() == NvApp.Role.STREAM
+                    && com.limelight.nativeapi.NativeFrameGeneration.hostOffers(game.conn.getHostDetails());
+        }
+
+        @Override public com.limelight.nativeapi.NativeApiClient client() {
+            return game.conn == null ? null : game.conn.nativeApiClient();
+        }
+
+        @Override public boolean background(Runnable task, long delayMs) {
+            try {
+                nativeMenuThread().schedule(task, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                return true;
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                // The stream is over.
+                return false;
+            }
+        }
+
+        @Override public void ui(Runnable task) {
+            game.runOnUiThread(() -> {
+                if (!game.isFinishing()) task.run();
+            });
+        }
+
+        @Override public void say(CharSequence text) {
+            if (game.foreground && game.connected && !game.isFinishing()) game.messages.alert(text, Toast.LENGTH_LONG);
+        }
+
+        @Override public void refreshMenu() {
+            menu.refreshStreamMenu();
+        }
+
+        @Override public void pick(CharSequence title, CharSequence[] names, int current, java.util.function.IntConsumer picked) {
+            if (!game.connected) return;
+            menu.showStreamDialog(new NavigationDialogBuilder(game)
+                    .setTitle(title)
+                    .setSingleChoiceItems(names, current, (dialog, which) -> {
+                        dialog.dismiss();
+                        picked.accept(which);
+                    })
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .create());
+        }
     }
 
     // Quick Suspend's reads and requests share the native menu thread with the audio switches and the Radeon panel.
@@ -106,6 +155,10 @@ final class GameHostActions {
 
         @Override public void onSuspended() {
             if (game.controllerHandler != null) game.controllerHandler.stopAllRumble();
+        }
+
+        @Override public void onNotPausedForSleep(com.limelight.nativeapi.NativeQuickSuspend refusal) {
+            NotPausedForSleep.keep(game, refusal.reason, refusal.antiCheat);
         }
 
         @Override public void onPausedChanged(boolean paused) {
@@ -1040,9 +1093,7 @@ final class GameHostActions {
                     }
                     if (!send) {
                         ClipData clip = ClipData.newPlainText(BuildConfig.BRAND_NAME, incoming);
-                        PersistableBundle extras = new PersistableBundle();
-                        extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
-                        clip.getDescription().setExtras(extras);
+                        com.limelight.utils.PcClips.mark(clip);
                         try {
                             clipboard.setPrimaryClip(clip);
                         } catch (RuntimeException e) {
@@ -1143,9 +1194,7 @@ final class GameHostActions {
         }
         try {
             ClipData clip = ClipData.newUri(game.getContentResolver(), BuildConfig.BRAND_NAME, ClipboardImages.share(game, image));
-            PersistableBundle extras = new PersistableBundle();
-            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
-            clip.getDescription().setExtras(extras);
+            com.limelight.utils.PcClips.mark(clip);
             clipboard.setPrimaryClip(clip);
         } catch (RuntimeException e) {
             ClipboardImages.discard(image);
@@ -1249,6 +1298,8 @@ final class GameHostActions {
                     public void onSelectionChanged(com.limelight.binding.audio.MicRoute.InputMode mode, boolean allowBluetoothMic) {
                         game.prefConfig.micInputDevice = mode.key;
                         game.prefConfig.micAllowBluetooth = allowBluetoothMic;
+                        // A split screen side writes no settings: its microphone goes with it to its next stream.
+                        if (SplitScreen.isSide(game.getIntent())) game.getIntent().putExtra(SplitScreen.EXTRA_MICROPHONE, mode.key);
                         DualScreen.saveSettings(
                                 android.preference.PreferenceManager.getDefaultSharedPreferences(game),
                                 game.getIntent(),

@@ -70,6 +70,7 @@ final class MediaCodecHdrControl {
             if (r.stopping) {
                 return;
             }
+            if (!enabled) MediaCodecOverlayReport.noteHdrBeforeSdr(r);
             if (r.packing != null) {
                 r.currentHdrMode = enabled;
                 r.currentHdrMetadata = enabled && hdrMetadata != null ? hdrMetadata.clone() : null;

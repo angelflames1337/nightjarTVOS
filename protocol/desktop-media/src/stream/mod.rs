@@ -78,6 +78,7 @@ mod output_watch;
 #[cfg(target_os = "linux")]
 mod pactl;
 pub mod spatial_sound;
+pub mod split;
 mod upscale;
 pub fn metalfx_supported() -> bool {
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
@@ -201,6 +202,7 @@ mod power_watch;
 mod render;
 pub use render::LensSupport;
 pub use render::display_of_monitor;
+mod software_badge;
 mod stats;
 use microphone_watch::{MICROPHONE_BUSY_EVERY, MicrophoneBusyWatch};
 
@@ -523,8 +525,8 @@ pub struct Streaming {
     pub overlay: Overlay,
     /// Structured measurements from the most recent overlay window.
     pub last_measures: overlay::Measures,
-    /// Persistent software-decode fallback notice retained for the lifetime of this stream.
-    decoder_fallback_notice: Option<String>,
+    /// That decoding fell back to software, and the badge that says so for a while.
+    software_decoding: software_badge::SoftwareDecoding,
     /// When to ask the host for its hardware readings, and the last sample while it may show.
     hardware_poll: HardwarePoll,
     hardware: Option<HardwareMetrics>,
@@ -614,6 +616,9 @@ pub struct Streaming {
     curtain: Option<launch_curtain::StreamCurtain>,
     pub pending_command: Option<usize>,
     pub bitrate_busy: bool,
+    /// The bitrate set while the PC still answered another request: it goes out after the answer.
+    /// Kept apart from the slider's, which the stream doctor's trial moves to its own.
+    bitrate_again: Option<u32>,
     /// The toast that packed full chroma's copies leave the decoder behind was shown (`doctor::packed_hint`).
     packed_hint_shown: bool,
     pub bitrate_kbps: u32,
@@ -767,6 +772,8 @@ pub struct Streaming {
     frame_warp: Option<frame_warp::Presenter>,
     /// Client-side 3D LUT color calibration state, GPU texture, and session A/B toggle.
     lut: lut::StreamLut,
+    /// This stream's half of a split screen, while it shares the window (`split`).
+    split: Option<split::SplitState>,
     /// The magnifier's lens over the picture, while the player has it open.
     lens: render::Lens,
 }

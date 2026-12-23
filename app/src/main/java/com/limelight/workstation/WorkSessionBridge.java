@@ -383,6 +383,16 @@ public interface WorkSessionBridge {
         return false;
     }
 
+    /**
+     * Why Work shows no picture or only an old one that stands still: {@code refused},
+     * {@code useless_answer}, {@code not_shown} or {@code none_came}. Null while one goes on or is
+     * still on its way, or no window is open.
+     */
+    @Nullable
+    default String noPicture() {
+        return null;
+    }
+
     /** True when a negotiated {@code RWBN} kind 5/6 video receiver is active. */
     default boolean isVideoLive() {
         return false;
@@ -396,6 +406,27 @@ public interface WorkSessionBridge {
     /** True when a {@code Service::Input} route is bound for the focused presented surface. */
     default boolean isInputLive() {
         return false;
+    }
+
+    /**
+     * Whether the PC refused or ended the window's input, and now isn't the time to ask for it again.
+     */
+    default boolean isInputHeldBack() {
+        return false;
+    }
+
+    /** The person tapped the window in use or came back to it. That brings its input back. */
+    default boolean chooseWindow() {
+        return controlChannel("{\"op\":\"choose_window\"}");
+    }
+
+    /**
+     * What the person has to hear about keys and taps that didn't reach the PC: {@code lost},
+     * {@code tap} if none arrives before the window is tapped, or null.
+     */
+    @Nullable
+    default String typingNote() {
+        return null;
     }
 
     /** True when a {@code Service::Clipboard} route is bound with clipboard-file read access. */
@@ -422,6 +453,26 @@ public interface WorkSessionBridge {
     /** Initiates authenticated {@code RWBN} kind 5/6 video negotiation. */
     default boolean beginVideo(boolean workspace) {
         return controlChannel("{\"op\":\"begin_video\",\"workspace\":" + workspace + "}");
+    }
+
+    /** Shows the next open window instead of the one on the screen. */
+    default boolean showNextWindow() {
+        return controlChannel("{\"op\":\"next_window\"}");
+    }
+
+    /** A window opened that the session doesn't know yet. It asks for all of them and shows the new one. */
+    default boolean findNewWindow() {
+        return controlChannel("{\"op\":\"find_window\"}");
+    }
+
+    /** How many windows are open in Work, 0 on the full desktop. */
+    default int openWindows() {
+        return 0;
+    }
+
+    /** Which of them is shown, counted from 1. */
+    default int windowShown() {
+        return 0;
     }
 
     /** Acknowledges that a decoded frame actually rendered onto a live surface. */

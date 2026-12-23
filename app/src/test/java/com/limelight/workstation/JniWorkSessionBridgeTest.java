@@ -8,6 +8,8 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import android.view.MotionEvent;
+import com.limelight.LimeLog;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.NativeWorkstation;
 import com.limelight.nvstream.jni.Json;
@@ -966,6 +968,19 @@ public class JniWorkSessionBridgeTest {
         assertEquals(2, nativeBridge.pointerAction);
         assertEquals(1, nativeBridge.pointerButton);
 
+        // The PC's numbers: left, middle, right, back, forward.
+        int[] buttons = {MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_TERTIARY,
+                MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_BACK, MotionEvent.BUTTON_FORWARD};
+        for (int number = 1; number <= buttons.length; number++) {
+            bridge.sendPointer(WorkSessionBridge.INPUT_DOWN, 7, 50f, 70f, buttons[number - 1], 1f);
+            assertEquals(1, nativeBridge.pointerAction);
+            assertEquals(number, nativeBridge.pointerButton);
+            bridge.sendPointer(WorkSessionBridge.INPUT_BUTTON_RELEASE, 7, 50f, 70f,
+                    buttons[number - 1], 0f);
+            assertEquals(2, nativeBridge.pointerAction);
+            assertEquals(number, nativeBridge.pointerButton);
+        }
+
         bridge.sendStylus(WorkSessionBridge.INPUT_DOWN, 8, 10f, 20f, 0.5f, 0f, 0f,
                 0x40, true);
         assertEquals(8L, nativeBridge.pointerWindow);
@@ -978,6 +993,11 @@ public class JniWorkSessionBridgeTest {
         int before = nativeBridge.pointerCount;
         bridge.sendPointer(WorkSessionBridge.INPUT_DOWN, 99, 1f, 1f, 1, 1f);
         assertEquals(before, nativeBridge.pointerCount);
+
+        // On the picture from before the last list. The native session has to hear of it.
+        bridge.sendPointer(WorkSessionBridge.INPUT_DOWN, 7L, 4L, 40f, 60f, 1, 1f);
+        assertEquals(before + 1, nativeBridge.pointerCount);
+        assertEquals(4L, nativeBridge.pointerIncarnation);
     }
 
     @Test public void releaseInputAndSnapshotCommandsForwardToNative() throws Exception {
@@ -1009,7 +1029,7 @@ public class JniWorkSessionBridgeTest {
         RecordingNative nativeBridge = new RecordingNative();
         nativeBridge.drainVideoStatus = JniWorkSessionBridge.VIDEO_DRAIN_OK;
         nativeBridge.drainVideoMeta = new long[]{
-                7L, 9L, 1L, 1280L, 720L, 1234L, 1L, 55L, 3L, 5L
+                7L, 9L, 1L, 1280L, 720L, 1234L, 1L, 55L, 3L, 5L, 624L, 441L
         };
         nativeBridge.drainAudioReply = (40_000_000L << 16) | 4L;
         nativeBridge.pollClipboardReply =
@@ -1026,6 +1046,8 @@ public class JniWorkSessionBridgeTest {
         assertEquals("h264", frame.codec);
         assertEquals(1280, frame.width);
         assertEquals(720, frame.height);
+        assertEquals(624, frame.windowWidth);
+        assertEquals(441, frame.windowHeight);
         assertEquals(1234L, frame.timestampUs);
         assertTrue(frame.idr);
         assertEquals(55L, frame.revision);
@@ -1049,6 +1071,9 @@ public class JniWorkSessionBridgeTest {
         assertNull(bridge.pollVideoFrame());
         assertTrue(Arrays.equals(new byte[5], Arrays.copyOf(firstBuffer, 5)));
         nativeBridge.drainVideoMeta[JniWorkSessionBridge.VIDEO_META_CODEC] = 1L;
+        nativeBridge.drainVideoMeta[JniWorkSessionBridge.VIDEO_META_WINDOW_HEIGHT] = 0L;
+        assertNull("a window without a size", bridge.pollVideoFrame());
+        nativeBridge.drainVideoMeta[JniWorkSessionBridge.VIDEO_META_WINDOW_HEIGHT] = 441L;
 
         nativeBridge.drainVideoStatus = JniWorkSessionBridge.VIDEO_DRAIN_EMPTY;
         assertNull(bridge.pollVideoFrame());
@@ -1241,16 +1266,50 @@ public class JniWorkSessionBridgeTest {
         nativeBridge.controlReply = "{\"ok\":" + SNAPSHOT_WITH_SURFACES + "}";
         assertTrue(bridge.beginVideo(false));
         nativeBridge.pollReply = "{\"ok\":{\"event\":\"video_waiting\",\"service\":\"video\","
-                + "\"no_window\":true}}";
+                + "\"no_window\":true,\"no_picture\":null}}";
         bridge.pollTransportEvent();
         assertFalse(bridge.isNegotiationInFlight());
         assertTrue(bridge.isConnected());
         assertTrue(bridge.isVideoLive());
         assertTrue(bridge.isNoWindowOpen());
+        assertNull(bridge.noPicture());
+
+        nativeBridge.pollReply = "{\"ok\":{\"event\":\"none\",\"no_picture\":\"refused\",\"log\":["
+                + "{\"warning\":true,\"line\":\"Work: bridge test, refused\"},"
+                + "{\"warning\":false,\"line\":\"Work: bridge test, agreed\"}]}}";
+        bridge.pollTransportEvent();
+        assertFalse(bridge.isNoWindowOpen());
+        assertEquals("refused", bridge.noPicture());
+        String report = LimeLog.getRedactedLog();
+        assertTrue(report, report.contains("WARNING Work: bridge test, refused"));
+        assertTrue(report, report.contains("INFO Work: bridge test, agreed"));
 
         nativeBridge.pollReply = "{\"ok\":{\"event\":\"none\"}}";
         bridge.pollTransportEvent();
-        assertFalse(bridge.isNoWindowOpen());
+        assertNull(bridge.noPicture());
+    }
+
+    @Test public void theNativeSessionSaysWhenToAskForTheInputAndWhatWasLost() throws Exception {
+        RecordingNative nativeBridge = new RecordingNative();
+        nativeBridge.surfacesReply = "{\"ok\":" + SNAPSHOT_WITH_SURFACES + "}";
+        nativeBridge.controlReply = "{\"ok\":" + SNAPSHOT_WITH_SURFACES + "}";
+        JniWorkSessionBridge bridge = new JniWorkSessionBridge(endpoint(), true, nativeBridge);
+        assertTrue(bridge.attach(ticket(), new byte[]{1}));
+        nativeBridge.pollReply = "{\"ok\":{\"event\":\"none\",\"input_held_back\":true,"
+                + "\"typing_note\":\"tap\"}}";
+        bridge.pollTransportEvent();
+        assertTrue(bridge.isInputHeldBack());
+        assertEquals("tap", bridge.typingNote());
+
+        assertTrue(bridge.chooseWindow());
+        assertEquals("{\"op\":\"choose_window\"}", nativeBridge.controlJson);
+        assertFalse("asks at once", bridge.isInputHeldBack());
+
+        nativeBridge.pollReply = "{\"ok\":{\"event\":\"none\",\"input_held_back\":false,"
+                + "\"typing_note\":null}}";
+        bridge.pollTransportEvent();
+        assertFalse(bridge.isInputHeldBack());
+        assertNull(bridge.typingNote());
     }
 
     @Test public void wheelPenCapabilitiesClipboardImageMicrophoneAndFilesForwardStrictly()
@@ -1464,7 +1523,8 @@ public class JniWorkSessionBridgeTest {
             assertEquals("Scratch buffer must be zeroed even on malformed envelope", 0, b);
         }
 
-        // M1: High-bit 64-bit wheel and pen surface/incarnation IDs pass explicitly; mismatched drops!
+        // M1: High-bit 64-bit wheel and pen surface/incarnation IDs pass explicitly; mismatched wheel
+        // drops, and a mismatched pen never passes for the window's present picture.
         bridge.pollSurfaces();
         bridge.sendWheel(h1, max, 10, 20, 0, -120);
         assertEquals(h1, nativeBridge.wheelWindow);
@@ -1473,11 +1533,10 @@ public class JniWorkSessionBridgeTest {
         assertEquals(h1, nativeBridge.penWindow);
         assertEquals(max, nativeBridge.penIncarnation);
         int wheelBefore = nativeBridge.wheelCount;
-        int penBefore = nativeBridge.penCount;
         bridge.sendWheel(h1, h2, 10, 20, 0, -120);
         bridge.sendPen(WorkSessionBridge.INPUT_DOWN, h1, h2, 15f, 25f, 0.5f, 5, -5, 1, 1);
         assertEquals("Mismatched wheel incarnation must be dropped", wheelBefore, nativeBridge.wheelCount);
-        assertEquals("Mismatched pen incarnation must be dropped", penBefore, nativeBridge.penCount);
+        assertEquals(h2, nativeBridge.penIncarnation);
 
         // H10: Native download fd handoff is required and delegates cleanly.
         assertTrue(bridge.requiresCommittedDownloadFd());
@@ -1681,7 +1740,7 @@ public class JniWorkSessionBridgeTest {
         JniWorkSessionBridge bridge = new JniWorkSessionBridge(endpoint(), true, nativeBridge);
         assertTrue(bridge.attach(ticket(), new byte[]{1}));
         nativeBridge.drainVideoStatus = JniWorkSessionBridge.VIDEO_DRAIN_OK;
-        nativeBridge.drainVideoMeta = new long[]{7, 9, 1, 1280, 720, 1, 1, 1, 1, 5};
+        nativeBridge.drainVideoMeta = new long[]{7, 9, 1, 1280, 720, 1, 1, 1, 1, 5, 1280, 720};
         assertNotNull(bridge.pollVideoFrame());
         byte[] video = nativeBridge.drainedVideo;
         nativeBridge.drainAudioReply = (1_000_000L << 16) | 4L;
@@ -1696,7 +1755,7 @@ public class JniWorkSessionBridgeTest {
         JniWorkSessionBridge bridge = new JniWorkSessionBridge(endpoint(), true, nativeBridge);
         assertTrue(bridge.attach(ticket(), new byte[]{1}));
         nativeBridge.drainVideoStatus = JniWorkSessionBridge.VIDEO_DRAIN_OK;
-        nativeBridge.drainVideoMeta = new long[]{7, 9, 1, 1280, 720, 1, 1, 1, 1, 5};
+        nativeBridge.drainVideoMeta = new long[]{7, 9, 1, 1280, 720, 1, 1, 1, 1, 5, 1280, 720};
         nativeBridge.drainVideoPayload = new byte[]{1, 2, 3, 4, 5};
         assertNotNull(bridge.pollVideoFrame());
         byte[] buffer = nativeBridge.drainedVideo;
@@ -1741,7 +1800,7 @@ public class JniWorkSessionBridgeTest {
         Arrays.fill(initial, (byte) 42);
         nativeBridge.drainVideoStatus = JniWorkSessionBridge.VIDEO_DRAIN_NEED_BUFFER;
         nativeBridge.drainVideoMeta = new long[]{
-                7L, 9L, 1L, 1280L, 720L, 100L, 1L, 1L, 1L, 5L
+                7L, 9L, 1L, 1280L, 720L, 100L, 1L, 1L, 1L, 5L, 1280L, 720L
         };
         assertNull(bridge.pollVideoFrame());
         for (byte b : initial) {

@@ -37,6 +37,9 @@ pub struct LaunchPlan {
     /// Whether `app` is an entry of the PC's list; a resume of a game it does not list is not.
     pub listed: bool,
     pub resume: bool,
+    /// Starts the game or resumes it, as the PC says at the start: `resume` is only what was known
+    /// before. A split screen side's start, which asks for the game and not for a running one.
+    pub start_or_resume: bool,
     /// Also true for a manual monitor or input-only reconnect, which has neither
     /// an app to resume nor an automatic recovery budget.
     pub reconnecting: bool,
@@ -76,6 +79,8 @@ pub struct LaunchPlan {
     /// The renderer's Direct3D 11 device when PyroWave decodes on the GPU (`pyrowave_decoder`).
     pub gpu_decoder: Option<pipeline::GpuDevice>,
     pub packed_modes: u8,
+    /// Why the stream starts without 4:4:4 that was asked for (`sharp_color::without_444`).
+    pub without_444: Option<String>,
     /// The 4:4:4 and 10-bit formats this device decodes and draws, and why the others are not
     /// (`color_probe::probe`); `(0, "")` when neither setting asks for them.
     pub color_decodable: (u32, String),

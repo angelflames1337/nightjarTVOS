@@ -2,17 +2,40 @@
   {
     "name": "a cleaned name and the key of a game with a Steam id",
     "request": {"op": "clean", "name": "DOOM Eternal™ (PC)", "game_id": "steam:782330"},
-    "response": {"ok": {"clean": "DOOM Eternal", "key": "steam:782330", "steam": 782330}}
+    "response": {"ok": {"clean": "DOOM Eternal", "key": "steam:782330", "steam": 782330, "game": true}}
   },
   {
     "name": "a cleaned name and the key of a game known by name only",
     "request": {"op": "clean", "name": "Mafia: Definitive Edition", "game_id": null},
-    "response": {"ok": {"clean": "Mafia", "key": "name:mafia", "steam": null}}
+    "response": {"ok": {"clean": "Mafia", "key": "name:mafia", "steam": null, "game": true}}
   },
   {
     "name": "a Steam store entry names the app id when the game id does not",
     "request": {"op": "clean", "name": "Hades", "game_id": "custom:7", "store": {"source": "steam", "id": "1145360"}},
-    "response": {"ok": {"clean": "Hades", "key": "steam:1145360", "steam": 1145360}}
+    "response": {"ok": {"clean": "Hades", "key": "steam:1145360", "steam": 1145360, "game": true}}
+  },
+  {
+    "name": "an entry of the PC that is no game",
+    "request": {"op": "clean", "name": "Desktop", "game_id": null},
+    "response": {"ok": {"clean": "Desktop", "key": "name:desktop", "steam": null, "game": false}}
+  },
+  {
+    "name": "the pictures a PC brings itself",
+    "request": {"op": "built_in"},
+    "response": {"ok": {"pictures": [
+      {"bytes": 53404, "sha256": "917a787ba5838b934c30512ec497276875fad66500ea0d65d15a3351fcfee3df"},
+      {"bytes": 998, "sha256": "f5992b68a72ef6f74c6e4970d0eb081fd7c51e8b5556c6a3f87dc414fda0473b"},
+      {"bytes": 680, "sha256": "d9164ebd069b5f735eb8efc557801778498da37f572ef70e3d35604739e6c613"},
+      {"bytes": 47373, "sha256": "bc68e73fc3c8f892e66a41fab79e9a5b5cce6e80acf14ad5ed5868b36a42005d"},
+      {"bytes": 25012, "sha256": "14bbcb8b3fb988d9968d1a329114d2b0d4f014db3b7d1283098e3c07be1ed2aa"},
+      {"bytes": 51024, "sha256": "4b146c43c6e867b49b0af721c3f9c87336b5f1ef7da56a4c5fc2e4e5fcbf337a"},
+      {"bytes": 24833, "sha256": "ed59b134e64597baeb109a3567ad7c29936e77d0074398a5ad23606fb48d3108"},
+      {"bytes": 31433, "sha256": "1ed8572791f12c9328618a568628695938ac7a624738867760b08f35c74e3c0e"},
+      {"bytes": 8231, "sha256": "477c3fbcd1e9c796a0e23bd201220706c30cd787e5be5753f9e0d385b7577761"},
+      {"bytes": 32211, "sha256": "f7901de2dec622ca2b5e896dd9f52391798b2ae3f72010e78898599c80676cdb"},
+      {"bytes": 8737, "sha256": "d78b2200827aee21f1d5549e229d8629d711558348737b1dd6456ebf30b1a418"},
+      {"bytes": 98678, "sha256": "8ebcf8363453673ba309597980bdbedacc85347376d580cf90c320a47f1a9398"}
+    ]}}
   },
   {
     "name": "a record still holds while no new key was added",
@@ -53,5 +76,42 @@
     "name": "a log line without secrets",
     "request": {"op": "redact", "text": "Bearer abcd1234 and key5678x", "secrets": ["key5678x"]},
     "response": {"ok": {"text": "Bearer [redacted] and [redacted]"}}
+  },
+  {
+    "name": "the first question for a game's covers names it by its Steam number",
+    "request": {"op": "find_games", "key": "abc", "words": "Hades", "steam": 1145360, "replies": []},
+    "response": {"ok": {"send": {"service": "steam_grid_db", "method": "GET", "url": "https://www.steamgriddb.com/api/v2/games/steam/1145360",
+      "headers": [["Authorization", "Bearer abc"]], "body": null}}}
+  },
+  {
+    "name": "the games of a name, the one of that name first",
+    "request": {"op": "find_games", "key": "abc", "words": "Hades", "steam": null, "replies": [{"status": 200, "body":
+      "{\"success\":true,\"data\":[{\"id\":2,\"name\":\"Hades II\",\"release_date\":1714953600},{\"id\":1,\"name\":\"Hades\"}]}", "retry_after": null}]},
+    "response": {"ok": {"got": {"games": [{"id": 2, "name": "Hades II", "year": 2024}, {"id": 1, "name": "Hades", "year": null}], "first": 1}}}
+  },
+  {
+    "name": "a page of a game's covers is asked for",
+    "request": {"op": "find_covers", "key": "abc", "game": 1, "page": 2, "reply": null},
+    "response": {"ok": {"send": {"service": "steam_grid_db", "method": "GET",
+      "url": "https://www.steamgriddb.com/api/v2/grids/game/1?dimensions=600x900,660x930,342x482&mimes=image/png,image/jpeg&types=static&nsfw=false&humor=false&epilepsy=false&limit=50&page=2",
+      "headers": [["Authorization", "Bearer abc"]], "body": null}}}
+  },
+  {
+    "name": "the covers of a page, only from SteamGridDB's own servers",
+    "request": {"op": "find_covers", "key": "abc", "game": 1, "page": 0, "reply": {"status": 200, "body":
+      "{\"success\":true,\"page\":0,\"total\":60,\"limit\":50,\"data\":[{\"id\":7,\"url\":\"https://cdn2.steamgriddb.com/grid/a.png\",\"thumb\":\"https://cdn2.steamgriddb.com/thumb/a.jpg\",\"author\":{\"name\":\"Ada\"}},{\"id\":8,\"url\":\"https://example.com/b.png\",\"thumb\":\"https://example.com/b.jpg\"}]}",
+      "retry_after": null}},
+    "response": {"ok": {"got": {"covers": [{"id": 7, "url": "https://cdn2.steamgriddb.com/grid/a.png", "thumb": "https://cdn2.steamgriddb.com/thumb/a.jpg",
+      "author": "Ada"}], "more": true}}}
+  },
+  {
+    "name": "a key SteamGridDB refuses",
+    "request": {"op": "find_covers", "key": "abc", "game": 1, "page": 0, "reply": {"status": 401, "body": "", "retry_after": null}},
+    "response": {"ok": {"trouble": {"why": "key", "wait_ms": 5000}}}
+  },
+  {
+    "name": "too many questions, with the pause SteamGridDB asks for",
+    "request": {"op": "find_covers", "key": "abc", "game": 1, "page": 1, "reply": {"status": 429, "body": "", "retry_after": 30}},
+    "response": {"ok": {"trouble": {"why": "busy", "wait_ms": 30000}}}
   }
 ]

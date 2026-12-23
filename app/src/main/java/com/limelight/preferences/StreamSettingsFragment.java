@@ -25,6 +25,7 @@ import androidx.appcompat.app.AlertDialog;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
+import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.utils.UiHelper;
 
@@ -295,6 +296,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     /** The setting rules and groups only; callers call {@link #refreshState} or summary helpers explicitly. */
     void applySettingRules(SharedPreferences prefs, boolean attachGroups) {
         Context context = getActivity();
+        followCodec(prefs);
         setShown(PreferenceConfiguration.BITRATE_PREF_STRING, SettingRules.bitrateShown(prefs));
         setShown(StreamSettings.SHARP_COLOR_KEY, SettingRules.sharpColorApplies(prefs));
         setShown("checkbox_enable_sdr_10bit", SettingRules.sdr10Applies(prefs));
@@ -316,7 +318,6 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         for (String key : SettingRules.ON_SCREEN_ROWS) setShown(key, onScreen);
         boolean mic = SettingRules.micOn(prefs);
         for (String key : SettingRules.MIC_ROWS) setShown(key, mic);
-        setShown(SettingRules.MIC_HAND_BACK, com.limelight.binding.audio.MicrophoneHandBack.offered(context));
         boolean audioHaptics = prefs.getBoolean(PreferenceConfiguration.AUDIO_HAPTICS_PREF_STRING, false);
         for (String key : SettingRules.AUDIO_HAPTICS_ROWS) setShown(key, audioHaptics);
         // The rows that do nothing in this mode or on this device leave the list but not search, and a changed value
@@ -341,6 +342,21 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 && prefs.getBoolean(PreferenceConfiguration.AUDIO_PASSTHROUGH_PREF_STRING, false));
         StreamSettingsRowBindings.updateEmulatedControllerEntries(this, activity.anyGamepadOverridePc);
         placeRows(attachGroups);
+    }
+
+    /**
+     * The bitrate goes as far as the stored codec does. A recommended choice stores one past the codec's own list, which would go on
+     * showing the one it remembers and could not store that one again.
+     */
+    private void followCodec(SharedPreferences prefs) {
+        String stored = prefs.getString(PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING, PreferenceConfiguration.DEFAULT_VIDEO_FORMAT);
+        ListPreference codec = (ListPreference) findPreference(PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING);
+        if (!stored.equals(codec.getValue())) {
+            codec.setValue(stored);
+            StreamSettingsSearchAndSummaries.updateCodecSummary(this, codec, stored, prefs.getBoolean("checkbox_enable_hdr", false));
+        }
+        ((SeekBarPreference) findPreference(PreferenceConfiguration.BITRATE_PREF_STRING)).setMaxValue(
+                StreamConfiguration.maxBitrateKbps("forcepyrowave".equals(stored)));
     }
 
     void placeRows() {
@@ -571,12 +587,10 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         updateSimpleScreenSummary();
         // The PIN lock's own page is one of the places the player comes back from.
         StreamSettingsRowBindings.showGamesOutside(this);
-        // Microphone access can be withdrawn in Android settings; the switch follows it, but not a permission the person
-        // gave back themselves, which the screen has just asked for again.
+        // Microphone access can be withdrawn in Android settings; the switch follows it.
         SwitchPreference mic = (SwitchPreference) findPreference(PreferenceConfiguration.ENABLE_MIC_PREF_STRING);
         boolean micRevoked = false;
-        if (mic != null && mic.isChecked() && !hasMicPermission()
-                && !com.limelight.binding.audio.MicrophoneHandBack.isAsking()) {
+        if (mic != null && mic.isChecked() && !hasMicPermission()) {
             mic.setChecked(false);
             showMicPermissionDenied();
             micRevoked = true;
@@ -668,8 +682,8 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     }
 
     /**
-     * Opens or closes a section's More row in place. With a D-pad the selection goes to the first row it showed,
-     * or back to the More row when it closes, instead of staying on whatever row now sits there.
+     * Opens or closes a section's More row in place. With a D-pad the selection goes to the row under it, or back to the
+     * More row when it closes, instead of staying on whatever row now sits there.
      */
     void toggleMore(String section) {
         StreamSettings activity = (StreamSettings) getActivity();
@@ -677,50 +691,50 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         if (open) activity.moreOpen.add(section);
         activity.rememberMore(section, open);
         refreshState();
-        String first = open ? firstUnfolded(section) : null;
-        String select = first != null ? first : StreamSettings.MORE_PREFIX + section;
         ListView list = getView() == null ? null : getView().findViewById(android.R.id.list);
         if (list == null || list.isInTouchMode()) return;
-        list.post(() -> {
-            int position = StreamSettings.RootFragment.positionOf(list, select);
-            // Below the top fade, as focusContentPane places a row: at the very top the fade covered its ring.
-            if (position >= 0) list.setSelectionFromTop(position, list.getVerticalFadingEdgeLength());
-        });
+        list.post(() -> selectAfterMore(list, StreamSettings.MORE_PREFIX + section, open));
+    }
+
+    /**
+     * The first row a D-pad can stand on under an opened More row. A changed setting counts: it stood there with the row
+     * closed too, and skipping it put the focus further down and the first entries out of sight (nightjar#445). The More
+     * row stays where it is, or moves to the list's top when the row under it would not fit. Where both don't fit, in a low window
+     * or with large text, the selected row is the one that stays whole.
+     */
+    static void selectAfterMore(ListView list, String moreKey, boolean open) {
+        int more = StreamSettings.RootFragment.positionOf(list, moreKey);
+        if (more < 0) return;
+        android.widget.ListAdapter rows = list.getAdapter();
+        int target = more;
+        for (int i = more + 1; open && i < rows.getCount(); i++) {
+            if (!rows.isEnabled(i)) continue;
+            target = i;
+            break;
+        }
+        // Below the top fade, as focusContentPane places a row: at the very top the fade covered its ring.
+        int fade = list.getVerticalFadingEdgeLength();
+        int room = list.getHeight() - list.getListPaddingTop() - list.getListPaddingBottom();
+        View fold = list.getChildAt(more - list.getFirstVisiblePosition());
+        int top = fold == null ? fade : Math.max(fade, fold.getTop() - list.getListPaddingTop());
+        int below = 0;
+        for (int i = more; i < target; i++) below += rowHeight(list, i);
+        int height = rowHeight(list, target);
+        if (top + below + height > room) top = fade;
+        list.setSelectionFromTop(target, Math.min(top + below, Math.max(fade, room - height)));
+    }
+
+    /** The height a row will take, asked before the list has laid it out. */
+    private static int rowHeight(ListView list, int position) {
+        View row = list.getAdapter().getView(position, null, list);
+        row.measure(View.MeasureSpec.makeMeasureSpec(list.getWidth() - list.getListPaddingLeft() - list.getListPaddingRight(),
+                View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED);
+        return row.getMeasuredHeight() + list.getDividerHeight();
     }
 
     private static boolean surfacedOutsideFold(StreamSettings activity, String key,
                                                SharedPreferences prefs, Map<String, ?> snapshot) {
         return activity.revealed.contains(key) || SettingRules.changed(activity, key, prefs, snapshot);
-    }
-
-    /**
-     * The first row, in list order, that the section's More row actually hides (excluding rows
-     * already surfaced outside the fold because they are customized) and that applies now; null when none.
-     */
-    String firstUnfolded(String section) {
-        StreamSettings activity = (StreamSettings) getActivity();
-        if (activity == null) return null;
-        SharedPreferences prefs = getPreferenceManager() != null
-                ? getPreferenceManager().getSharedPreferences() : null;
-        Map<String, ?> snapshot = null;
-        for (Map.Entry<PreferenceCategory, List<Preference>> entry : searchCategories.entrySet()) {
-            if (!section.equals(StreamSettings.sectionOf(entry.getKey().getKey()))) continue;
-            for (Preference pref : entry.getValue()) {
-                String key = pref.getKey();
-                if (!hidden.contains(key) && !idle.contains(key)
-                        && StreamSettings.foldsInSection(activity, section, key)) {
-                    if (prefs != null) {
-                        if (snapshot == null && !activity.revealed.contains(key)
-                                && !SettingRules.IGDB_SECRET.equals(key) && prefs.contains(key)) {
-                            snapshot = prefs.getAll();
-                        }
-                        if (surfacedOutsideFold(activity, key, prefs, snapshot)) continue;
-                    }
-                    return key;
-                }
-            }
-        }
-        return null;
     }
 
     @Override

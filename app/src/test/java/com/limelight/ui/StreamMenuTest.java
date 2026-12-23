@@ -523,6 +523,9 @@ public class StreamMenuTest {
             withControl.quickSuspendOffered = true;
             withControl.partyAudioOffered = true;
             withControl.dvr = new StreamMenuDvrSection(null, (id, op, secs) -> true, text -> { }, () -> 0);
+            withControl.frameGeneration = StreamMenuFrameGenerationTest.running();
+            // The Picture page draws the game's own frame rate as a row under its tiles.
+            reachable.add(withControl.frameGeneration.baseRow().item);
             reachable.addAll(items(StreamMenu.mainPage(withControl)));
             reachable.addAll(items(StreamMenu.nativePage(withControl)));
             // Resume game replaces Suspend game while the game is paused.
@@ -536,6 +539,7 @@ public class StreamMenuTest {
             options.colorLutAvailable = true;
             options.picturePositionAvailable = options.flipAvailable = true;
             options.audioHapticsAvailable = options.micInputSwitcherAvailable = options.waveformHapticsAvailable = true;
+            options.splitScreenOffered = true;
             reachable.addAll(items(StreamMenu.mainPage(options)));
             reachable.addAll(items(StreamMenu.overlayPage(options)));
             options.rateChange = true;
@@ -547,7 +551,8 @@ public class StreamMenuTest {
         reachable.addAll(EnumSet.of(SHORTCUTS, CLOSE, StreamMenu.Item.CONFIRM_DISCONNECT,
                 StreamMenu.Item.UPDATE_HOST, StreamMenu.Item.PRIVACY_CURTAIN,
                 StreamMenu.Item.STREAM_MUTE, StreamMenu.Item.SWITCH_DISPLAY, StreamMenu.Item.SCREENSHOT,
-                StreamMenu.Item.KEEP_PLAYING));
+                StreamMenu.Item.KEEP_PLAYING, StreamMenu.Item.SPLIT_SELECTOR, StreamMenu.Item.SPLIT_LAYOUT,
+                StreamMenu.Item.SPLIT_OUTPUT, StreamMenu.Item.SPLIT_MICROPHONE, StreamMenu.Item.SPLIT_END));
         assertEquals(EnumSet.allOf(StreamMenu.Item.class), reachable);
     }
 

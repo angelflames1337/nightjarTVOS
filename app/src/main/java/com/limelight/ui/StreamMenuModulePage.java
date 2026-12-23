@@ -67,6 +67,8 @@ final class StreamMenuModulePage {
     private TileGrid.Tile streamMuteCard, privacyCurtainCard;
     // What Clips shows of Instant Replay's state; null on another page.
     private String dvrShown;
+    // What Picture says about generated frames; null without them.
+    private String frameGenerationShown;
     // Whether Controller has the row that switches the touch preset (#302).
     private boolean padPresetRowShown;
     private String padPresetNameShown;
@@ -96,7 +98,7 @@ final class StreamMenuModulePage {
         startBitrate = null;
         startBitrateText = null;
         streamMuteCard = privacyCurtainCard = null;
-        dvrShown = null;
+        dvrShown = frameGenerationShown = null;
         padPresetRowShown = false;
         padPresetNameShown = null;
         spatialSoundNote = null;
@@ -173,6 +175,7 @@ final class StreamMenuModulePage {
         boolean curtain = ControlCenterModel.PC.equals(module) && o.privacyCurtainOffered;
         boolean monitorSwitch = ControlCenterModel.PICTURE.equals(module)
                 && o.monitorDisplays != null && o.monitorDisplays.canSwitch();
+        String generated = frameGeneration(module, o);
         boolean screenshot = quick && o.screenshotAvailable;
         boolean keepPlaying = quick && o.keepPlayingOffered;
         boolean call = quick && o.callPaused && !o.keepPlayingOffered;
@@ -181,6 +184,7 @@ final class StreamMenuModulePage {
                 && (wrong != null && o.problemsReconnect) == problemsReconnectShown
                 && coloursMatch(quick ? o.colours : java.util.Collections.emptyList())
                 && java.util.Objects.equals(dvr, dvrShown)
+                && java.util.Objects.equals(generated, frameGenerationShown)
                 && java.util.Objects.equals(update, hostUpdateShown)
                 && padPreset == padPresetRowShown
                 && java.util.Objects.equals(padPresetName, padPresetNameShown)
@@ -191,6 +195,11 @@ final class StreamMenuModulePage {
                 && monitorSwitch == monitorSwitchShown
                 && screenshot == screenshotShown
                 && keepPlaying == (keepPlayingTile != null) && call == (callNote != null);
+    }
+
+    private static String frameGeneration(String module, Options o) {
+        return ControlCenterModel.PICTURE.equals(module) && o.role == com.limelight.nvstream.http.NvApp.Role.STREAM
+                && o.frameGeneration != null ? o.frameGeneration.rowsKey() : null;
     }
 
     // The same number of lines with a button under the same ones: showColours changes them in place.
@@ -318,7 +327,8 @@ final class StreamMenuModulePage {
         List<Entry> below = new ArrayList<>();
         for (String id : page.rows) {
             Entry entry = StreamMenuCatalog.find(offered, id);
-            if (entry == null) continue;
+            // On a side of a split screen the page has the choices themselves (addSplit).
+            if (entry == null || (entry.item == Item.SPLIT_SCREEN && o.split != null)) continue;
             if (StreamMenuCatalog.isTile(entry)) {
                 TileGrid.Tile card = card(entry, activity.getString(entry.label), entry.checked, null, capsShown);
                 grid.addView(card);
@@ -397,6 +407,9 @@ final class StreamMenuModulePage {
             update.setOnClickListener(pressed -> host.choose(updateEntry));
         }
         addStatus(page, o, offered, status, labels);
+        frameGenerationShown = frameGeneration(page.module, o);
+        if (frameGenerationShown != null) o.frameGeneration.addRows(view, host);
+        if (ControlCenterModel.SPLIT.equals(page.module) && o.split != null) addSplit(o.split, capsShown);
         if (ControlCenterModel.PICTURE.equals(page.module) && o.encoderLoad != null) {
             encoderLoad = view.addNotice(R.drawable.ic_speed, activity.getString(R.string.hardware_gpu_encoder, o.encoderLoad));
         }
@@ -435,6 +448,55 @@ final class StreamMenuModulePage {
                 presetRow.setOnClickListener(pressed -> o.padPresetSwitch.run());
             }
         }
+    }
+
+    /**
+     * The page of a split screen's side, as desktop Nightjar's: who plays where, which leads on, the share of the bitrate, and as
+     * tiles what is done at once, the layout's switch and the side's end.
+     */
+    private void addSplit(StreamMenu.Split split, boolean capsShown) {
+        Entry players = StreamMenuCatalog.action(Section.HOST, Item.SPLIT_SELECTOR, R.string.split_screen_who_plays_where, R.drawable.ic_gamepad);
+        MenuRow row = view.addStatusRow(view.addRowGroup(), activity.getString(R.string.split_screen_who_plays_where), null, null);
+        host.put(players, row);
+        row.setOnClickListener(pressed -> host.choose(players));
+        StepSlider slider = com.limelight.SplitScreenSetup.shareSlider(context, split.share);
+        slider.setPositionText(position -> split.shareText.apply(com.limelight.SplitScreenSetup.shareAt(position)));
+        TextView shown = view.addSliderCard(activity.getString(R.string.split_screen_share), split.shareText.apply(split.share), slider);
+        slider.setOnPositionChangeListener((bar, position) -> {
+            int share = com.limelight.SplitScreenSetup.shareAt(position);
+            shown.setText(split.shareText.apply(share));
+            split.shareChange.accept(share);
+        });
+        LinearLayout sound = view.addRowGroup();
+        MenuRow above = null;
+        if (split.output != null) {
+            above = addSplitSound(sound, Item.SPLIT_OUTPUT, R.string.split_screen_sound_output, R.drawable.ic_headphones, split.output);
+        }
+        MenuRow microphone = addSplitSound(sound, Item.SPLIT_MICROPHONE, R.string.stream_microphone, R.drawable.ic_mic, split.microphone);
+        if (split.microphoneOn) above = microphone;
+        else microphone.setEnabled(false);
+        TileGrid tiles = view.addCardGrid();
+        if (split.layoutLabel != 0) {
+            Entry layout = StreamMenuCatalog.action(Section.HOST, Item.SPLIT_LAYOUT, split.layoutLabel, R.drawable.ic_split_screen);
+            TileGrid.Tile across = card(layout, activity.getString(split.layoutLabel), null, null, capsShown);
+            tiles.addView(across);
+            // Down from a row as wide as both tiles never lands on what ends the side.
+            across.setId(View.generateViewId());
+            (above == null ? slider : above).setNextFocusDownId(across.getId());
+        }
+        Entry end = StreamMenuCatalog.action(Section.HOST, Item.SPLIT_END, R.string.split_screen_end_side, R.drawable.ic_stop);
+        TileGrid.Tile ending = view.addEndingCard(tiles, R.drawable.ic_stop, activity.getString(R.string.split_screen_end_side));
+        host.put(end, ending);
+        ending.setOnClickListener(pressed -> host.choose(end));
+    }
+
+    /** The shown side's sound output or microphone, leading on to its choices. */
+    private MenuRow addSplitSound(LinearLayout group, Item item, int label, int icon, String value) {
+        Entry entry = StreamMenuCatalog.action(Section.HOST, item, label, icon);
+        MenuRow row = view.addStatusRow(group, activity.getString(label), value, null);
+        host.put(entry, row);
+        row.setOnClickListener(pressed -> host.choose(entry));
+        return row;
     }
 
     private void addBitrateSlider(Options o) {

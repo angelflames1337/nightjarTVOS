@@ -23,6 +23,7 @@ import com.limelight.nvstream.jni.CurtainBridge;
 import com.limelight.nvstream.jni.Json;
 
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public final class LaunchCurtainController {
     /** The engine's curtain: {@link #NATIVE} in the app, a fake in tests. Each answer is the state JSON, or null without a curtain. */
@@ -52,6 +53,8 @@ public final class LaunchCurtainController {
     private final Runnable watchdog = this::watchdogDue;
     private final Runnable refresh = this::refresh;
     private ConnectingScreen screen;
+    // Makes a connecting screen for a stream that has none; null once that is settled.
+    private Supplier<ConnectingScreen> waiting;
 
     /**
      * @param release the curtain lifted: the connecting screen goes, as it did when the connection stood
@@ -73,8 +76,19 @@ public final class LaunchCurtainController {
      */
     public void hold(ConnectingScreen connecting) {
         handler.removeCallbacks(watchdog);
+        waiting = null;
         screen = connecting;
         apply(engine.state());
+    }
+
+    /**
+     * As {@link #hold(ConnectingScreen)} where no connecting screen is up, as under the last picture a reconnect holds:
+     * {@code connecting} makes one only once the PC names a stage of a game's start. Until it speaks the curtain counts
+     * as down for a plain resume too.
+     */
+    public void hold(Supplier<ConnectingScreen> connecting) {
+        waiting = connecting;
+        refresh();
     }
 
     /** The engine's curtain changed; from any thread. */
@@ -94,6 +108,7 @@ public final class LaunchCurtainController {
     public void end() {
         handler.removeCallbacks(watchdog);
         handler.removeCallbacks(refresh);
+        waiting = null;
         ConnectingScreen held = screen;
         screen = null;
         engine.end();
@@ -105,11 +120,25 @@ public final class LaunchCurtainController {
 
     private void refresh() {
         if (screen != null) apply(engine.state());
+        else if (waiting != null) await(State.parse(engine.state()));
+    }
+
+    private void await(State state) {
+        handler.removeCallbacks(watchdog);
+        if (state == null || !state.down) {
+            waiting = null;
+            say(state);
+        } else if (state.stage != null) {
+            hold(waiting.get());
+        } else {
+            handler.postDelayed(watchdog, state.dueMs);
+        }
     }
 
     /** The state's deadline came without a word from the host. */
     private void watchdogDue() {
         if (screen != null) apply(engine.tick());
+        else if (waiting != null) await(State.parse(engine.tick()));
     }
 
     /** Show PC screen: lifts here at once, and tells a host that takes it in the background. */
@@ -143,6 +172,11 @@ public final class LaunchCurtainController {
         screen = null;
         held.setOnMenuListener(null);
         release.accept(held);
+        say(state);
+    }
+
+    /** What the player should know of a curtain that lifted, as why the game did not start. */
+    private void say(State state) {
         CharSequence words = state == null ? null : noticeText(state);
         if (words != null) notice.accept(words);
     }

@@ -235,6 +235,8 @@ public final class NightjarPolicyJni {
     public static native long recoveryTripConnectedBefore(int attempts, long connectedForMs);
     public static native boolean recoveryRecoversTermination(int code, boolean videoStarted);
     public static native boolean recoveryTransientTermination(int code);
+    /** The recovery after a stream that ended with {@code code} may start its game again (a Windows session switch). */
+    public static native boolean recoveryRelaunchesAfter(int code);
     public static native boolean recoveryTransportTermination(int code);
     public static native boolean recoveryTransientStartup(String stage, int portFlags, int error);
     public static native boolean recoveryHostStillClosing(int code, String message);
@@ -311,7 +313,7 @@ public final class NightjarPolicyJni {
 
     public static native long refreshSlotsOp(int op, long handle, long a, long b);
     public static native boolean refreshSlotsPlan(long handle, long releaseNs, long vsyncNs, long intervalNs,
-                                                  long leadNs, long[] out);
+                                                  long leadNs, boolean keepNeeded, long[] out);
     public static native boolean refreshSlotsEarliestClaimed(long handle, long releaseNs, long vsyncNs,
                                                              long intervalNs, long leadNs);
 
@@ -507,6 +509,8 @@ public final class NightjarPolicyJni {
     public static native String videoHostTenBitDrop(
             boolean tenBitOffered, String dropAtLaunch, int negotiatedFormat, int hostModes);
     public static native String videoTenBitOutputIssue(boolean displayHdr10, boolean gpuTenBitOutput);
+    public static native String videoPictureReport(
+            int format, boolean packed, boolean offered444, String without444, String hdr);
     public static native int videoCapabilitiesFor(
             int format, boolean sdr10, boolean hasRunner, byte runnerSlices, boolean runnerDirectSubmit,
             byte slices8, byte slices10, boolean directSubmit8, boolean rfiAvc, boolean rfiHevc,
@@ -542,6 +546,16 @@ public final class NightjarPolicyJni {
      * or {@code {"profile":null}} when no profile is kept for the screen.
      */
     public static native String displayProfile(String request);
+
+    /**
+     * Split screen's shared rules ({@code protocol/android/src/split_screen.rs},
+     * {@code nightjar_policy::split_screen::json}): {@code {"op":"rects","window":[2400,1080],
+     * "layout":"side_by_side"}} answers each side's rectangle, {@code "side"} one side's stream size
+     * and bitrate, {@code "survivor"} the size and bitrate of the side left alone, {@code "pair"}
+     * whether two PCs may share the screen, {@code "direction"} the side a selector push moves toward
+     * and {@code "assign"} who plays where. A request that can't be read answers {@code {"error":…}}.
+     */
+    public static native String splitScreen(String request);
 
     /**
      * Stream Doctor 2.0's verdict ({@code protocol/android/src/doctor_v2.rs}, {@code nightjar_policy::doctor_v2}): a request
