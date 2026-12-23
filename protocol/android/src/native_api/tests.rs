@@ -181,6 +181,13 @@ impl Host for Fake {
         self.note(&format!("library_add:{game_id}"));
         Err(Error::NotFound("/api/native/v1/library/add".into()))
     }
+    fn update_game(&self, install_id: &str) -> Result<UpdateReply, Error> {
+        self.note(&format!("library_update:{install_id}"));
+        Ok(serde_json::from_str(
+            r#"{"asked":true,"update":{"state":"waiting","bytes_total":4000}}"#,
+        )
+        .unwrap())
+    }
     fn session(&self) -> Result<Session, Error> {
         self.note("session");
         Fake::session(self)
@@ -556,6 +563,24 @@ fn continue_here_and_the_move_note_reach_java() {
     let reply = parse(&execute(&fake, "session_continue_here", ""));
     assert_eq!(reply["ok"]["revision"], 4);
     assert_eq!(fake.calls.lock().unwrap().last().unwrap(), "continue here");
+}
+
+#[test]
+fn a_games_update_is_asked_for_by_its_install_id() {
+    let fake = Fake::default();
+    let reply = parse(&execute(
+        &fake,
+        "library_update",
+        r#"{"install_id":"i-570"}"#,
+    ));
+    assert_eq!(reply["ok"]["asked"], true);
+    assert_eq!(
+        fake.calls.lock().unwrap().last().unwrap(),
+        "library_update:i-570"
+    );
+    let bad = parse(&execute(&fake, "library_update", ""));
+    assert_eq!(bad["error"]["kind"], "invalid_argument");
+    assert_eq!(fake.calls.lock().unwrap().len(), 1, "nothing was sent");
 }
 
 #[test]
@@ -979,6 +1004,15 @@ fn pooled_client_reuses_identity_server_cert_and_host_client_pool() {
     let (id2, pool2) = cached_identity_and_pool(&endpoint).unwrap();
     assert!(Arc::ptr_eq(&id1, &id2));
     assert!(Arc::ptr_eq(&pool1, &pool2));
+
+    // The console's reads use it too, so what a client keeps of a PC is there for the next one.
+    let (_, console) = identity_and_pool(
+        identity.unique_id(),
+        identity.certificate_der(),
+        identity.private_key_pkcs8(),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&pool1, &console));
 
     let der1 = cached_server_cert_der(&server_cert_pem).unwrap();
     let der2 = cached_server_cert_der(&server_cert_pem).unwrap();

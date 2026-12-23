@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use nightjar_core::hosts::IdentityStore;
 use nightjar_core::hosts::client_pool::PooledHostClient;
 use nightjar_core::hosts::pairing::PairSecret as Secret;
 #[cfg(test)]
@@ -26,6 +27,7 @@ use nightjar_core::http::{
 };
 #[cfg(test)]
 use nightjar_core::http::{PairResult, PcPowerOffer, PowerError, PowerReply};
+use nightjar_core::internet::InternetPath;
 
 use rubylight_protocol::invite_uri::InviteUri;
 use rubylight_protocol::pairing_uri::PairingUri;
@@ -36,6 +38,8 @@ use crate::strings::{en, tr, trf};
 mod away;
 mod covers;
 mod events;
+mod found;
+mod from_moonlight;
 mod game_info;
 mod host;
 pub(crate) mod hub_cache;
@@ -48,14 +52,13 @@ pub(crate) mod wake_relay;
 pub(crate) mod wake_relay_worker;
 
 pub use covers::*;
+use events::move_to;
 pub use host::{Host, NativeRead};
 pub use native::*;
 pub use pairing::*;
 pub(crate) use poll::poll_addresses;
 #[cfg(test)]
 pub(crate) use poll::poll_addresses_for;
-#[cfg(test)]
-use poll::punches_now;
 pub use poll::{Event, WorkstationEvent};
 use poll::{Stranger, away_address, internet_reply, public_ipv4};
 pub use power::*;
@@ -126,6 +129,8 @@ const SLEEP_TOKEN_REFRESH: Duration =
 pub struct Hosts {
     pub list: Vec<Host>,
     identity: Option<Arc<ClientIdentity>>,
+    /// Where the key is saved, for [`Self::use_saved_identity`].
+    identity_store: Option<IdentityStore>,
     events: Receiver<Event>,
     sender: Sender<Event>,
     waker: Waker,
@@ -155,6 +160,12 @@ pub struct Hosts {
     art_landed: bool,
     /// STUN for the remote address of PCs found on the LAN; off in tests, which stay offline.
     stun: bool,
+    /// What STUN said last and when; None in it for no answer.
+    wan: Option<(Instant, Option<Ipv4Addr>)>,
+    /// The other PCs that wait for the STUN request which is out, None while none is.
+    wan_waiting: Option<Vec<u64>>,
+    /// The log says that there are more found PCs than are listed.
+    found_full: bool,
     _mdns: Option<mdns_sd::ServiceDaemon>,
     /// Generation of the active mDNS browse (`MDNS_PROBE_GEN`), recorded even before `identity` lands.
     #[cfg_attr(any(target_os = "ios", target_os = "tvos"), allow(dead_code))]
@@ -329,6 +340,7 @@ impl Hosts {
         let mut hosts = Self {
             list: Vec::new(),
             identity: None,
+            identity_store: None,
             events,
             sender,
             waker,
@@ -347,6 +359,9 @@ impl Hosts {
             art_frame: 0,
             art_landed: false,
             stun: false,
+            wan: None,
+            wan_waiting: None,
+            found_full: false,
             _mdns: None,
             mdns_discovery_gen: None,
             mdns_probe_spawned_gen: None,
@@ -392,6 +407,25 @@ impl Hosts {
         self.identity.as_ref()
     }
 
+    /// Every pairing from here on uses the key `store` has then.
+    pub fn pair_with_key_of(&mut self, store: IdentityStore) {
+        self.identity_store = Some(store);
+    }
+
+    /// Before a pairing: another window may have taken over Moonlight's key since this one started,
+    /// or a backup brought one, and the PC has to know the key the next start will use.
+    fn use_saved_identity(&mut self) {
+        let (Some(store), Some(own)) = (&self.identity_store, &self.identity) else {
+            return;
+        };
+        if let Ok(Some(saved)) = store.load_existing_client()
+            && saved.certificate_pem() != own.certificate_pem()
+        {
+            eprintln!("nightjar: another window changed the pairing key; this one uses it too");
+            self.set_identity(Arc::new(saved));
+        }
+    }
+
     fn insert(&mut self, record: HostRecord) -> u64 {
         crate::logfile::add_secrets(&record);
         let id = self.next_id;
@@ -404,8 +438,6 @@ impl Hosts {
             apps: Apps::NotLoaded,
             art: Arc::new(HashMap::new()),
             hero_art: Arc::new(HashMap::new()),
-            ambient: Arc::new(HashMap::new()),
-            ambient_glow: Arc::new(HashMap::new()),
             art_versions: Arc::new(HashMap::new()),
             hero_art_versions: Arc::new(HashMap::new()),
             art_sized: Arc::new(HashMap::new()),
@@ -536,6 +568,7 @@ impl Hosts {
             (self.waker)();
             return;
         }
+        self.use_saved_identity();
         let Some(identity) = self.identity.clone() else {
             let _ = self.sender.send(Event::Invited {
                 result: Err(tr(
@@ -608,13 +641,40 @@ impl Hosts {
         let id = match known {
             Some(at) => {
                 let host = &mut self.list[at];
-                if !redeemed.address.ip().is_loopback() || host.record.address.is_empty() {
-                    host.record.address = redeemed.address.ip().to_string();
-                    host.record.http_port = redeemed.address.port();
-                } else if host.record.pinned_address.is_none() {
-                    // The poll uses this port even for the tunnel, while
-                    // the saved LAN address remains the first candidate.
-                    host.record.http_port = redeemed.address.port();
+                let (address, port) = (redeemed.address.ip().to_string(), redeemed.address.port());
+                let record = &mut host.record;
+                // An earlier invite may have saved no address at the PC's home.
+                let home = !record.address.is_empty() && !away_address(record, &record.address);
+                if redeemed.address.ip().is_loopback() {
+                    if record.address.is_empty() {
+                        record.address = address;
+                        record.http_port = port;
+                    } else if record.pinned_address.is_none() {
+                        // The poll uses this port even for the tunnel, while
+                        // the saved LAN address remains the first candidate.
+                        record.http_port = port;
+                    }
+                } else {
+                    record.http_port = port;
+                    if redeemed.path == InternetPath::Lan {
+                        move_to(record, &address);
+                    } else if !home {
+                        record.set_primary_endpoint(&address, port);
+                        record.address = address;
+                    } else if record.pinned_address.is_none() {
+                        // Both are kept, and polls ask at home first. Until the next one requests
+                        // go where the PC has just answered.
+                        if redeemed.path == InternetPath::MappedIpv4 {
+                            record.set_remote_endpoint(address.clone(), port);
+                        } else if !record.other_addresses.contains(&address) {
+                            record.other_addresses.push(address.clone());
+                            nightjar_policy::hosts::drop_former_addresses(
+                                &mut record.other_addresses,
+                                |_| false,
+                            );
+                        }
+                        host.via_remote = Some(address);
+                    }
                 }
                 // Ignore older reads, including the previous internet-play
                 // reply. Their completions can no longer release the busy
@@ -654,7 +714,7 @@ impl Hosts {
         }
         // The temporary path has closed. Try this device's own punched
         // path on the first poll, including when renewing a saved LAN PC.
-        if redeemed.path == nightjar_core::internet::InternetPath::Punched
+        if redeemed.path == InternetPath::Punched
             && let Some(host) = self.get_mut(id)
         {
             host.reach = Reach::Offline;
@@ -811,6 +871,66 @@ impl Hosts {
         true
     }
 
+    /// Whether PC `new` has yet to say which network adapters it has, which [`Self::take_over`]
+    /// compares with those of `old`. It says so in the first full read after pairing.
+    pub fn adapters_unread(&self, old: u64, new: u64) -> bool {
+        let known = |id| self.get(id).is_some_and(|h| !h.record.wake_macs.is_empty());
+        // One that answered without offering them never will.
+        let offered = self
+            .get(new)
+            .and_then(|h| h.native.capabilities.as_ref())
+            .is_none_or(|c| c.capabilities.features.iter().any(|f| f == feature::WAKE));
+        known(old) && !known(new) && offered
+    }
+
+    /// Whether PC `id` answers right now where `old` was. A card added there that nobody answered
+    /// for can stand for a PC that only used the address once.
+    pub fn answers_at_address_of(&self, id: u64, old: u64) -> bool {
+        let (Some(pc), Some(old)) = (self.get(id), self.get(old)) else {
+            return false;
+        };
+        pc.reach == Reach::Online
+            && pc
+                .connect_address()
+                .eq_ignore_ascii_case(&old.record.address)
+    }
+
+    /// Gives PC `new` what the user chose for `old`, when both have one name and something else
+    /// answers where `old` was: it is that PC, set up again. Their keys in the saved lists, or None
+    /// when it may be another PC, as one with other network adapters is.
+    pub fn take_over(&mut self, old: u64, new: u64) -> Option<(String, String)> {
+        let gone = self.get(old).filter(|h| {
+            h.id != new
+                && h.reach == Reach::Offline
+                && h.error.as_deref() == Some(ANOTHER_PC_ANSWERS)
+        })?;
+        let before = gone.record.clone();
+        let host = self
+            .get_mut(new)
+            .filter(|h| !before.name.is_empty() && h.record.name == before.name)
+            .filter(|h| {
+                let (was, is) = (&before.wake_macs, &h.record.wake_macs);
+                was.is_empty()
+                    || is.is_empty()
+                    || is
+                        .iter()
+                        .any(|mac| was.iter().any(|w| w.eq_ignore_ascii_case(mac)))
+            })?;
+        let now = &mut host.record;
+        now.alias = now.alias.take().or(before.alias);
+        now.pace = now.pace.take().or(before.pace);
+        now.settings = now.settings.take().or(before.settings);
+        for (key, settings) in before.app_settings {
+            now.app_settings.entry(key).or_insert(settings);
+        }
+        now.quit_on_leave.extend(before.quit_on_leave);
+        if now.own_wake_macs.is_empty() {
+            now.own_wake_macs = before.own_wake_macs;
+        }
+        crate::logfile::add_secrets(now);
+        Some((before.unique_id, now.unique_id.clone()))
+    }
+
     pub fn load_wake_relay_keys(&mut self, dir: &std::path::Path) {
         self.wake_relay_keys = wake_relay::KeysStore::open(dir);
     }
@@ -826,6 +946,7 @@ impl Hosts {
         let uid = self.get(id).map(|h| h.record.unique_id.clone());
         for host in self.list.iter().filter(|h| h.id == id) {
             host.internet_polls.cancel();
+            nightjar_core::internet::end_beside(&host.record.unique_id);
             host.hub_persist_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(dir) = self.store_dir.as_deref()
@@ -917,8 +1038,6 @@ impl Hosts {
                 host.apps = model.apps;
                 host.art = model.art;
                 host.hero_art = model.hero_art;
-                host.ambient = model.ambient;
-                host.ambient_glow = model.ambient_glow;
                 host.art_versions = model.art_versions;
                 host.hero_art_versions = model.hero_art_versions;
                 host.art_sized = model.art_sized;

@@ -12,9 +12,12 @@ impl Streaming {
         let min_interval = display.refresh_interval_us().unwrap_or(0);
         crate::sdl::alt_f4_to_host(true);
         crate::sdl::keep_screen_awake(true);
+        let slower_games =
+            render::slower_games(connecting.pacing, connecting.settings.frame_pacing);
         if facts.host_timing {
             let _ = session.send(ClientMessage::HostTimingRequest(HostTimingRequest {
                 enabled: true,
+                slower_games,
             }));
         }
         if facts.link_notice {
@@ -280,6 +283,20 @@ impl Streaming {
             });
         let reconnect_recovery = connecting.plan.recovery.is_some();
         let dvr = facts.stream_dvr.then(dvr::Dvr::default);
+        let spatial_sound = spatial_sound::Live::new(
+            &facts.spatial_sound,
+            connecting
+                .shared
+                .audio_devices_changed
+                .load(Ordering::Acquire),
+            Instant::now(),
+        )
+        .watched(&facts.spatial_sound, {
+            let shared = connecting.shared.clone();
+            move || {
+                shared.audio_devices_changed.fetch_add(1, Ordering::AcqRel);
+            }
+        });
         let party_audio =
             party_audio::PartyAudio::new(facts.party_audio, facts.party_audio_control);
         // A launch asks for the curtain on a stream with a picture from a PC that follows a game's start.
@@ -322,6 +339,7 @@ impl Streaming {
                     .store(settings.audio_haptics, std::sync::atomic::Ordering::Relaxed);
                 m
             },
+            monitor: render::MonitorOutput::default(),
             shared: connecting.shared,
             facts,
             pacer: Pacer::with_backlog(connecting.pacing, min_interval, backlog)
@@ -337,6 +355,14 @@ impl Streaming {
             macos_display_link: None,
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             macos_display_link_probed: false,
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            one_waiting: macos_metal_present::OneWaiting::from_env(),
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            one_waiting_logged_us: 0,
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            one_waiting_said: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            follows: Default::default(),
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             _macos_activity: macos_activity::LatencyActivity::begin(),
             #[cfg(windows)]
@@ -358,6 +384,7 @@ impl Streaming {
             phase_first_miss_us: None,
             phase: phase::Phase::default(),
             phase_reported: false,
+            slower_games,
             race_probe: None,
             // The sync interval as `App::begin_stream` set it.
             vrr: vrr_pacing,
@@ -376,6 +403,7 @@ impl Streaming {
             held_logged: 1,
             held_stats: phase::StatsWatch::default(),
             no_wait_present: false,
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
             reading_wait: Default::default(),
             skipped: present::SkippedPicture::new(std::env::var("NIGHTJAR_PRESENT_HOLD_US").ok().and_then(|us| us.parse().ok()).map_or(present::REFUSED_HOLD, Duration::from_micros))
                 .with_frame_pacing(settings.frame_pacing),
@@ -457,6 +485,7 @@ impl Streaming {
             guide_menu: false,
             guide_waiting: false,
             host_audio: Default::default(),
+            spatial_sound,
             guests: Default::default(),
             quick_suspend,
             curtain,
@@ -471,6 +500,7 @@ impl Streaming {
             host_abr_stop: None,
             doctor,
             doctor_v2: doctor_v2::DoctorV2::default(),
+            tips: tips::Tips::default(),
             rate_change,
             dvr,
             party_audio,
@@ -512,6 +542,7 @@ impl Streaming {
             shortcut_held: None,
             mouse_down: HashSet::new(),
             touch: touch::Touch::default(),
+            taps_kept: finger_taps::system_keeps_taps(),
             touchpad: touchpad::Touchpad::default(),
             captured: false,
             fullscreen: false,
@@ -554,6 +585,7 @@ impl Streaming {
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
             lut: color_lut,
+            lens: render::Lens::default(),
         };
         streaming.report_keyboard_layout();
         streaming.query_quick_suspend();
@@ -647,6 +679,7 @@ impl Streaming {
             self.enhancer = None;
         }
         self.lut.destroy();
+        self.monitor.drop_canvas();
         self.texture.destroy();
         watch.next("reading the stream's last numbers");
         if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
@@ -834,7 +867,8 @@ impl Streaming {
             .audio_devices_changed
             .fetch_add(1, Ordering::AcqRel);
         let ui_window = crate::ios_bridge::uikit_window(window);
-        if self.settings.hdr && self.settings.hdr_max_brightness {
+        // The device shows no picture while a monitor has it.
+        if self.settings.hdr && self.settings.hdr_max_brightness && !self.on_monitor() {
             crate::ios_bridge::set_hdr_brightness(ui_window, true);
         }
         if self.settings.gamepad_motion_fallback && self.settings.controller_motion {

@@ -30,6 +30,9 @@ public interface NvConnectionListener {
     /** The PC waits for the person playing to let this device in. On a thread of its own, before the next stage. */
     default void joinWaiting() {}
 
+    /** Steam on the PC starts again with the account chosen for this device. As {@link #joinWaiting}. */
+    default void steamAccountWaiting() {}
+
     /** The stream's network went away. On ConnectivityManager's thread. */
     default void streamNetworkLost() {}
 
@@ -72,6 +75,13 @@ public interface NvConnectionListener {
 
     /** The host's answer to a 0x553C rate change (MoonBridge.sendRateChange). On the receive thread. */
     default void rateChange(RateChangeResult result) {}
+
+    /**
+     * How a screen change (0x555E, MoonBridge.sendScreenChange) ended: its sequence, the wire's reason
+     * (0 applied) and the screen whose size the PC's display has now, MoonBridge.SCREEN_CHANGE_NO_PANEL
+     * when unknown. On the receive thread.
+     */
+    default void screenChange(int sequence, int reason, int panel) {}
 
     /**
      * The host's Stream DVR state (0x554A), as an answer to MoonBridge.sendStreamDvr (same id)

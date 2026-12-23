@@ -17,7 +17,7 @@ The card leads with one finding, the stage that cost the stream its smoothness, 
 | Screen: frames are shown late | How long frames waited to be shown, beside how long a frame lasts |
 | This device: the receive buffer is too small | How much receive buffer the system granted of what Nightjar asked for |
 
-Until it has a few seconds of video it reads **Checking your stream**, and with nothing repeated in the last 30 seconds **Your stream is running smoothly**. Advice follows the finding: a cable or a less busy 5 or 6 GHz Wi-Fi channel, background Wi-Fi scans when stalls come on a beat, closing other work on the PC or capping the game's frame rate, a lower frame rate or another frame pacing mode for the next stream, or letting this device cool down.
+Until it has a few seconds of video it reads **Checking your stream**, and with nothing repeated in the last 30 seconds **Your stream is running smoothly**. Advice follows the finding: a cable or a less busy 5 or 6 GHz Wi-Fi channel, a fixed Wi-Fi channel when the router keeps leaving its own, this device's setting against background Wi-Fi scans when stalls come on a beat, closing other work on the PC or capping the game's frame rate, a lower frame rate or another frame pacing mode for the next stream, or letting this device cool down.
 
 With a PC that offers its own measurements (Rubylight), the finding also uses the PC's stage report: how many pictures left the PC late and the time lost in capture, colour conversion, encoding, packetizing and sending, under **Show technical measurements**. Other PCs get the finding from this device's measurements alone.
 
@@ -29,6 +29,27 @@ Where it helps, the card offers one-tap fixes that last for this stream only and
 - **Lower resolution to** one step down **(this stream)**, with a PC that can change a running stream's size. If the PC can't change it or keeps the size, the card says so and nothing changes.
 
 Each fix turns into its undo once applied (on Android **Undo: back to** the earlier bitrate or size; on the desktop **Undo bitrate trial** and **Undo resolution change**). Only the device that started the stream can apply them; a guest sees the finding without the fixes.
+
+## Stream tips
+
+The Stream Doctor explains one stream. **Stream tips** compare many: after a few evenings Home may show one card such as **On this device, HEVC pictures are shown 3 ms sooner than AV1**, with one button that switches.
+
+- **Why?** shows both sides in numbers.
+- **No thanks** ends that tip for good. So does leaving it unanswered on three days.
+- A change applies to this PC only, from the next stream. **Undo** stays on the card until you choose **OK**. After four more evenings Nightjar compares: if the change did not help, it says so and offers the way back.
+- If the Wi-Fi router keeps leaving its channel, the tip says so and has only **Got it**: the fix is in the router's settings. It stays away when the message after the stream already named the router.
+- A tip needs five evenings with each of the two values, or a problem on four of the last five evenings, on the same network and screen. Most players see one rarely.
+
+Nothing changes by itself, nothing shows during a stream and nothing leaves the device. Turn it off with **Stream tips** in the settings, which also deletes the measurements.
+
+## Colors of HDR games
+
+Some games ask the graphics card's driver for an HDR display instead of asking Windows, among them Elden Ring, Sekiro, Armored Core VI, the Resident Evil 2 and 3 remakes and Atomfall. On a virtual display their HDR switch stays gray. On a real HDR display it works, but Windows still calls the picture an ordinary one, so the stream can look washed out. A PC that recognizes this (Rubylight 8.1) says so on the first page of the Control Center and in the Stream Doctor, with one button right under the text:
+
+- **Read as HDR10**: the PC reads this stream's picture as HDR10. It is a guess from the picture, so nothing changes until you press it. If the colors look wrong afterwards, press **Undo**. It lasts for this stream.
+- **Play on** the PC's HDR display **next time**: from the game's next start, the PC plays it on its real HDR display. Turn HDR on in the game then. The PC saves this for the game, and **Undo** puts the game's earlier settings back. It needs **Host control** for this device in the PC's web UI.
+
+Only the device that started the stream gets the buttons. Without one, the text says what else helps: turning HDR off in the game, or connecting an HDR monitor or TV, or a dummy plug that reports HDR, to the PC's graphics card. A reconnect doesn't help here, so none is offered.
 
 ## Upscalers
 
@@ -68,12 +89,33 @@ To reduce scans:
 - On Android, open **Settings → Location → Location services** and turn off **Wi-Fi scanning** and **Bluetooth scanning**. The names and path vary by device.
 - Leave **Developer options → Wi-Fi scan throttling** on, so apps cannot scan often.
 - Close apps that look for networks or nearby devices while you stream.
+- On Windows, lower the Wi-Fi adapter's **Roaming Aggressiveness** in Device Manager and close the list of Wi-Fi networks while you stream.
+- On a Mac, iPhone or iPad, turn off AirDrop and Handoff while you stream: they use the same Wi-Fi radio.
+- On Linux, set the router's BSSID in the Wi-Fi connection's settings: NetworkManager then stops looking for other networks.
 - On the PC, use a cable, or stop tools that scan for Wi-Fi networks.
 
 Nightjar already holds Android's low-latency Wi-Fi lock while streaming, which asks the system to defer scans and power saving. Some devices scan anyway, which is why the rhythm check exists.
 
+## Stalls every few seconds
+
+Some Wi-Fi routers keep leaving their channel for a moment to listen to others. Until they are back, no device on them gets a packet, then everything arrives at once: the picture hitches although nothing is lost and the signal is perfect. A Wi-Fi 7 router measured on 22 December 2026 was away for up to 30 ms, 3 to 6 times 225 ms apart, every 5 seconds.
+
+Nightjar recognises this from two distances that stay the same for minutes: from one stall to the next, and from one series of stalls to the next. Only stalls of at least 12 ms count, after the PC's own time is taken off (see [Frames in bursts](#frames-in-bursts)). The doctor then says how often the Wi-Fi pauses and for how long, with the measured numbers. It takes at least two minutes of streaming, more at a high frame rate or with other disturbances. When the rhythm is not certain, the doctor says nothing about it. A rhythm that ended is forgotten after about five minutes.
+
+What helps: choose a fixed Wi-Fi channel in the router's settings instead of an automatic one, or use a cable. No setting on this device stops it, so the doctor does not offer **Keep Wi-Fi awake** then.
+
+## A TV that listens for other devices
+
+Some TVs listen for Wi-Fi Direct devices, such as a phone that shares its screen or a wireless speaker, from the moment they wake. Each time their Wi-Fi leaves the stream for about a tenth of a second. A TCL TV with Android 14, measured on 22 December 2026 with a 4K stream at 60 fps and 40 Mbit/s, had 54 pauses of more than 60 ms a minute, and 3 a minute after Nightjar had stopped the listening. In the next stream, where Nightjar asked at the start, there were none in the 35 seconds measured.
+
+On a TV with Android 13 or later, Nightjar watches for this while a stream runs over Wi-Fi. When at least 14 of 20 seconds bring such a pause, it asks Android once to stop listening. If the pauses end, it says so once, remembers it for this TV and asks at the start of every later stream. If they stay, it forgets it and asks no more in that stream. Nightjar asks only during a stream, and Android shows no question for it.
+
+The listening then stays off, also after the stream and also when stopping it did not help, until the TV starts it again by itself. Until then, phones may not find the TV for Miracast, and a new wireless speaker may not find it either. What is connected already stays connected. On an older TV, or to avoid all of this, connect the TV with a network cable.
+
 ## Frames in bursts
 
 Some Wi-Fi links hold video back for a few tens of milliseconds and then deliver several frames at once. The picture then hitches once per burst. Nightjar compares each frame's arrival with the host's timestamps: a frame that comes at least three quarters of a frame interval (8 ms at the least) later than its timestamp says, after the frame before it, is late. Frames whose timestamps step as far as their arrivals, such as a still desktop, a game that slows down or a capture stall, do not count. The timestamps are taken at capture, so a frame the host itself sent later than the frame before (a slower encode, a wait for its turn, slower sending after a loss) also arrives late. When the host sends timing reports, Nightjar matches each frame with its report and takes off how much later after its capture the host sent its first packet than the frame before's; a frame counts only if it is still late after that. A frame whose report is missing, or a host without timing reports, takes off the change in the frame header's host processing time instead. A sample with late frames is a vote; a run of up to 10 such samples in a row counts as 2 votes, because a launch or a switch to fullscreen holds frames back for a few seconds once and is not reported. When the votes reach 6 and a third of the samples, the report adds **Bursts**.
+
+Wi-Fi power saving is one cause: on some devices the radio sleeps for about 40 ms at a time even while a stream runs. On Wi-Fi the doctor then offers **Keep Wi-Fi awake (this stream)**, if the PC supports it. The PC fills the pauses between frames with tiny packets, up to 500 a second. With a 30 fps game the doctor may not notice the sleep; then try the setting yourself. If the stream is smoother with it, turn on **Keep Wi-Fi awake** under **Settings → Streaming → Connection**. It is off by default since 8.1, and the update from 8.0 turns it off once, also where you had turned it on. If it changes nothing, take it back with **Undo keep Wi-Fi awake**: a crowded Wi-Fi can bunch frames too.
 
 [Documentation](index.md) · [Video and latency](video-and-latency.md) · [Troubleshooting](TROUBLESHOOTING.md)

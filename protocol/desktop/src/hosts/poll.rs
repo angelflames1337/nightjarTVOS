@@ -6,7 +6,11 @@ use std::sync::mpsc::channel;
 use std::time::Instant;
 
 use nightjar_core::http::native_api::session::{ActionId, Session};
-use nightjar_core::http::{App, InfoPath, PcPower, ServerInfo, StreamMove};
+use nightjar_core::http::{
+    App, ClientIdentity, InfoPath, InternetPlay, PcPower, ServerInfo, StreamMove,
+    certificate_sha256,
+};
+use nightjar_core::internet;
 
 use super::{
     ANOTHER_PC_ANSWERS, Art, Hosts, Lane, MDNS_SERVICE, NativeRead, PcJob, PcPowerStep,
@@ -16,9 +20,9 @@ use crate::config::HostRecord;
 
 use super::host::Target;
 use nightjar_core::hosts::manager::LinkAddOutcome;
-use nightjar_core::hosts::poll::{PollIpError, PollIpSuccess, try_poll_ip};
+use nightjar_core::hosts::poll::{PollCancel, PollIpError, PollIpSuccess, try_poll_ip};
 use nightjar_core::hosts::siblings::{Service, same_address};
-use nightjar_policy::hosts::{CandidateSlot, ProbeCandidate};
+use nightjar_policy::hosts::{CandidateSlot, HostReachState, ProbeCandidate, path_plan};
 
 /// The worker cannot know a new sighting's server ID before serverinfo. Keep
 /// potential owners until then, and compare only the relevant group on return.
@@ -84,18 +88,34 @@ impl Selection {
             fn paired(target: &Target) -> bool {
                 target.entry.shared.server_certificate.is_some()
             }
+            // A PIN and an invite for the same PC can both be under way. Whichever ends second
+            // brings the certificate the first one saved, which is no other PC's.
+            let brought = match event {
+                Event::Paired {
+                    result: Ok(pem), ..
+                } => Some(pem),
+                Event::Invited { result: Ok(r), .. } => Some(&r.server_certificate_pem),
+                _ => None,
+            };
+            let brought = brought.and_then(|pem| certificate_sha256(pem).ok());
+            let agrees = |target: &Target| {
+                let pin = target.entry.shared.server_certificate.as_deref();
+                brought.is_some() && pin.and_then(|pem| certificate_sha256(pem).ok()) == brought
+            };
             // A card that has just identified itself holds nothing an accepted invite could
             // replace. `apply_invite` looks for other services with its ID once more.
             if matches!(event, Event::Invited { .. }) {
-                current
-                    .peers
-                    .retain(|now| paired(now) || self.peers.iter().any(|old| old.id == now.id));
+                current.peers.retain(|now| {
+                    (paired(now) && !agrees(now)) || self.peers.iter().any(|old| old.id == now.id)
+                });
             }
             // An old pairing that a poll found to be gone meanwhile is what this one replaces.
             for old in self.source.iter_mut().chain(&mut self.peers) {
                 let mut cards = current.source.iter().chain(&current.peers);
-                if let Some(now) = cards.find(|now| now.id == old.id && !paired(now)) {
-                    old.unpaired_as(now);
+                if let Some(now) = cards.find(|now| now.id == old.id)
+                    && (!paired(now) || agrees(now))
+                {
+                    old.paired_as(now);
                 }
             }
             let by_port = [&*self, &current].iter().all(|s| {
@@ -421,9 +441,7 @@ pub enum Event {
         app: i32,
         version: String,
         image: Option<egui::ColorImage>,
-        ambient: Option<egui::ColorImage>,
-        /// Worker-computed `HERO_SIZE` thumbnail & blurred hero wash so the UI thread never clones
-        /// or blurs the cover on registration.
+        /// What a stage and an app's card draw beside it, made on the worker.
         prepared: Option<crate::ambient::PreparedCover>,
         /// The pixels per point `image` was made smaller for, None when it is at its own size.
         sized: Option<f32>,
@@ -456,6 +474,8 @@ pub enum Event {
         app: i32,
         version: String,
         image: Option<egui::ColorImage>,
+        /// What a stage draws beside it, made on the worker.
+        prepared: Option<crate::ambient::PreparedCover>,
     },
     /// Wide hero key art was not on disk while the PC was away; clear loading without a retry penalty.
     HeroArtAway {
@@ -511,6 +531,13 @@ pub enum Event {
     Quit {
         id: u64,
         result: Result<(), String>,
+    },
+    /// Update now was sent for the game `title`; true when its `store` was asked.
+    GameUpdate {
+        id: u64,
+        store: String,
+        title: String,
+        result: Result<bool, String>,
     },
     Wake {
         id: u64,
@@ -620,6 +647,10 @@ static MDNS_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// How long the browse may stay empty before the unicast probe runs.
 #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 const MDNS_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A STUN answer is good for every PC found this soon after it. Later this device may be on
+/// another network.
+pub(super) const WAN_ADDRESS_KEPT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 static IOS_BONJOUR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -960,21 +991,38 @@ impl Hosts {
     /// Asks STUN for this device's WAN address, which reaches a PC on its LAN from outside it
     /// once the router forwards the PC's ports (`LiFindExternalAddressIP4`, as Moonlight V+ PC
     /// does for a PC found by mDNS or added by a private IPv4 address).
-    pub(super) fn find_remote_address(&self, id: u64) {
+    /// True when the saved address changed.
+    pub(super) fn find_remote_address(&mut self, id: u64) -> bool {
         // Legacy STUN for a LAN PC's remote address only while Play over the internet is on:
         // with it off, no public-network contact at all (the PC may then simply have no
         // remote address; LAN and manual addresses are unaffected).
         if !self.stun || !nightjar_core::internet::enabled() {
-            return;
+            return false;
         }
-        self.spawn("stun", move || {
-            let result = nightjar_core::stun::find_external_ipv4(
-                nightjar_core::stun::MOONLIGHT_STUN_SERVER,
-                nightjar_core::stun::MOONLIGHT_STUN_PORT,
-                nightjar_core::stun::STUN_TIMEOUT,
-            );
-            Some(Event::Remote { id, result })
-        });
+        self.wan_address_for(id, |hosts| {
+            hosts.spawn("stun", move || {
+                let result = nightjar_core::stun::find_external_ipv4(
+                    nightjar_core::stun::MOONLIGHT_STUN_SERVER,
+                    nightjar_core::stun::MOONLIGHT_STUN_PORT,
+                    nightjar_core::stun::STUN_TIMEOUT,
+                );
+                Some(Event::Remote { id, result })
+            })
+        })
+    }
+
+    /// Every PC here has the same WAN address, so PC `id` takes the last answer or waits for the
+    /// request that is out. `ask` sends one.
+    pub(super) fn wan_address_for(&mut self, id: u64, ask: impl FnOnce(&Self) -> bool) -> bool {
+        if let Some((_, address)) = self.wan.filter(|(at, _)| at.elapsed() < WAN_ADDRESS_KEPT) {
+            return address.is_some_and(|address| self.apply_remote_address(id, address));
+        }
+        if let Some(waiting) = &mut self.wan_waiting {
+            waiting.push(id);
+        } else if ask(self) {
+            self.wan_waiting = Some(Vec::new());
+        }
+        false
     }
 
     /// Checks every host that is due. While the window is away (`shown` false) only the PC being
@@ -1010,7 +1058,8 @@ impl Hosts {
 
     /// The hosts [`Self::poll`] asks at `now`.
     pub(super) fn due(&self, now: Instant, shown: bool, waking: Option<u64>) -> Vec<u64> {
-        self.list
+        let mut due: Vec<&super::Host> = self
+            .list
             .iter()
             .filter(|h| {
                 shown || Some(h.id) == waking || h.recheck_until.is_some_and(|until| now < until)
@@ -1020,8 +1069,19 @@ impl Hosts {
                 h.last_poll
                     .is_none_or(|t| now.saturating_duration_since(t) >= h.poll_interval(now))
             })
-            .map(|h| h.id)
-            .collect()
+            .collect();
+        // Of the found PCs those that waited the longest, as many as there is room for.
+        due.sort_by_key(|h| h.last_poll);
+        let mut room = self.room_for_checks();
+        due.retain(|h| {
+            if !h.only_found() || Some(h.id) == waking {
+                return true;
+            }
+            let fits = room > 0;
+            room = room.saturating_sub(1);
+            fits
+        });
+        due.into_iter().map(|h| h.id).collect()
     }
 
     /// A quit, a closed game or a stream has ended: ask the PC what runs now, and keep asking
@@ -1111,7 +1171,11 @@ impl Hosts {
         let announced = host.announced.clone();
         let strangers = Arc::clone(&host.strangers);
         let likely_online = host.reach == Reach::Online;
-        let away = host.reach == Reach::Offline;
+        let state = match host.reach {
+            Reach::Online => HostReachState::Online,
+            Reach::Offline => HostReachState::Offline,
+            Reach::Unknown => HostReachState::Unknown,
+        };
         let mut selected = self.selection(self.get(id), record.server_id());
         let blocked: Vec<_> = selected.peers.iter().filter_map(Target::primary).collect();
         let manual = record.manual;
@@ -1121,6 +1185,46 @@ impl Hosts {
         let poll = move || {
             let internet_enabled = !lan_only && internet_enabled_for(&record);
             let mut failure = PollFailure::default();
+            let reply = internet_reply(&record)
+                .filter(|_| internet_enabled && record.pinned_address.is_none());
+            let plan = path_plan(
+                state,
+                0,
+                nightjar_policy::hosts::is_tunnel_address(&record.address),
+                || super::away::whereabouts(&record, &super::wake_relay::own_subnets()),
+            );
+            let answered = |(address, (info, path)): (String, (ServerInfo, InfoPath))| {
+                Some(Event::Info {
+                    id,
+                    seq,
+                    address,
+                    path,
+                    result: Ok(Box::new(info)),
+                })
+            };
+            let through_the_path = |reply: &InternetPlay, tried| {
+                poll_through_the_path(&identity, &record, reply, tried, &internet_polls)
+            };
+            let mut path_silent = false;
+            if let Some(reply) = &reply {
+                if plan.beside {
+                    internet::start_beside(&record.unique_id, reply, &internet_polls);
+                }
+                // It came through since the last poll, whose addresses were all silent.
+                if !likely_online && internet::came_through_beside(&record.unique_id) {
+                    match through_the_path(reply, internet::Tried::default()) {
+                        Ok(answer) => return answered(answer),
+                        Err(fail) => {
+                            path_silent = true;
+                            failure.another_pc |= fail.another_pc;
+                        }
+                    }
+                }
+            }
+            if !lan_only && reply.is_none() {
+                // Switched off for this PC, or one address chosen, since the path started.
+                internet::end_beside(&record.unique_id);
+            }
             let mut addresses = if lan_only {
                 lan_check_addresses(&record, &announced)
             } else {
@@ -1172,14 +1276,10 @@ impl Hosts {
                         Err(e) => Err(e),
                     }
                 }) {
-                    Ok((address, (info, path))) => {
-                        return Some(Event::Info {
-                            id,
-                            seq,
-                            address,
-                            path,
-                            result: Ok(Box::new(info)),
-                        });
+                    Ok((address, answer)) => {
+                        // Whatever still looks for the PC over the internet can end.
+                        internet::end_beside(&record.unique_id);
+                        return answered((address, answer));
                     }
                     Err((failed_addresses, errors)) => {
                         for error in errors {
@@ -1191,52 +1291,31 @@ impl Hosts {
             if lan_only {
                 return Some(Event::LanMiss { id, seq });
             }
-            // Every direct path failed: a punched one, where the PC gave this device its key, once
-            // the PC reads as away (`punches_now`), or while its stored address is a tunnel or a
-            // tunnel is already active/punching (for example right after redeeming a punched invite).
-            let punch = punches_now(away, || {
-                should_punch_for_tunnel(&record.address, || {
-                    nightjar_core::internet::active(&record.unique_id)
-                })
-            });
-            if internet_enabled
-                && record.pinned_address.is_none()
-                && punch
-                && let Some(reply) = internet_reply(&record)
-            {
+            // Every direct path failed. The punched one is waited for once the PC reads as away, or
+            // where somebody already does (right after redeeming a punched invite). Until then it
+            // only says how it stands, and answers if it came through during this poll.
+            if let Some(reply) = &reply {
                 let asked = |address: String| tried.contains(&address);
-                let tried = nightjar_core::internet::Tried {
+                let tried = internet::Tried {
                     lan: asked(record.address.clone()),
                     ipv6: reply.ipv6.iter().any(|ip| asked(ip.to_string())),
                     mapped: reply.external_ipv4.is_some_and(|ip| asked(ip.to_string())),
                 };
-                let punched = nightjar_core::internet::punch_for_poll(
-                    &record.unique_id,
-                    &reply,
-                    tried,
-                    Some(&internet_polls),
-                )
-                .and_then(|at| {
-                    let address = at.ip().to_string();
-                    client_for(&identity, &record, &address)
-                        .and_then(|c| c.server_info_polled(true).map_err(|e| poll_error(&e)))
-                        .map(|info| (address, info))
-                        .map_err(|e| {
-                            failure.another_pc |= e == ANOTHER_PC_ANSWERS;
-                            nightjar_core::internet::unreachable(&reply, tried, Some(e))
-                        })
-                });
-                match punched {
-                    Ok((address, (info, path))) => {
-                        return Some(Event::Info {
-                            id,
-                            seq,
-                            address,
-                            path,
-                            result: Ok(Box::new(info)),
-                        });
+                let uid = &record.unique_id;
+                if !path_silent
+                    && (plan.waits
+                        || internet::waited_for(uid)
+                        || internet::connected(uid).is_some())
+                {
+                    match through_the_path(reply, tried) {
+                        Ok(answer) => return answered(answer),
+                        Err(fail) => {
+                            failure.another_pc |= fail.another_pc;
+                            failure.failed(fail.words);
+                        }
                     }
-                    Err(words) => failure.failed(words),
+                } else {
+                    failure.failed(internet::unreachable(reply, tried, internet::so_far(uid)));
                 }
             }
             Some(Event::Info {
@@ -1281,13 +1360,12 @@ impl Hosts {
         }
     }
 
-    /// A new renderer (Linux's switch to the GPU renderer): the covers and ambients went with the
-    /// old one and load again from the art cache as they are asked for ([`Self::request_art`]).
+    /// A new renderer (Linux's switch to the GPU renderer): the covers went with the old
+    /// one and load again from the art cache as they are asked for ([`Self::request_art`]).
     pub fn renderer_changed(&mut self) {
         for host in &mut self.list {
             Arc::make_mut(&mut host.art).retain(|_, art| !matches!(art, Art::Ready(_)));
             Arc::make_mut(&mut host.hero_art).retain(|_, art| !matches!(art, Art::Ready(_)));
-            Arc::make_mut(&mut host.ambient).clear();
             Arc::make_mut(&mut host.art_sized).clear();
         }
         self.art_used.clear();
@@ -1306,10 +1384,6 @@ impl Hosts {
                     [30, 40],
                     egui::Color32::from_rgb(20, 200, 20),
                 )),
-                ambient: Some(egui::ColorImage::filled(
-                    [16, 16],
-                    egui::Color32::from_rgb(10, 40, 20),
-                )),
                 prepared: None,
                 sized: Some(1.0),
             })
@@ -1323,19 +1397,36 @@ impl Hosts {
     }
 }
 
-/// Whether a poll whose direct paths failed tries the punched path now.
-pub(super) fn punches_now(away: bool, tunnel_up: impl FnOnce() -> bool) -> bool {
-    if away {
-        nightjar_policy::hosts::punches_now(false, true, false)
-    } else {
-        nightjar_policy::hosts::punches_now(false, false, tunnel_up())
-    }
+/// Why the punched path gave no answer.
+struct PathSilent {
+    another_pc: bool,
+    words: String,
 }
 
-/// Whether the host's active address or in-flight tunnel requires punching immediately even before
-/// the host has transitioned to `Reach::Offline`.
-pub(super) fn should_punch_for_tunnel(address: &str, tunnel_active: impl FnOnce() -> bool) -> bool {
-    nightjar_policy::hosts::is_tunnel_address(address) || tunnel_active()
+/// Asks the PC through the punched path, waiting for it where it is not through yet: this device's
+/// end of it, and the PC's answer there.
+fn poll_through_the_path(
+    identity: &Arc<ClientIdentity>,
+    record: &HostRecord,
+    reply: &InternetPlay,
+    tried: internet::Tried,
+    polls: &PollCancel,
+) -> Result<(String, (ServerInfo, InfoPath)), PathSilent> {
+    let at = internet::punch_for_poll(&record.unique_id, reply, tried, Some(polls));
+    let address = at
+        .map_err(|words| PathSilent {
+            another_pc: false,
+            words,
+        })?
+        .ip()
+        .to_string();
+    client_for(identity, record, &address)
+        .and_then(|c| c.server_info_polled(true).map_err(|e| poll_error(&e)))
+        .map(|answer| (address, answer))
+        .map_err(|e| PathSilent {
+            another_pc: e == ANOTHER_PC_ANSWERS,
+            words: internet::unreachable(reply, tried, Some(e)),
+        })
 }
 
 /// Who answered instead of the saved PC. Its certificate is all a paired PC's check learns, so

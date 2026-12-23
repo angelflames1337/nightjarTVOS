@@ -13,6 +13,8 @@ public final class NativeCapabilities {
     public static final String LIBRARY_UNADDED = "library.unadded";
     /** POST /library/add adds one of those games. */
     public static final String LIBRARY_ADD = "library.add";
+    /** GET /library says which games have an update to finish, and POST /library/update asks a game's store for it. */
+    public static final String LIBRARY_UPDATES = "library.updates";
     /** POST /session/couch-menu opens the menu the host draws into this device's stream. */
     public static final String COUCH_MENU = "session.couch_menu";
     /** POST /session/continue-here moves the running game's stream here; GET /session carries playing_on and moved_to. */
@@ -127,16 +129,6 @@ public final class NativeCapabilities {
      */
     public boolean offersWorkstationWorkspaces() {
         return apiVersion == 1 && view && has(WORKSTATION_WORKSPACES);
-    }
-
-    /**
-     * Whether paired Work session control is offered: the current native
-     * {@code workstation.control.v1} listing and live View streams permission. Launch and Host
-     * control alone never enable it; the host's answer says which routes the live Work grant
-     * (view or control) allows.
-     */
-    public boolean offersWorkstationControl() {
-        return apiVersion == 1 && view && has(WORKSTATION_CONTROL);
     }
 
     /** Whether host AI agent HUD status and supervision controls are offered for this device. */

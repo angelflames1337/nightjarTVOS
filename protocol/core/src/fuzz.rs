@@ -6,8 +6,8 @@
 
 use crate::{
     audio_ext, capture_latency, control, controller_identity, cursor_shape, fec_report, frame_warp,
-    frame_warp_v2, keyboard_layout, pairing_uri, pen, phase_lock, pipeline_rates, ps_speaker_pcm,
-    quick_suspend, rate_change, roaming, steam_controller, text_input, transport_feedback, usb,
+    frame_warp_v2, keyboard_layout, pairing_uri, pen, phase_lock, pipeline_rates, play_uri,
+    ps_speaker_pcm, quick_suspend, rate_change, roaming, steam_controller, text_input, transport_feedback, usb,
     usbip,
 };
 use alloc::{string::String, vec, vec::Vec};
@@ -177,7 +177,15 @@ round_trip!(
 );
 round_trip!(
     host_timing_request,
-    any::<bool>().prop_map(|enabled| control::HostTimingRequest { enabled }.encode().to_vec()),
+    (any::<bool>(), any::<u8>()).prop_map(|(enabled, said)| {
+        let slower_games = control::SlowerGames::from_wire(said);
+        control::HostTimingRequest {
+            enabled,
+            slower_games,
+        }
+        .encode()
+        .to_vec()
+    }),
     |b| control::HostTimingRequest::decode(b),
     |v| Some(v.encode().to_vec())
 );

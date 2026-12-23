@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use nightjar_core::hosts::client_pool::{HostClientPool, PooledHostClient};
 use nightjar_core::http::native_api::audio::{Audio, AudioWrite};
+use nightjar_core::http::native_api::library::{UpdateReply, UpdateRequest};
 use nightjar_core::http::native_api::radeon::{Radeon, SettingsWrite};
 use nightjar_core::http::native_api::session::{ActionId, CouchMenu, CouchMenuRequest, Session};
 use nightjar_core::http::native_api::wake::Wake;
@@ -87,6 +88,7 @@ pub trait Host {
     fn library(&self) -> Result<NativeLibrary, Error>;
     fn library_with_unadded(&self, include_unadded: bool) -> Result<NativeLibrary, Error>;
     fn add_to_library(&self, game_id: &str) -> Result<Option<AddedGame>, Error>;
+    fn update_game(&self, install_id: &str) -> Result<UpdateReply, Error>;
     fn session(&self) -> Result<Session, Error>;
     fn session_action(&self, action: ActionId) -> Result<Session, Error>;
     fn stream_move(&self) -> Result<StreamMove, Error>;
@@ -177,6 +179,9 @@ impl Host for HostClient {
     }
     fn add_to_library(&self, game_id: &str) -> Result<Option<AddedGame>, Error> {
         HostClient::add_to_library(self, game_id)
+    }
+    fn update_game(&self, install_id: &str) -> Result<UpdateReply, Error> {
+        HostClient::update_game(self, install_id)
     }
     fn session(&self) -> Result<Session, Error> {
         HostClient::session(self)
@@ -271,10 +276,8 @@ struct CachedIdentity {
 }
 
 impl CachedIdentity {
-    fn matches(&self, endpoint: &Endpoint) -> bool {
-        self.unique_id == endpoint.unique_id
-            && self.cert_der == endpoint.client_certificate_der
-            && self.key_pkcs8 == endpoint.client_private_key_pkcs8
+    fn matches(&self, unique_id: &str, cert_der: &[u8], key_pkcs8: &[u8]) -> bool {
+        self.unique_id == unique_id && self.cert_der == cert_der && self.key_pkcs8 == key_pkcs8
     }
 }
 
@@ -288,9 +291,25 @@ static SERVER_CERT_CACHE: LazyLock<Mutex<Vec<CachedServerCert>>> =
 fn cached_identity_and_pool(
     endpoint: &Endpoint,
 ) -> Result<(Arc<ClientIdentity>, Arc<HostClientPool>), Error> {
+    identity_and_pool(
+        &endpoint.unique_id,
+        &endpoint.client_certificate_der,
+        &endpoint.client_private_key_pkcs8,
+    )
+}
+
+/// The one identity and pool of clients the whole app has for this certificate and key.
+pub(crate) fn identity_and_pool(
+    unique_id: &str,
+    cert_der: &[u8],
+    key_pkcs8: &[u8],
+) -> Result<(Arc<ClientIdentity>, Arc<HostClientPool>), Error> {
     {
         let mut cache = IDENTITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = cache.iter().position(|entry| entry.matches(endpoint)) {
+        if let Some(pos) = cache
+            .iter()
+            .position(|entry| entry.matches(unique_id, cert_der, key_pkcs8))
+        {
             let last = cache.len() - 1;
             if pos != last {
                 let entry = cache.remove(pos);
@@ -302,23 +321,26 @@ fn cached_identity_and_pool(
     }
 
     let identity = Arc::new(ClientIdentity::from_der(
-        endpoint.unique_id.clone(),
-        endpoint.client_certificate_der.clone(),
-        endpoint.client_private_key_pkcs8.clone(),
+        unique_id.to_owned(),
+        cert_der.to_vec(),
+        key_pkcs8.to_vec(),
     )?);
     let pool = Arc::new(HostClientPool::new(Arc::clone(&identity)));
 
     let mut cache = IDENTITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = cache.iter().find(|entry| entry.matches(endpoint)) {
+    if let Some(entry) = cache
+        .iter()
+        .find(|entry| entry.matches(unique_id, cert_der, key_pkcs8))
+    {
         return Ok((Arc::clone(&entry.identity), Arc::clone(&entry.pool)));
     }
     if cache.len() >= MAX_CACHED_IDENTITIES {
         cache.remove(0);
     }
     cache.push(CachedIdentity {
-        unique_id: endpoint.unique_id.clone(),
-        cert_der: endpoint.client_certificate_der.clone(),
-        key_pkcs8: endpoint.client_private_key_pkcs8.clone(),
+        unique_id: unique_id.to_owned(),
+        cert_der: cert_der.to_vec(),
+        key_pkcs8: key_pkcs8.to_vec(),
         identity: Arc::clone(&identity),
         pool: Arc::clone(&pool),
     });
@@ -583,6 +605,10 @@ pub fn execute(host: &dyn Host, op: &str, argument: &str) -> String {
                 Err(e) => ok::<Value>(Err(e)),
             }
         }
+        "library_update" => match serde_json::from_str::<UpdateRequest>(argument) {
+            Ok(request) => ok(host.update_game(&request.install_id)),
+            Err(e) => argument_error(format!("game update: {e}")),
+        },
         "workstation.workspaces" => {
             // Validate before touching the network. A parse error may include private values.
             let Some(request) = (argument.len() <= workspaces::MAX_REQUEST_BYTES)

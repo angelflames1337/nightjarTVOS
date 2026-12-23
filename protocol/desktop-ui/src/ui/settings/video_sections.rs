@@ -138,7 +138,7 @@ pub(super) fn draw_video_sections(
             "Screen",
             "Uses this display's native resolution and refresh rate. Lower them in Video if the stream stutters.",
             |ui, _| {
-                let button = button(ui, None, tr("Details"), Tone::Quiet, Size::CHIP);
+                let button = button(ui, None, tr("Details"), Tone::Quiet, Size::COMPACT);
                 jump_video = button.clicked();
                 ui.label(
                     RichText::new(trf(
@@ -243,7 +243,7 @@ pub(super) fn draw_video_sections(
                     Some(Icon::Refresh),
                     tr("Reset"),
                     Tone::Quiet,
-                    Size::CHIP,
+                    Size::COMPACT,
                 );
                 ctx.reset_stream = response.clicked();
                 ctx.links.push((STREAM_RESET_LINK, response.clone()));
@@ -697,16 +697,17 @@ pub(super) fn draw_video_sections(
             "Measure this display's black floor, peak brightness, and full-frame brightness so Rubylight matches virtual display HDR metadata and tone mapping.",
             |ui, _| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&summary)
-                            .font(regular(text::CAPTION))
-                            .color(*ON_SURFACE_VARIANT),
-                    );
+                    // From the row's end: the button stands there, as on every row.
                     let button = quiet_button(ui, "Calibrate");
                     if button.clicked() {
                         ctx.open_hdr_calibration = true;
                     }
                     ctx.links.push(("hdr-calibration-link", button.clone()));
+                    ui.label(
+                        RichText::new(&summary)
+                            .font(regular(text::LABEL))
+                            .color(*ON_SURFACE_VARIANT),
+                    );
                     button
                 })
                 .inner
@@ -723,16 +724,17 @@ pub(super) fn draw_video_sections(
             "Apply a per-display Adobe .cube 3D LUT for SDR or HDR10 streams without altering Nightjar's menus or overlays.",
             |ui, _| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&lut_summary)
-                            .font(regular(text::CAPTION))
-                            .color(*ON_SURFACE_VARIANT),
-                    );
+                    // From the row's end: the button stands there, as on every row.
                     let button = quiet_button(ui, "Configure");
                     if button.clicked() {
                         ctx.open_color_lut = true;
                     }
                     ctx.links.push((COLOR_LUT_LINK, button.clone()));
+                    ui.label(
+                        RichText::new(&lut_summary)
+                            .font(regular(text::LABEL))
+                            .color(*ON_SURFACE_VARIANT),
+                    );
                     button
                 })
                 .inner
@@ -1064,6 +1066,18 @@ pub(super) fn draw_video_sections(
             "Rotate the stream picture 180° for upside-down mounts or grips.",
             |ui, s| toggle(ui, &mut s.flip_screen),
         );
+        // For the whole app: a game or a PC has no choice of its own.
+        if rows.layer.is_none() {
+            setting_row(
+                ui,
+                s,
+                rows,
+                &["external_display"],
+                "Stream on a connected monitor",
+                "Shows the stream full screen on a monitor or TV connected by cable or AirPlay, at its resolution, refresh rate and HDR. This screen becomes the touchpad. Off: iOS mirrors this screen.",
+                |ui, s| toggle(ui, &mut s.external_display),
+            );
+        }
     }
     let windowed = crate::platform_hooks::hooks().windowed_stream(s.window_mode);
     let windowed_vrr_fallback = s.vrr && vrr_capable && windowed;
@@ -1132,11 +1146,11 @@ pub(super) fn draw_video_sections(
         "Frame pacing",
         if cfg!(windows) {
             en(
-                "Balanced, the default, gives each frame its own refresh for more even motion, up to half a screen refresh later (about 8 ms at 60 Hz, 4 ms at 120 Hz). Lowest latency shows frames immediately with V-Sync off, or at the next refresh with V-Sync on. Smoothest queues frames in order for steadier motion with extra delay.",
+                "Balanced, the default, gives each frame its own refresh for more even motion, up to half a screen refresh later (about 8 ms at 60 Hz, 4 ms at 120 Hz). Lowest latency shows frames immediately with V-Sync off, or at the next refresh with V-Sync on. Smoothest video queues frames in order for steadier motion with extra delay.",
             )
         } else {
             en(
-                "Lowest latency shows frames immediately with V-Sync off, or at the next refresh with V-Sync on. Balanced paces to the stream’s frame rate using the newest frame. Smoothest queues frames in order for steadier motion with extra delay.",
+                "Lowest latency shows frames immediately with V-Sync off, or at the next refresh with V-Sync on. Balanced paces to the stream’s frame rate using the newest frame. Smoothest video queues frames in order for steadier motion with extra delay.",
             )
         },
         |ui, s| {

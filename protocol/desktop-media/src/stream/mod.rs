@@ -6,6 +6,7 @@
 //! contributors): positional keys, the Ctrl+Alt+Shift combos, raising every key when focus
 //! is lost, relative capture with absolute fallback.
 
+mod assist;
 mod automatic_mouse;
 mod bitrate;
 pub mod color_probe;
@@ -14,6 +15,7 @@ pub mod direct_motion;
 pub mod doctor;
 pub mod doctor_v2;
 pub mod dvr;
+pub mod finger_taps;
 mod gateway;
 mod hlg;
 pub mod host_abr;
@@ -29,6 +31,8 @@ mod quality;
 mod rate_change;
 pub(crate) mod recovery;
 mod system_keys;
+pub mod tips;
+mod tone_map;
 #[cfg(windows)]
 mod voice_capture;
 pub use rate_change::{own_lowering_at_start, store_keep};
@@ -68,6 +72,12 @@ pub mod macos_vt;
 mod metalfx;
 pub mod session_lock;
 mod shader;
+// The Mac looks once a second; iOS and tvOS tell of a new route themselves.
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
+mod output_watch;
+#[cfg(target_os = "linux")]
+mod pactl;
+pub mod spatial_sound;
 mod upscale;
 pub fn metalfx_supported() -> bool {
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
@@ -151,6 +161,8 @@ pub(crate) mod stage_times;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod wl_scanout;
 // amdgpu's sysfs files are Linux's; the parsing is tested everywhere.
+#[cfg(target_vendor = "apple")]
+mod coreaudio;
 #[cfg(windows)]
 mod d3d11;
 #[cfg(windows)]
@@ -159,6 +171,8 @@ pub(crate) mod direct_planes;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod gpu_clocks;
 pub mod gpu_planes;
+#[cfg(any(windows, target_vendor = "apple", test))]
+mod pull_queue;
 pub mod pyrowave_sdk;
 #[cfg(windows)]
 mod wasapi;
@@ -185,6 +199,8 @@ mod microphone_watch;
 mod notices;
 mod power_watch;
 mod render;
+pub use render::LensSupport;
+pub use render::display_of_monitor;
 mod stats;
 use microphone_watch::{MICROPHONE_BUSY_EVERY, MicrophoneBusyWatch};
 
@@ -200,7 +216,7 @@ use nightjar_core::control::{ClientMessage, ControlEvent};
 use nightjar_core::http::foundation::AbrRequest;
 use nightjar_core::http::{
     App, AppRole, Availability, Error as HttpError, Feature, HardwareMetrics, HostApiError,
-    HostClient, LaunchRequest,
+    HostClient, LaunchRequest, NativeCapabilities,
 };
 #[cfg(test)]
 use nightjar_core::http::{ClientIdentity, ServerInfo};
@@ -216,7 +232,7 @@ use nightjar_policy::stats::{LossWindow, Stats};
 use rubylight_protocol::capture_latency::{CaptureClockTracker, CaptureLatencyTracker};
 use rubylight_protocol::control::{
     CLOCK_SYNC_MESSAGE_TYPE, HOST_TIMING_MESSAGE_TYPE, HostTimingRequest, LINK_NOTICE_MESSAGE_TYPE,
-    LinkNotice, LinkNoticeRequest, LinkState, RECONFIGURE_MESSAGE_TYPE, Reconfigure,
+    LinkNotice, LinkNoticeRequest, LinkState, RECONFIGURE_MESSAGE_TYPE, Reconfigure, SlowerGames,
 };
 use rubylight_protocol::pipeline_rates::{
     PIPELINE_RATES_MESSAGE_TYPE, PipelineRatesReport, PipelineRatesRequest, UNKNOWN,
@@ -238,14 +254,14 @@ pub use connect::env_flag;
 use connect::*;
 pub use connect::{
     Attempts, CONNECT_TIMEOUT, ConnectFailed, Connecting, LEAVE_WAIT, connect_timeout_text,
-    end_all_before, host_ended_stream, offers_714, termination_text,
+    end_all_before, host_ended_stream, jumbo_untested_text, offers_714, termination_text,
 };
 pub use frame_warp::frame_warp_notice;
 use negotiate::*;
 pub use negotiate::{
-    base_probe_formats, claimed_color_notice, codec_name, color_probe_formats, plain_formats,
-    probes_color, pyrowave_bitrate_warning, pyrowave_minimum_notice, pyrowave_notice,
-    pyrowave_notices_if_stream, stream_mode,
+    base_probe_formats, claimed_color_notice, codec_name, color_probe_formats, hdr_lost_notice,
+    plain_formats, probes_color, pyrowave_bitrate_warning, pyrowave_minimum_notice,
+    pyrowave_notice, pyrowave_notices_if_stream, stream_mode,
 };
 use pipeline::{Notice, Shared, lock};
 use present::{Pacer, PacingMode, VideoTexture, viewport};
@@ -284,7 +300,7 @@ const MSG_SHORTCUT_NEEDS_SYSTEM_KEYS: &str =
     en("Enable Send system keys to use shortcuts with the Windows key.");
 const MSG_MIC_NOT_ACCEPTED: &str = en("{} did not accept the microphone");
 const MSG_AUTO_QUALITY_NO_MODE: &str =
-    en("Automatic quality stopped: the stream reported no size or frame rate.");
+    en("Adaptive quality stopped: the stream reported no size or frame rate.");
 const MSG_PREVIOUS_STILL_ENDING: &str =
     en("The previous stream is still ending. Please wait a moment and try again.");
 const MSG_PREVIOUS_NEVER_ENDS: &str = en(
@@ -321,6 +337,8 @@ pub struct Streaming {
     pub session: Session,
     pub shared: Arc<Shared>,
     pub mobile: mobile_runtime::MobileRuntime,
+    /// iPhone and iPad: the connected monitor the picture is on.
+    monitor: render::MonitorOutput,
     pub facts: Facts,
     pub pacer: Pacer,
     pub texture: VideoTexture,
@@ -330,11 +348,23 @@ pub struct Streaming {
     /// Why MetalFX does not draw the current picture (`metalfx::blocker`), for the overlay.
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     metalfx_blocked: Option<&'static str>,
-    /// Apple `CADisplayLink` latch reader for phase lock (#116) on macOS 14+ and iOS 16+.
+    /// Apple `CADisplayLink` latch reader for phase lock (#116) and `one_waiting`, on macOS 14+ and
+    /// iOS 16+.
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     macos_display_link: Option<macos_metal_present::native::DisplayLinkLatch>,
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     macos_display_link_probed: bool,
+    /// Keeps at most one picture waiting in front of the display (`present_one_waiting`).
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    one_waiting: macos_metal_present::OneWaiting,
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    one_waiting_logged_us: u64,
+    /// Whether these presents work on this display, and what the log said about them.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    one_waiting_said: macos_metal_present::Said,
+    /// Whether a Mac's display follows a Real VRR stream (`present_to_follow`).
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    follows: macos_metal_present::Follows,
     /// `NSProcessInfo` latency-critical activity token inhibiting App Nap and timer coalescing
     /// while streaming (nightjar#274).
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
@@ -365,6 +395,8 @@ pub struct Streaming {
     /// True once at least one phase-lock report was sent in the current fixed-refresh stretch,
     /// so switching back to active VRR or turning V-Sync off sends [`Report::RELEASE`] once.
     phase_reported: bool,
+    /// What the PC was told this display needs of a game slower than the stream.
+    slower_games: SlowerGames,
     /// Whether racing the display's beam can work here, once the beam race is on and a picture is
     /// shown; on a VRR stream that tears, whether the display refreshes on present (`sync_vrr`).
     race_probe: Option<race_probe::RaceProbe>,
@@ -406,10 +438,11 @@ pub struct Streaming {
     held_logged: u32,
     /// Whether the swap chain's statistics, which Windows' held turns count from, can be read.
     held_stats: phase::StatsWatch,
-    /// Whether the last present that tried it could go without waiting: not on Linux, nor on a
-    /// renderer without a DXGI swap chain.
+    /// Whether the last present that tried it could go without waiting: not on a renderer without a
+    /// DXGI swap chain, a Linux display without sync control, or macOS 13, without a display link.
     no_wait_present: bool,
     /// Presents that wait here, reading this thread's input (`present::ReadingWait`).
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     reading_wait: present::ReadingWait,
     /// The picture skipped last, drawn after all if no newer one comes, and how long a refused
     /// present tries again (from `NIGHTJAR_PRESENT_HOLD_US` for measurement runs).
@@ -571,6 +604,8 @@ pub struct Streaming {
     guide_waiting: bool,
     /// The PC's night mode and headphone surround switches in the stream controls.
     pub host_audio: menu_extras::HostAudio,
+    /// The output this device plays on now, for Spatial sound.
+    spatial_sound: spatial_sound::Live,
     /// Join requests and guests of this device's game, on a PC that offers them.
     pub guests: guests::Guests,
     /// Suspend game and Resume game, on a PC that announced Quick Suspend (0x554B).
@@ -593,6 +628,8 @@ pub struct Streaming {
     /// The stream doctor: its report in the stream menu and after the stream, and the bitrate trial.
     doctor: doctor::Doctor,
     doctor_v2: doctor_v2::DoctorV2,
+    /// What this stream leaves for the stream tips.
+    tips: tips::Tips,
     /// Rate changes over 0x553C, on a stream that takes them.
     pub rate_change: Option<rate_change::RateChange>,
     /// Instant replay over 0x554A, on a stream that offers it.
@@ -650,6 +687,8 @@ pub struct Streaming {
     shortcut_held: Option<(crate::shortcuts_runtime::Held, Instant)>,
     mouse_down: HashSet<u8>,
     touch: touch::Touch,
+    /// The system keeps three- and four-finger touches for itself (`finger_taps`), as last looked.
+    taps_kept: bool,
     touchpad: touchpad::Touchpad,
     captured: bool,
     /// Whether the window was full screen at the last pass (`follow_fullscreen`).
@@ -728,6 +767,8 @@ pub struct Streaming {
     frame_warp: Option<frame_warp::Presenter>,
     /// Client-side 3D LUT color calibration state, GPU texture, and session A/B toggle.
     lut: lut::StreamLut,
+    /// The magnifier's lens over the picture, while the player has it open.
+    lens: render::Lens,
 }
 
 impl Streaming {
@@ -780,8 +821,10 @@ impl Streaming {
                 };
             }
             if allow_packed_mode_change {
-                self.texture
-                    .set_direct_packed(self.settings.upscaling == config::Upscaling::Bilinear);
+                self.texture.set_direct_packed(
+                    self.settings.upscaling == config::Upscaling::Bilinear
+                        && !self.lens_reads_texture(),
+                );
             }
             return;
         }
@@ -810,7 +853,8 @@ impl Streaming {
         if allow_packed_mode_change {
             self.texture.set_direct_packed(
                 self.settings.upscaling == config::Upscaling::Bilinear
-                    && !lut::gates_direct_paths(outcome.active),
+                    && !lut::gates_direct_paths(outcome.active)
+                    && !self.lens_reads_texture(),
             );
         }
     }
@@ -1062,6 +1106,12 @@ impl Streaming {
     /// Whether the optional floating Control Center button is enabled for this stream.
     pub fn floating_button_enabled(&self) -> bool {
         self.settings.floating_stream_button
+    }
+
+    /// Whether the floating button stands in for the tap that opens the Control Center, which the
+    /// system keeps from Nightjar. With neither tap set to it, the player wants no such way.
+    pub fn floating_button_stands_in(&self) -> bool {
+        self.taps_kept && finger_taps::actions(&self.settings).opens_control_center()
     }
 
     /// Whether the stream is currently in Absolute (desktop pointer) mouse mode.
@@ -1342,6 +1392,21 @@ impl Streaming {
         {
             self.macos_display_link = None;
             self.macos_display_link_probed = false;
+            self.one_waiting.new_display();
+            self.one_waiting_said.restart();
+        }
+        // A stream that moved to or from an Adaptive-Sync display begins or ends Real VRR.
+        #[cfg(target_os = "macos")]
+        {
+            let follows = self.ask_display_to_follow(renderer);
+            self.plan.vrr = self.vrr.update_for_display_vrr(
+                &self.settings,
+                follows,
+                self.plan.packed_modes != 0,
+                &mut self.pacer.mode,
+                env_flag("NIGHTJAR_VRR_CHECK") != Some(false),
+            );
+            self.race_probe = None;
         }
         #[cfg(windows)]
         {
@@ -1362,7 +1427,8 @@ impl Streaming {
         // display cannot be identified, clear eligibility so it never inherits another monitor's LUT.
         // SAFETY: `renderer` is live on the presenting thread.
         let win = unsafe { SDL_GetRenderWindow(renderer) };
-        let resolved_display = if !win.is_null() {
+        // A connected monitor of an iPhone or iPad is not SDL's window: no LUT is known for it.
+        let resolved_display = if !win.is_null() && !self.on_monitor() {
             // SAFETY: SDL display name is copied immediately before any other SDL call.
             let name = unsafe {
                 let raw = SDL_GetDisplayName(SDL_GetDisplayForWindow(win));
@@ -1397,7 +1463,8 @@ impl Streaming {
                 crate::sdl::display_caps(renderer),
                 self.settings.hdr,
                 self.reported_on_planes,
-                self.plan.hdr_calibration,
+                // The calibration is the device's own screen's.
+                self.plan.hdr_calibration.filter(|_| !self.on_monitor()),
             );
             let _ = self.session.send(ClientMessage::DisplayCaps(caps));
         }
@@ -1468,41 +1535,8 @@ impl Streaming {
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             let _ = log_phase;
-            if !self.macos_display_link_probed {
-                self.macos_display_link_probed = true;
-                // SAFETY: live renderer on the presenting (main) thread.
-                let native_window = unsafe {
-                    let window = SDL_GetRenderWindow(renderer);
-                    if window.is_null() {
-                        std::ptr::null_mut()
-                    } else {
-                        #[cfg(any(target_os = "ios", target_os = "tvos"))]
-                        let prop = SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER;
-                        #[cfg(target_os = "macos")]
-                        let prop = SDL_PROP_WINDOW_COCOA_WINDOW_POINTER;
-                        SDL_GetPointerProperty(
-                            SDL_GetWindowProperties(window),
-                            prop,
-                            std::ptr::null_mut(),
-                        )
-                    }
-                };
-                // SAFETY: `native_window` is null or SDL's live `NSWindow`/`UIWindow` on the main thread.
-                self.macos_display_link =
-                    unsafe { macos_metal_present::native::DisplayLinkLatch::new(native_window) };
-            }
             let _ = now_us;
-            let sample_now_us = session::now_us();
-            if let Some((latch, now_media)) = self
-                .macos_display_link
-                .as_ref()
-                .and_then(|link| link.latest())
-                && let Some(timing) = macos_metal_present::PromotionPacer::phase_timing(
-                    latch,
-                    now_media,
-                    sample_now_us,
-                )
-            {
+            if let Some(timing) = self.display_link_refresh(renderer) {
                 return Some(timing);
             }
             phase::timing(renderer, refresh_hz, report_held, &mut self.held_anchor)

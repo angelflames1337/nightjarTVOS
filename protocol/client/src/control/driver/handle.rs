@@ -162,6 +162,8 @@ pub(super) struct Shared {
     pub(super) rtt: Mutex<Option<(Duration, Duration)>>,
     /// The connection ended with the host's disconnect ([`ControlHandle::said_goodbye`]).
     pub(super) goodbye: AtomicBool,
+    /// The host gave this device up in a silence ([`ControlHandle::gave_up`]).
+    pub(super) gave_up: AtomicBool,
     /// Both sides have roaming on.
     pub(super) roaming: bool,
     /// PROBE flags of a [`ControlHandle::network_changed`] the control thread has not taken.
@@ -190,7 +192,7 @@ pub(super) struct InputAccess<'a> {
 
 impl Drop for InputAccess<'_> {
     fn drop(&mut self) {
-        let pending = !self.queue.is_empty();
+        let pending = self.queue.has_work();
         if self.pending.load(Ordering::Relaxed) != pending {
             self.pending.store(pending, Ordering::Release);
         }
@@ -198,7 +200,7 @@ impl Drop for InputAccess<'_> {
 }
 
 impl Shared {
-    fn edit_input(&self) -> InputAccess<'_> {
+    pub(super) fn edit_input(&self) -> InputAccess<'_> {
         InputAccess {
             queue: lock(&self.input),
             pending: &self.input_pending,
@@ -288,6 +290,13 @@ impl ControlHandle {
         self.shared.goodbye.load(Ordering::SeqCst)
     }
 
+    /// Whether the host said, just back from a long silence, that the stream failed. That is
+    /// reported as a lost connection; the host knows whether it ended for another reason
+    /// ([`nightjar_policy::launch::code_after_silence`]).
+    pub fn gave_up(&self) -> bool {
+        self.shared.gave_up.load(Ordering::SeqCst)
+    }
+
     /// Whether input is held back because the host has been silent through a grace period.
     pub fn contact_lost(&self) -> bool {
         self.shared.contact_lost.load(Ordering::Relaxed)
@@ -344,13 +353,8 @@ impl ControlHandle {
         self.move_to_socket(socket)
     }
 
-    /// Binds the socket [`ControlHandle::move_to`] moves to, so a caller moving other sockets
-    /// too can bind them all before anything moves.
-    pub fn bind_move(&self, local: IpAddr) -> io::Result<UdpSocket> {
-        self.bind_move_addr(SocketAddr::new(local, 0))
-    }
-
-    /// Binds the socket [`ControlHandle::move_to_addr`] moves to while preserving IPv6 `scope_id`.
+    /// Binds the socket [`ControlHandle::move_to_addr`] moves to, so a caller moving other sockets
+    /// too can bind them all before anything moves. Preserves IPv6 `scope_id`.
     pub fn bind_move_addr(&self, local: SocketAddr) -> io::Result<UdpSocket> {
         if !self.shared.roaming {
             return Err(io::Error::new(
@@ -373,7 +377,7 @@ impl ControlHandle {
         Ok(socket)
     }
 
-    /// Moves the control socket to `socket`, from [`ControlHandle::bind_move`].
+    /// Moves the control socket to `socket`, from [`ControlHandle::bind_move_addr`].
     pub fn move_to_socket(&self, socket: UdpSocket) -> io::Result<()> {
         let address = socket.local_addr()?;
         if self.local_addr().is_ipv4() != address.is_ipv4() {
@@ -431,6 +435,7 @@ mod tests {
                 contact_lost: Arc::new(AtomicBool::new(false)),
                 rtt: Mutex::new(None),
                 goodbye: AtomicBool::new(false),
+                gave_up: AtomicBool::new(false),
                 roaming: true,
                 roam_request: Mutex::new(None),
                 roam_held: AtomicBool::new(false),

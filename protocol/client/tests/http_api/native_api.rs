@@ -27,11 +27,13 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../native-api/tests/fixtures");
-const NAMES: [&str; 39] = [
+const NAMES: [&str; 41] = [
     "capabilities",
     "library",
+    "library_update",
     "session",
     "session_launcher",
+    "session_launch_step",
     "radeon",
     "settings_write",
     "error",
@@ -93,12 +95,14 @@ fn the_hosts_fixtures_parse_and_write_back() {
     let library: Library = round_trip("library");
     assert_eq!(library.games.len(), 2);
     assert!(library.games[1].running && library.games[1].game_id.is_none());
+    let _: nightjar_core::http::native_api::library::UpdateReply = round_trip("library_update");
     let session: Session = round_trip("session");
     assert_eq!(
         (session.state, session.owner),
         (State::Suspended, Owner::You)
     );
     assert_eq!(session.actions.len(), 4);
+    let _: Session = round_trip("session_launch_step");
     let radeon: Radeon = round_trip("radeon");
     assert!(radeon.host_control && radeon.writable_now);
     let write: SettingsWrite = round_trip("settings_write");
@@ -194,6 +198,52 @@ fn error_body(code: ErrorCode, message: &str) -> String {
         error: ApiError::new(code, message),
     })
     .unwrap()
+}
+
+/// A library of 3,000 games is sent once while it stays the same.
+#[test]
+fn an_unchanged_library_is_not_sent_again() {
+    let games: Vec<_> = (0..3000)
+        .map(|at| {
+            json!({"install_id": format!("game-{at}"), "app_id": at + 1, "title": format!("Game {at}"),
+                   "running": false, "artwork": {"version": ""}})
+        })
+        .collect();
+    let body = json!({"revision": "r1", "games": games}).to_string();
+    let answers = std::sync::atomic::AtomicUsize::new(0);
+    let host = serve_tls(
+        host_identity(),
+        ServerOptions {
+            mandatory_client_cert: false,
+            read_body: true,
+            ignore_write_errors: false,
+        },
+        move |_, _, _| {
+            let held = answers.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
+            Reply {
+                status: if held { 304 } else { 200 },
+                content_type: "application/json; charset=utf-8",
+                cache_control: Some("no-store\r\nETag: \"one\""),
+                body: if held {
+                    Vec::new()
+                } else {
+                    body.clone().into_bytes()
+                },
+            }
+        },
+    );
+    let client = paired_client(&host);
+    let first = client.library().unwrap();
+    assert_eq!(first.library.games.len(), 3000);
+    assert_eq!(client.library().unwrap(), first);
+    // Another list than the one that is held is asked for in full.
+    client.library_with_unadded(true).unwrap();
+    let seen = host.seen.lock().unwrap();
+    let asked: Vec<bool> = seen
+        .iter()
+        .map(|request| request.head.contains("If-None-Match: \"one\"\r\n"))
+        .collect();
+    assert_eq!(asked, [false, true, false]);
 }
 
 #[test]
@@ -307,6 +357,28 @@ fn every_call_reaches_its_path_with_the_certificate_and_the_content_type() {
     );
     // The shared native-api request type accepts exactly what the client sent.
     assert!(serde_json::from_slice::<SettingsWrite>(&seen[7].body).is_ok());
+}
+
+#[test]
+fn update_now_posts_the_games_install_id() {
+    let host = serve(|method, path, body| match (method, path) {
+        ("POST", "/api/native/v1/library/update") => {
+            let request: nightjar_core::http::native_api::library::UpdateRequest =
+                serde_json::from_slice(body).unwrap();
+            if request.install_id == "a" {
+                (200, fixture("library_update"))
+            } else {
+                (409, error_body(ErrorCode::HostInUse, "Hades is running."))
+            }
+        }
+        other => (404, error_body(ErrorCode::NotFound, &format!("{other:?}"))),
+    });
+    let client = paired_client(&host);
+    assert!(client.update_game("a").unwrap().asked);
+    assert!(matches!(
+        client.update_game("b"),
+        Err(Error::Api { error, .. }) if error.code == ErrorCode::HostInUse
+    ));
 }
 
 #[test]

@@ -4,6 +4,7 @@ package com.limelight.workstation;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -13,9 +14,12 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.widget.FrameLayout;
+import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+
+import com.limelight.R;
 
 /**
  * Hosts the {@link SurfaceView} that receives MediaCodec output for one Work display or
@@ -34,6 +38,7 @@ public final class WorkSurfaceHost extends FrameLayout {
 
     private final SurfaceView surfaceView;
     private final View blankCover;
+    private final TextView blankMessage;
     @Nullable private WorkInputRouter inputRouter;
     @Nullable private Listener listener;
     @Nullable private Runnable userInteractionListener;
@@ -93,6 +98,30 @@ public final class WorkSurfaceHost extends FrameLayout {
         blankCover.setVisibility(VISIBLE);
         addView(blankCover, new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        blankMessage = WorkStyle.note(context);
+        blankMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        blankMessage.setVisibility(GONE);
+        LayoutParams middle = new LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        int clear = context.getResources().getDimensionPixelSize(R.dimen.nj_space_xl);
+        middle.setMargins(clear, clear, clear, clear);
+        addView(blankMessage, middle);
+    }
+
+    /** Says why there is no picture, for as long as the cover is there. */
+    public void setBlankMessage(@Nullable CharSequence message) {
+        if (TextUtils.equals(blankMessage.getText(), message == null ? "" : message)) return;
+        blankMessage.setText(message);
+        updateBlankMessage();
+    }
+
+    private void updateBlankMessage() {
+        blankMessage.setVisibility(blanked && blankMessage.length() > 0 ? VISIBLE : GONE);
+    }
+
+    public TextView blankMessage() {
+        return blankMessage;
     }
 
     public SurfaceView surfaceView() {
@@ -149,10 +178,6 @@ public final class WorkSurfaceHost extends FrameLayout {
         return surfaceAvailable ? currentSurface : null;
     }
 
-    public boolean isSurfaceAvailable() {
-        return surfaceAvailable && currentSurface != null;
-    }
-
     /**
      * Shows or removes the opaque black cover over the surface. The screen stays on while a
      * picture shows, as in a stream: screen timeout would pause the session under its viewer.
@@ -160,6 +185,7 @@ public final class WorkSurfaceHost extends FrameLayout {
     public void setBlanked(boolean blanked) {
         this.blanked = blanked;
         blankCover.setVisibility(blanked ? VISIBLE : GONE);
+        updateBlankMessage();
         setKeepScreenOn(!blanked);
     }
 

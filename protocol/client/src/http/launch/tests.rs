@@ -240,6 +240,49 @@ fn launch_curtain_is_asked_only_of_a_host_that_offers_it_for_a_picture() {
 }
 
 #[test]
+fn headphone_surround_is_chosen_only_on_a_host_that_offers_it() {
+    let native: super::super::NativeCapabilities = serde_json::from_str(
+        r#"{"api_version":1,"host":{"name":"RL","version":"8.0.2","unique_id":"rl"},"features":["audio.headphone_surround"],"permissions":{"list":true,"view":true,"launch":true,"host_control":false}}"#,
+    )
+    .unwrap();
+    let xml =
+        include_str!("../../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let host = ServerInfo::parse(xml, 47989).unwrap().capabilities;
+    let offered = host.with_native(&native);
+    for (on, value) in [(true, "on"), (false, "off")] {
+        let asked = LaunchRequest {
+            headphone_surround: Some(on),
+            ..request()
+        };
+        let query = asked.query(&offered, false);
+        let parameter = format!("&audioHeadphoneSurround={value}");
+        assert_eq!(query.matches(&parameter).count(), 1);
+        assert_eq!(
+            query.replace(&parameter, ""),
+            request().query(&offered, false)
+        );
+        // Not asked of the same PC before it said what it offers.
+        assert_eq!(asked.query(&host, false), request().query(&host, false));
+        // Remote Input and Remote Monitor leave the PC's sound alone.
+        for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
+            let launch = LaunchRequest {
+                role,
+                ..asked.clone()
+            };
+            assert!(!launch.query(&offered, false).contains("HeadphoneSurround"));
+        }
+        for caps in [rubylight(), HostCapabilities::UNKNOWN] {
+            assert_eq!(asked.query(&caps, false), request().query(&caps, false));
+        }
+    }
+    assert!(
+        !request()
+            .query(&offered, false)
+            .contains("HeadphoneSurround")
+    );
+}
+
+#[test]
 fn motion_cover_is_asked_only_by_a_picture_stream_of_a_host_that_offers_it() {
     let xml = RUBYLIGHT.replace(
         "</root>",
@@ -300,6 +343,83 @@ fn party_audio_is_asked_when_serverinfo_advertises_version_even_without_native_c
         assert_eq!(asked.query(&caps, false), request().query(&caps, false));
     }
     assert!(!request().query(&offered, false).contains("rlPartyAudio"));
+}
+
+#[test]
+fn a_foldables_other_screen_is_named_only_to_a_host_that_offers_it() {
+    let offering = |version: &str| {
+        let field = format!("<ScreenChangeVersion>{version}</ScreenChangeVersion></root>");
+        let xml = RUBYLIGHT.replace("</root>", &field);
+        ServerInfo::parse(&xml, 47989).unwrap().capabilities
+    };
+    let offered = offering("1");
+    let plain = LaunchRequest {
+        width: 1972,
+        height: 1248,
+        virtual_display: false,
+        virtual_display_scale: 100,
+        host_display: HostDisplay::HostDefault,
+        ..request()
+    };
+    let asked = LaunchRequest {
+        other_screen: Some((2448, 1848)),
+        ..plain.clone()
+    };
+    assert_eq!(
+        asked.query(&offered, false),
+        plain.query(&offered, false).replace(
+            "&corever=1",
+            "&rlScreenChange=1&rlOtherScreen=2448x1848&corever=1"
+        )
+    );
+    // Started on the inner screen, the cover is the other one.
+    let inside = LaunchRequest {
+        width: 2448,
+        height: 1848,
+        other_screen: Some((1972, 1248)),
+        ..plain.clone()
+    };
+    assert!(
+        inside
+            .query(&offered, false)
+            .contains("&rlScreenChange=1&rlOtherScreen=1972x1248&")
+    );
+
+    // Byte for byte today's query: a host without the offer, one with a version this client does
+    // not speak, any other host, and an offer without a second screen.
+    let hosts = [
+        rubylight(),
+        offering("0"),
+        offering("2"),
+        offering("yes"),
+        HostCapabilities::UNKNOWN,
+    ];
+    for caps in &hosts {
+        assert_eq!(asked.query(caps, false), plain.query(caps, false));
+    }
+    assert!(!plain.query(&offered, false).contains("rlScreenChange"));
+    assert!(!plain.query(&offered, false).contains("rlOtherScreen"));
+
+    // And with the offer, whatever keeps the PC's display from having the stream's size, and
+    // sizes that are no pair.
+    let same = |change: &dyn Fn(&mut LaunchRequest)| {
+        let (mut with, mut without) = (asked.clone(), plain.clone());
+        change(&mut with);
+        change(&mut without);
+        without.other_screen = None;
+        assert_eq!(with.query(&offered, false), without.query(&offered, false));
+    };
+    same(&|r| r.role = AppRole::InputOnly);
+    same(&|r| r.role = AppRole::RemoteMonitor);
+    same(&|r| {
+        r.virtual_display = true;
+        r.virtual_display_scale = 150;
+    });
+    same(&|r| (r.width, r.height) = (1248, 1972));
+    same(&|r| (r.width, r.height) = (2448, 1848));
+    same(&|r| (r.width, r.height) = (70_000, 1248));
+    same(&|r| r.other_screen = Some((2447, 1848)));
+    same(&|r| r.other_screen = Some((0, 0)));
 }
 
 #[test]
@@ -440,6 +560,26 @@ fn rate_changes_are_asked_for_at_launch_only_when_wanted() {
                 .replace("&corever=1", "&rlRateChange=1&corever=1")
         );
     }
+}
+
+#[test]
+fn numbered_input_is_asked_only_of_a_host_that_takes_it() {
+    let host = |version: &str| {
+        let field = format!("<InputRepeatVersion>{version}</InputRepeatVersion></root>");
+        let xml = RUBYLIGHT.replace("</root>", &field);
+        ServerInfo::parse(&xml, 47989).unwrap().capabilities
+    };
+    for older in [HostCapabilities::UNKNOWN, rubylight(), host("0")] {
+        assert!(!request().query(&older, false).contains("rlInputRepeat"));
+    }
+    let asked = |role| {
+        let launch = LaunchRequest { role, ..request() };
+        launch
+            .query(&host("1"), false)
+            .contains("&rlInputRepeat=1&")
+    };
+    assert!(asked(AppRole::Stream) && asked(AppRole::InputOnly));
+    assert!(!asked(AppRole::RemoteMonitor), "a picture has no input");
 }
 
 #[test]

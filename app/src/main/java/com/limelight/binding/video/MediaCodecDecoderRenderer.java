@@ -52,6 +52,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     MediaCodecInfo avcDecoder, hevcDecoder, av1Decoder, hevcDecoder10, av1Decoder10, dolbyVisionDecoder, dolbyVisionAv1Decoder;
     volatile int announcedHdrFormat;
+    /** This stream's ANNOUNCE asked for HDR10+ with packed 4:4:4. */
+    volatile boolean packedHdr10Plus;
     // The announced Dolby Vision 8.1 stream was asked for full range.
     volatile boolean dolbyVisionFullRange;
     volatile boolean dolbyVisionFailed, dolbyVisionActive, reconfigureRequested, packedTenBitOffered, fullRangeFallbackAttempted, fullRangeVulkanPending, fullRangeVulkanActive, rebuildForVulkan, stopping;
@@ -68,7 +70,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     /** PyroWave follows the PC's frame times above the refresh rate Android reports (FramePacingPolicy.pyroWaveMode). */
     private volatile boolean pyroWaveOffRefresh;
     Thread rendererThread;
-    boolean adaptivePlayback, refFrameInvalidationHevc, refFrameInvalidationHevc10, refFrameInvalidationAv110, refFrameInvalidationActive, coveringRefused, wantVulkan, vulkanHdr10Plus, vulkanHandedBack, restartRecreates, refreshSlotsEnabled, directHdr10Plus, directHdr10PlusProfileSupported, directHdr10PlusParamRefused, hdr10PlusProfileRefused;
+    boolean adaptivePlayback, refFrameInvalidationHevc, refFrameInvalidationHevc10, refFrameInvalidationAv110, refFrameInvalidationActive, coveringRefused, wantVulkan, vulkanHdr10Plus, vulkanHandedBack, restartRecreates, refreshSlotsEnabled, sourceBeatEnabled, directHdr10Plus, directHdr10PlusProfileSupported, directHdr10PlusParamRefused, hdr10PlusProfileRefused;
     volatile boolean outputHasArrSupport, directHdr10PlusParamApplied, directHdr10PlusOutputConfirmed;
     int videoFormat, consecutiveCrashCount, codecRecoveryThreadQuiescedFlags, pyroWaveUnavailableReason, requiredInputBufferSize, heldIndex, lastFrameNumber, hdrStaticInfoOutputs, numSpsIn, numPpsIn, numVpsIn;
     volatile int initialWidth, initialHeight, renderWidth, renderHeight, codecRecoveryAttempts, hangResetGeneration;
@@ -109,7 +111,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     volatile InputSpacer inputSpacer;
     volatile KeyframeSafetyNet.Counts repairCounts;
     final PyroWaveDecoderRenderer pyroWaveRenderer = new PyroWaveDecoderRenderer();
-    final com.limelight.utils.LateFrames lateFrames = new com.limelight.utils.LateFrames();
+    final com.limelight.utils.LateFrames lateFrames =
+            new com.limelight.utils.LateFrames(new com.limelight.utils.ChannelScan());
     final FrameLatencyStats frameLatencyStats;
     // Guarded by reconfigure.vulkanRateLock. A rate can arrive before start or during cleanup.
     private boolean mediaClockConfigured;
@@ -133,6 +136,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     volatile int outputBufferQueueLimit = 1;
     volatile int configuredOutputBufferQueueLimit = 1;
     final RefreshSlots refreshSlots = new RefreshSlots();
+    final SourceBeat sourceBeat = new SourceBeat();
     final NanoPacer nanoPacer = new NanoPacer();
     final NanoPacer.LatestOutput nanoLatest = new NanoPacer.LatestOutput();
     final PyroWaveDisplayClock pyroWaveDisplayClock = new PyroWaveDisplayClock();
@@ -160,6 +164,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     final CodecRecoverySteps.Codec recoveryCodec = recovery.createRecoveryCodec();
     final ScheduledRelease scheduledRelease = new ScheduledRelease(presentScheduler, inFlight, vsyncPacer.createReleasePort());
     final MediaCodecColorLut colorLut = new MediaCodecColorLut(this);
+    final StreamMagnifier magnifier = new StreamMagnifier(this);
 
     public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs,
                                      CrashListener crashListener, int consecutiveCrashCount,
@@ -184,6 +189,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public interface StreamSizeListener {
         void onStreamSizeChanged(int width, int height);
         default void onDecodedSize(int decodedWidth, int decodedHeight, int shownWidth, int shownHeight) {}
+    }
+
+    /** A size whose pictures are really on the screen, told on the codec's callback thread. */
+    public interface ShownFrameListener {
+        void onFrameShown(int width, int height);
     }
 
     public interface PackedFailureListener {
@@ -234,12 +244,15 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public float getDecodeTimeMs() { return telemetry.getDecodeTimeMs(); }
     public com.limelight.utils.StreamHealth.Sample healthSample(long nowMs, int fps, float jitterMs) { return telemetry.healthSample(nowMs, fps, jitterMs); }
     public void skipHealthSample() { telemetry.skipHealthSample(); }
+    /** How late the latest frame of the last sample came, in milliseconds. */
+    public long worstLateMs() { return lateFrames.worstMs(); }
     public LatencyProbe getLatencyProbe() { return frameLatencyStats.latencyProbe; }
     public int getThermalLevel() { return thermalLevel; }
     /** True once after heat began to slow this device down. */
     public boolean takeHeatNotice() { return telemetry.powerMonitor != null && telemetry.powerMonitor.takeHeatNotice(); }
     public void setHeatEffects(boolean holdsBitrate, boolean easesLoad) { heatHoldsBitrate = holdsBitrate; heatEasesLoad = easesLoad; }
     public void onOutputDisplayChanged(Display display) { colorLut.onOutputDisplayChanged(display); }
+    public StreamMagnifier getMagnifier() { return magnifier; }
     public boolean canToggleColorLut() { return colorLut.canToggleInStream(); }
     public boolean isColorLutSessionEnabled() { return colorLut.isSessionEnabled(); }
     public boolean toggleColorLutSession() { return colorLut.toggleSessionEnabled(); }
@@ -257,6 +270,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     MediaCodecInfo decoderFor(int format) { return codecSelector.decoderFor(format); }
     public void setStreamSizeListener(StreamSizeListener listener) { reconfigure.streamSizeListener = listener; }
     public void setPackedFailureListener(PackedFailureListener listener) { reconfigure.packedFailureListener = listener; }
+    /**
+     * From now on tells {@code listener} each size once the first frame of it was shown, starting with
+     * the one shown now; null stops. Silent where the codec does not draw to the screen itself.
+     */
+    public void watchShownFrames(ShownFrameListener listener) { reconfigure.watchShownFrames(listener); }
     public int[] getStreamSize() { return reconfigure.getStreamSize(); }
     public int[] getReconfigureLimits() { return reconfigure.getReconfigureLimits(); }
     public boolean reconfigureLimitsPending() { return reconfigure.reconfigureLimitsPending(); }
@@ -381,13 +399,18 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     @Override public int videoFormatsForHdrFormat(int hdrFormat, int videoFormats) { return codecSelector.videoFormatsForHdrFormat(hdrFormat, videoFormats); }
     // pickHdrFormat chose 8.1 with full range on only where the PC and the decoder take it.
     @Override public int hdrFormatRequest(int hdrFormat) {
-        return prefs.fullRange && hdrFormat == HdrFormatPolicy.DV_81 ?
-                hdrFormat | HdrFormatPolicy.DV_81_FULL_RANGE : hdrFormat;
+        int packed = vulkanHelper.wantsPackedHdr10Plus() ? HdrFormatPolicy.PACKED_HDR10_PLUS : 0;
+        return packed | (prefs.fullRange && hdrFormat == HdrFormatPolicy.DV_81 ?
+                hdrFormat | HdrFormatPolicy.DV_81_FULL_RANGE : hdrFormat);
     }
     @Override public void setAnnouncedHdrFormat(int format) { codecSelector.setAnnouncedHdrFormat(format); }
     public int getAnnouncedHdrFormat() { return announcedHdrFormat; }
     public int getStreamTransfer() { return HdrFormatPolicy.transfer(announcedHdrFormat); }
     private MediaCodecInfo dolbyVisionDecoderForStream() { return codecSelector.dolbyVisionDecoderForStream(); }
+    /** The decoder in use, or null before the first and with PyroWave. */
+    public String getActiveDecoderName() { return activeDecoderName; }
+    /** The codecs the PC announced for this stream (ServerCodecModeSupport). */
+    public int getHostCodecModeSupport() { return codecSelector.hostCodecModeSupport; }
     public Boolean getHostHdrReport() { return currentHdrMode; }
     public HdrPolicy.Metadata getHdrMetadataState() { return HdrPolicy.metadata(currentHdrMetadata); }
     public boolean isVulkanHdrToneMapped() { return vulkanHelper.isVulkanHdrToneMapped(); }
@@ -538,6 +561,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 if (result == 0) pyroWaveRenderer.setTransfer(getStreamTransfer() == MediaFormat.COLOR_TRANSFER_HLG);
                 if (result == 0 && currentHdrMode != null) pyroWaveRenderer.setHdrMode(currentHdrMode, currentHdrMetadata);
                 if (result == 0) colorLut.applyToActivePresenter();
+                if (result == 0) magnifier.onPresenterReady();
                 if (result == 0) telemetry.updateDecoderDiagnostics();
             } else {
                 pyroWaveRenderer.cleanup();
@@ -558,6 +582,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     static long nextVsyncTimeNs(long nowNs, long vsyncNs, long intervalNs, long presentationDeadlineNs) { return MediaCodecVsyncPacer.nextVsyncTimeNs(nowNs, vsyncNs, intervalNs, presentationDeadlineNs); }
     static long latchSlackNs(long readyNs, long vsyncNs, long intervalNs, long presentationDeadlineNs) { return MediaCodecVsyncPacer.latchSlackNs(readyNs, vsyncNs, intervalNs, presentationDeadlineNs); }
     public boolean applyOutputPacingFallback() { return vsyncPacer.applyOutputPacingFallback(); }
+    public boolean leavesSlowerGamesToPc() { return vsyncPacer.leavesSlowerGamesToPc(); }
+    public boolean willHoldForExternalDisplay(int fps, float displayHz) {
+        return vsyncPacer.willHoldForExternalDisplay(fps, displayHz);
+    }
     private void reportPhaseSlack(long readyNs) { vsyncPacer.reportPhaseSlack(readyNs); }
     private void updateDisplayTiming() { vsyncPacer.updateDisplayTiming(); }
     @Override public void doFrame(long frameTimeNanos) { vsyncPacer.doFrame(frameTimeNanos); }
@@ -642,6 +670,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         hostPhaseLock = prefs.phaseLock
                 && MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_PHASE_LOCK);
         refreshSlotsEnabled = MediaCodecHelper.debugSwitch("refresh_slots", true);
+        sourceBeatEnabled = MediaCodecHelper.debugSwitch("source_beat", true);
         startHostFrameClock(trackContentRate, clockSync);
         if (asyncMode.isActive()) {
             asyncMode.commitMode();
@@ -824,7 +853,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         if (stopping) return MoonBridge.DR_OK;
         long enqueueTimeNs = receiveTimeNs + (enqueueTimeUs - receiveTimeUs) * 1000;
         int pre = decodeLoop.beforeDecodeUnit(decodeUnitLength, frameNumber, frameType,
-                frameHostProcessingLatency, receiveTimeUs, receiveTimeNs, presentationTimeUs);
+                frameHostProcessingLatency, receiveTimeUs, receiveTimeNs, presentationTimeUs, enqueueTimeUs);
         if (pre != 0) return pre == 1 ? MoonBridge.DR_OK : MoonBridge.DR_NEED_IDR;
         if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
             return submitPyroWaveFrame(decodeUnitData, decodeUnitLength, frameNumber, frameHostProcessingLatency,
@@ -893,6 +922,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             decodeLoop.vividSeiRange[0] = 0;
             decodeLoop.vividSeiRange[1] = av1TdEnd;
             dropRange = decodeLoop.vividSeiRange;
+        }
+        // A packed picture's decoder gives sample data: it must not act on the picture's HDR10+.
+        if (dropRange == null && packing != null && packedHdr10Plus) {
+            dropRange = vulkanHelper.takePackedHdr10Plus(timestampUs, direct, decodeUnitData, queuedLength);
         }
         int putLength = HdrBitstream.putLength(queuedLength, dropRange);
         if (!decodeLoop.ensureInputCapacity(putLength)) return MoonBridge.DR_NEED_IDR;

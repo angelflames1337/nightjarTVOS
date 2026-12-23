@@ -542,6 +542,21 @@
             android:max="100"
             seekbar:step="5"
             android:text="%" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_pc_keyboard_function_keys"
+            android:title="@string/pc_keyboard_function_title"
+            android:dialogMessage="@string/pc_keyboard_function_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_pc_keyboard_number_row"
+            android:title="@string/pc_keyboard_numbers_title"
+            android:dialogMessage="@string/pc_keyboard_numbers_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_pc_keyboard_navigation_keys"
+            android:title="@string/pc_keyboard_navigation_title"
+            android:dialogMessage="@string/pc_keyboard_navigation_summary"
+            android:defaultValue="true" />
         <Preference android:key="keyboard_shortcuts_editor"
             android:title="@string/keyboard_shortcuts_title"
             android:summary="@string/keyboard_shortcuts_summary" />
@@ -691,6 +706,13 @@
             android:title="@string/title_checkbox_gamepad_motion_fallback"
             android:dialogMessage="@string/summary_checkbox_gamepad_motion_fallback"
             android:defaultValue="false" />
+        <ListPreference
+            android:key="list_gyro_button"
+            android:title="@string/title_list_gyro_button"
+            android:dialogMessage="@string/summary_list_gyro_button"
+            android:entries="@array/gyro_button_names"
+            android:entryValues="@array/gyro_button_values"
+            android:defaultValue="always" />
         <!-- Opens each connected controller's gyroscope mapping (GyroProfileEditor); stores nothing here. -->
         <Preference
             android:key="gyro_mapping_profiles"
@@ -733,6 +755,10 @@
             android:title="@string/title_gamepad_radial_wheel"
             android:dialogMessage="@string/summary_gamepad_radial_wheel"
             android:defaultValue="false" />
+        <Preference
+            android:key="radial_wheel_places"
+            android:title="@string/wheel_places_title"
+            android:summary="@string/wheel_places_summary" />
         <com.limelight.preferences.MaterialListPreference
             android:key="analog_scrolling"
             android:title="@string/title_analog_scrolling"
@@ -871,6 +897,11 @@
             android:entryValues="@array/audio_config_values"
             android:defaultValue="2" />
         <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_spatial_sound"
+            android:title="@string/title_checkbox_spatial_sound"
+            android:dialogMessage="@string/summary_checkbox_spatial_sound"
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_host_audio"
             android:title="@string/title_checkbox_host_audio"
             android:dialogMessage="@string/hint_host_audio"
@@ -881,6 +912,11 @@
             android:summary="@string/settings_needs_host_support"
             android:dialogMessage="@string/summary_checkbox_enable_mic"
             android:defaultValue="false" />
+        <Preference
+            android:key="mic_permission_hand_back"
+            android:title="@string/title_mic_permission_hand_back"
+            android:summary="@string/summary_mic_permission_hand_back"
+            android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_mic_button"
             android:title="@string/title_checkbox_mic_button"
@@ -1077,7 +1113,7 @@
             android:key="checkbox_wifi_keepawake"
             android:title="@string/title_wifi_keepawake"
             android:dialogMessage="@string/summary_wifi_keepawake"
-            android:defaultValue="true" />
+            android:defaultValue="false" />
         <!-- Last resort after the local network, IPv6 and a forwarded port (InternetPlay, nightjar-core internet.rs). -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_internet_play"
@@ -1177,6 +1213,12 @@
             android:defaultValue="true" />
         <Preference android:key="pin_lock" android:title="@string/pin_lock_title"
             android:summary="@string/pin_lock_summary" android:persistent="false" />
+        <!-- Without effect while a PIN lock is on (GamesOutside, nightjar-policy's games_outside). -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_games_outside"
+            android:title="@string/title_games_outside"
+            android:dialogMessage="@string/summary_games_outside"
+            android:defaultValue="false" />
         <Preference android:key="backup_and_sync" android:title="@string/backup_sync_title"
             android:summary="@string/backup_sync_summary" android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
@@ -1192,6 +1234,12 @@
             android:key="checkbox_home_artwork"
             android:title="@string/title_home_artwork"
             android:dialogMessage="@string/summary_home_artwork"
+            android:defaultValue="true" />
+        <!-- Off deletes what was measured (TipBook). -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="stream_tips"
+            android:title="@string/title_stream_tips"
+            android:dialogMessage="@string/summary_stream_tips"
             android:defaultValue="true" />
         <!-- Lists the Debug section (StreamSettings.debugListed); a changed Debug setting lists it anyway. -->
         <com.limelight.preferences.MaterialSwitchPreference

@@ -25,6 +25,9 @@ pub mod termination {
     pub const UNEXPECTED_EARLY: i32 = -102;
     pub const PROTECTED_CONTENT: i32 = -103;
     pub const FRAME_CONVERSION: i32 = -104;
+    /// `E_FAIL`: the stream failed for any other reason, among them a device the host no longer
+    /// heard.
+    pub const HOST_FAILED: i32 = 0x8000_4005_u32 as i32;
     /// The host disconnected or went silent past the peer timeout, without a reason.
     pub const DISCONNECTED: i32 = -1;
 }
@@ -325,6 +328,9 @@ pub enum ControlEvent {
     LaunchCurtain(rubylight_protocol::launch_curtain::CurtainState),
     /// The host's Couch Party Audio authoritative state sync (0x554C).
     PartyAudio(rubylight_protocol::party_audio::PartyAudioState),
+    /// What became of a [`ClientMessage::ScreenChange`](super::messages::ClientMessage)
+    /// (0x555E), matched by its sequence. It never says anything about the video.
+    ScreenChange(rubylight_protocol::screen_change::Outcome),
     ConnectionStatus(ConnectionStatus),
     /// Client roaming started, moved the stream, gave up, or was not needed.
     Roam(RoamEvent),
@@ -577,6 +583,12 @@ pub(crate) fn party_audio(p: &[u8]) -> Option<ControlEvent> {
         return None;
     }
     rubylight_protocol::party_audio::PartyAudioState::decode(p).map(ControlEvent::PartyAudio)
+}
+
+/// How a screen change ended (0x555E): exactly 12 bytes; a request, the client's own kind, is
+/// dropped.
+pub(crate) fn screen_change(p: &[u8]) -> Option<ControlEvent> {
+    rubylight_protocol::screen_change::Outcome::decode(p).map(ControlEvent::ScreenChange)
 }
 
 /// A rate change result: 20 bytes, and a newer host may append fields. Anything over 256

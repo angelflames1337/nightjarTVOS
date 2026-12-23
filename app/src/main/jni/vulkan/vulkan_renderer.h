@@ -18,12 +18,14 @@
 
 #include "../frame_warp_api.h"
 #include "../frame_warp_mask.h"
+#include "../lens_draw.h"
 #include "../window-dataspace/window_dataspace.h"
 #include "decoder_fence.h"
 #include "fixed_rings.h"
 #include "frame_pacer.h"
 #include "hdr10plus_window.h"
 #include "ndk_api.h"
+#include "output_format.h"
 #include "pacer_trace.h"
 #include "perf_hint.h"
 #include "present_scheduler.h"
@@ -184,6 +186,10 @@ public:
     // Frame Warp is drawn: the stream asked for it and its pass was set up (init())
     bool drawsFrameWarp() const { return warpApi_ != nullptr; }
 
+    // The magnifier (lens_draw.h), a zoom of 0 to close it: drawn with every picture from the next
+    // on, and with the one on screen again when none is coming. Never into a front buffer.
+    void setLens(const LensDraw& lens);
+
     // Client-side 3D color LUT (RGBA16F, R-fastest). Uploads happen on the render thread.
     static constexpr int kLutStatusNone = 0;
     static constexpr int kLutStatusUploaded = 1;
@@ -278,6 +284,9 @@ private:
         VkChromaLocation xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
         VkChromaLocation yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
         VkFilter filter = VK_FILTER_NEAREST;
+        // What the driver suggested, for the problem report only: not used, and not compared
+        VkSamplerYcbcrModelConversion suggestedModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+        VkSamplerYcbcrRange suggestedRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
 
         bool operator==(const ConversionKey& other) const;
     };
@@ -306,6 +315,10 @@ private:
     struct HdrMetadata {
         VkHdrMetadataEXT vk {VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
         float contentPeakNits = 1000.0f;
+        // For the problem report only (hdrMetadataReport()), and not compared
+        HdrMetadataState state = HdrMetadataState::kNone;
+        bool ownMaxCll = false;
+        bool ownMaxFall = false;
     };
 
     VulkanRenderer(const NdkApi* ndk, const RendererConfig& config);
@@ -590,6 +603,17 @@ private:
     static constexpr int64_t kParkAfterPresentNs = 100'000'000;
     void keepAlive();
 
+    // The magnifier: what to draw, the version the picture on screen was drawn with (under
+    // renderMutex_), and the largest viewport side the device takes.
+    LensState lens_;
+    uint32_t lensDrawn_ = 0;
+    float maxViewport_ = 4096.0f;
+    // The picture on screen shows the lens as it was
+    bool lensPending() const;
+    // Between pictures, at a vsync: presents the one on screen again if its lens changed and no
+    // new picture has come for kLensStillNs; true if it did
+    bool lensRefresh();
+
     // Frame Warp (docs/frame-warp.md): each picture is drawn by video_warp.frag, shifted by the
     // turn the host has not drawn yet, with the host's HUD mask left in place. Null without it,
     // and then none of this runs. The mask is an R8 image per frame in flight, written from a
@@ -805,6 +829,8 @@ private:
     std::string outputDescription_;
     // The output, format, colour space, image count, present mode and delay cap of the swapchain
     std::string swapchainDescription_;
+    // How the decoder's buffers become RGB (conversionReport()), empty before the first one
+    std::string conversionDescription_;
     // Renders that waited over half a refresh for a swapchain image, or for their slot's fence
     // (which waits on the compositor giving the image back): written by the render thread only
     std::atomic<uint32_t> slowAcquires_ {0};

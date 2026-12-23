@@ -259,7 +259,7 @@
     <string name="dialog_text_reset_osc">Reset all on-screen buttons to default sizes and positions? Also resets per-game layouts.</string>
     <string name="toast_reset_osc_success">On-screen controls reset to default</string>
     <string name="title_osc_opacity">Opacity</string>
-    <string name="summary_osc_opacity">Transparency of the on-screen controls. Lower values show more of the game underneath.</string>
+    <string name="summary_osc_opacity">Opacity of the on-screen controls. Lower values show more of the game underneath.</string>
     <string name="suffix_osc_opacity">%</string>
 
     <string name="title_checkbox_enable_pip">Picture in picture</string>
@@ -274,7 +274,7 @@
 
     <string name="title_unlock_fps">Show all frame rates</string>
     <string name="title_checkbox_disable_warnings">Hide connection warnings</string>
-    <string name="summary_checkbox_disable_warnings">Hides in-stream poor connection banners once your network is already tuned.</string>
+    <string name="summary_checkbox_disable_warnings">Hides notices during a stream, such as a poor connection or a setting this stream could not use. Turn off to see them when something looks or sounds wrong.</string>
     <string name="title_video_format">Video codec</string>
     <string name="summary_video_format">Video compression format. Leave on Automatic unless video stalls; try H.264 for widest compatibility.</string>
     <string name="pyrowave_ready">Ready on this phone. Needs PC support.</string>
@@ -355,7 +355,7 @@
     <string name="title_vrr">Variable refresh rate</string>
     <string name="summary_vrr">Syncs adaptive-refresh displays to incoming frames (replaces Frame pacing).</string>
     <string name="title_lower_refresh">Battery-saving refresh rate</string>
-    <string name="summary_lower_refresh">Lowers display Hz to save battery instead of staying at max refresh rate. Matched to game follows the game\'s FPS (requires PC support); Off gives lowest latency.</string>
+    <string name="summary_lower_refresh">Lowers display Hz to save battery instead of staying at max refresh rate. On, matched to the game follows the game\'s FPS (requires PC support); Off gives lowest latency.</string>
     <string-array name="lower_refresh_choice_names">
         <item>Off</item>
         <item>On</item>
@@ -460,6 +460,7 @@
     <string name="toast_reset_settings">Settings reset to defaults</string>
     <string name="addpc_button">Add</string>
     <string name="title_about">About</string>
+    <!-- A chip on a cover 80dp wide on a TV: its words have 55dp at 10sp, about 11 letters. Longer names stay in the other texts. -->
     <string name="role_view_only">View only</string>
     <string name="role_input_only">Input only</string>
     <string name="stream_monitor_title">Remote Monitor</string>
@@ -519,7 +520,7 @@
     <string name="upscaling_last_timing">Last GPU path estimate: %1$s</string>
     <string name="keyboard_shortcuts_title">Keyboard shortcuts</string>
     <string name="keyboard_shortcuts_summary">Custom key combos (such as Alt+F4) available as one-tap tiles inside the Control Center.</string>
-    <string name="keyboard_shortcuts_help">Create up to 32 shortcuts for Extra keyboard keys in the Control Center. Enter keys separated by +, for example CTRL + SHIFT + ESC or WIN + D. Each button presses the keys in order and releases them in reverse order.</string>
+    <string name="keyboard_shortcuts_help">Create up to 32 shortcuts, shown under Shortcuts in the Control Center. Enter keys separated by +, for example CTRL + SHIFT + ESC or WIN + D. Each button presses the keys in order and releases them in reverse order.</string>
     <string name="keyboard_shortcuts_add">Add shortcut</string>
     <string name="keyboard_shortcuts_reorder">Drag, or select and press up or down, to change the order</string>
     <string name="keyboard_shortcuts_move_up">Move up</string>
@@ -549,6 +550,7 @@
     <string name="title_jumbo_frames">Jumbo frames (9000-byte)</string>
     <string name="summary_jumbo_frames">Uses larger 9000-byte packets on wired networks configured for jumbo frames. Adds a brief startup check; falls back automatically if unsupported.</string>
     <string name="jumbo_frames_fallback">Jumbo frames failed the network check; using standard packets instead.</string>
+    <string name="jumbo_untested_no_video">Jumbo frames passed a network test here before, so this start skipped it. Start the stream again and Nightjar tests the network first.</string>
     <string name="game_info_category">Artwork and game info</string>
     <string name="game_info_sgdb_title">SteamGridDB API key</string>
     <string name="game_info_sgdb_summary">Fetch missing cover art from SteamGridDB (sends game names). Leave empty to use only covers from your PC.</string>
@@ -562,7 +564,7 @@
     <string name="game_info_story">Story</string>
     <string name="game_info_extras">Story + extras</string>
     <string name="game_info_everything">Everything</string>
-    <string name="game_info_hours">%1$s h</string>
+    <string name="game_info_hours">%1$s h</string>
     <string name="game_info_genre">Genre</string>
     <string name="game_info_any_genre">Any genre</string>
     <string name="game_info_length">Length</string>
@@ -641,7 +643,7 @@
     <string name="hub_sync_keep_mine">Keep mine</string>
     <string name="hub_sync_use_pc">Use PC’s</string>
     <string name="hub_sync_save_copy">Save as new</string>
-    <string name="hub_sync_permission_denied">This device can view profiles from this PC, but needs Launch permission in the host console to save changes.</string>
+    <string name="hub_sync_permission_denied">This device can view profiles from this PC, but needs “Launch apps” in the PC’s web UI to save changes.</string>
     <string name="hub_sync_offline_saved">PC is offline. Changes are saved on this device and will sync automatically when the PC reconnects.</string>
     <string name="hub_override_badge">Overridden on PC for this game</string>
     <string name="hub_override_explain">Host overrides take precedence in order: game on this device, game, device, then PC defaults (%1$s).</string>
@@ -806,9 +808,9 @@
     <string name="ws_files_read_only">read-only</string>
     <string name="ws_files_read_write">read/write</string>
     <string name="ws_files_no_shares">No shared folders loaded. Refresh shares to browse approved folders.</string>
-    <string name="ws_files_no_grant">The files grant is required before shared folders can be listed.</string>
-    <string name="ws_files_read_denied">Files read access is not granted on the host.</string>
-    <string name="ws_files_write_denied">Files write access is not granted on the host.</string>
+    <string name="ws_files_no_grant">“Read files” must be on for this device to browse shared folders.</string>
+    <string name="ws_files_read_denied">“Read files” is off for this device on the PC.</string>
+    <string name="ws_files_write_denied">“Write files” is off for this device on the PC.</string>
     <string name="ws_files_empty">This folder is empty or still loading.</string>
     <string name="ws_files_no_downloads">This host does not advertise shared-folder downloads.</string>
     <string name="ws_files_picker_unavailable">The document picker is unavailable in this window.</string>
@@ -818,9 +820,9 @@
     <string name="ws_presentation_unavailable">Full desktop presentation is not advertised by this host.</string>
     <string name="ws_presentation_hint">Switch between approved application windows and the full desktop.</string>
     <string name="ws_microphone_unavailable">Isolated microphone capture is not advertised by this host; playback remains available.</string>
-    <string name="ws_microphone_permission">Microphone permission is required before this grant can capture audio.</string>
-    <string name="ws_microphone_ready">Microphone ready; audio is forwarded only while the toggle and grant are live.</string>
-    <string name="ws_microphone_not_granted">The host has not granted the Microphone peripheral class.</string>
+    <string name="ws_microphone_permission">Allow microphone access on this device so its sound can be sent.</string>
+    <string name="ws_microphone_ready">Microphone ready. Sound is sent only while this switch and “Microphone” on the PC are on.</string>
+    <string name="ws_microphone_not_granted">“Microphone” is off for this device on the PC.</string>
     <string name="ws_confirm_desktop_title">Switch to full desktop?</string>
     <string name="ws_confirm_desktop_disconnect">Disconnect viewers</string>
     <string name="ws_files_preparing">Preparing %1$s…</string>
@@ -843,17 +845,14 @@
     <string name="ws_err_download_metadata_missing">The host did not return download metadata for this file.</string>
     <string name="ws_err_download_save_failed">Could not save the downloaded file.</string>
     <string name="ws_err_files_download_not_advertised">This host does not advertise file downloads.</string>
-    <string name="ws_err_files_grant_required">The files grant is required to browse shared folders.</string>
-    <string name="ws_err_files_read_denied">Files read access is not granted on the host.</string>
-    <string name="ws_err_files_write_denied">Files write access is not granted on the host.</string>
+    <string name="ws_err_files_grant_required">“Read files” must be on for this device to browse shared folders.</string>
+    <string name="ws_err_files_read_denied">“Read files” is off for this device on the PC.</string>
+    <string name="ws_err_files_write_denied">“Write files” is off for this device on the PC.</string>
     <string name="ws_err_full_desktop_controller_only">Only the workstation controller can switch to full desktop.</string>
     <string name="ws_err_full_desktop_in_progress">Full desktop transition is already in progress.</string>
     <string name="ws_err_full_desktop_not_advertised">This host does not advertise full desktop presentation.</string>
     <string name="ws_err_full_desktop_refused">Host presentation could not switch to full desktop.</string>
-    <string name="ws_err_full_desktop_remove_failed">Could not verify viewer removal on the host.</string>
-    <string name="ws_err_full_desktop_viewer_joined">A viewer joined while confirming. Confirm again before switching to full desktop.</string>
     <string name="ws_err_full_desktop_viewers_confirm">Disconnect viewers before switching to full desktop.</string>
-    <string name="ws_err_full_desktop_viewers_remain">Viewers are still connected; staying in Apps presentation.</string>
     <string name="ws_err_offer_consent_required">Consent is required before accepting a file offer.</string>
     <string name="ws_err_offer_unavailable">That file offer is no longer available.</string>
     <string name="ws_err_open_share_first">Open a shared folder first.</string>
@@ -918,7 +917,6 @@
     <string name="ws_dialog_cancel">Cancel</string>
     <string name="ws_apps_multi_app_suffix"> · Multi-app</string>
     <string name="ws_presentation_controller_only">Only the workstation controller can switch presentation mode.</string>
-    <string name="ws_tablet_unavailable">Pen input is not advertised by this host.</string>
     <string name="ws_err_display_refresh_required">Refresh displays before applying a display layout.</string>
     <string name="ws_displays_none_loaded">No display layout loaded. Refresh displays to read the workstation topology.</string>
     <string name="ws_peripheral_playback">Playback</string>
@@ -966,7 +964,7 @@
     <string name="ws_dialog_end_title">End workstation?</string>
     <string name="ws_dialog_end_message">Ending the workstation signs it out. Unsaved documents and work may be lost.\n\nUse Disconnect instead to leave work running.</string>
     <string name="ws_dialog_handoff_title">Hand off control?</string>
-    <string name="ws_dialog_handoff_message">Release control so another granted device can take over? Work keeps running and viewers stay connected.</string>
+    <string name="ws_dialog_handoff_message">Release control so another allowed device can take over? Work keeps running and viewers stay connected.</string>
     <string name="ws_dialog_transfer_title">Transfer app?</string>
     <string name="ws_dialog_transfer_message">Transfer app %1$d to presentation %2$d? The original window may close or change on the PC. Nothing moves silently.</string>
     <string name="ws_dialog_file_accept_title">Accept file?</string>
@@ -1021,7 +1019,7 @@
     <string name="ws_task_manager_process_row">PID %1$d · started %2$d · %3$s</string>
     <string name="ws_task_manager_end_process">End process</string>
     <string name="ws_terminal_title">Integrated Terminal</string>
-    <string name="ws_terminal_grant_required">The terminal grant is required before the integrated terminal can open.</string>
+    <string name="ws_terminal_grant_required">“Integrated terminal” must be on for this device before the terminal can open.</string>
     <string name="ws_terminal_open">Open Terminal</string>
     <string name="ws_terminal_running">Terminal app %1$d · since %2$d</string>
     <string name="ws_displays_refresh">Refresh displays</string>
@@ -1039,11 +1037,11 @@
     <string name="ws_displays_external_mapped">Nightjar Work — mapped workstation display</string>
     <string name="ws_displays_work_label">Work display %1$d · %2$d×%3$d · %4$d%% · %5$s</string>
     <string name="ws_displays_work_label_primary">Work display %1$d (primary) · %2$d×%3$d · %4$d%% · %5$s</string>
-    <string name="ws_devices_hint">Peripheral classes are enabled only while granted on the host.</string>
+    <string name="ws_devices_hint">These work only while the PC allows them for this device.</string>
     <string name="ws_devices_refresh">Refresh devices</string>
     <string name="ws_devices_clipboard_notifications">Clipboard and notifications</string>
-    <string name="ws_devices_clipboard_read">Clipboard read</string>
-    <string name="ws_devices_clipboard_write">Clipboard write</string>
+    <string name="ws_devices_clipboard_read">Read clipboard</string>
+    <string name="ws_devices_clipboard_write">Write clipboard</string>
     <string name="ws_devices_notifications">Notifications</string>
     <string name="ws_switcher_load_apps">Load apps</string>
     <string name="ws_switcher_load_displays">Load displays</string>
@@ -1072,17 +1070,17 @@
     <string name="ws_err_full_desktop_audience_changed">Viewers changed before confirmation; review the updated audience and try again.</string>
     <string name="ws_msg_switching_desktop">Switching to full desktop presentation…</string>
     <string name="ws_msg_switching_apps">Switching to applications presentation…</string>
-    <string name="ws_err_clipboard_read_denied">Clipboard read is not granted on the host.</string>
-    <string name="ws_err_clipboard_write_denied">Clipboard write is not granted on the host.</string>
-    <string name="ws_err_notifications_denied">Notifications are not granted on the host.</string>
+    <string name="ws_err_clipboard_read_denied">“Read clipboard” is off for this device on the PC.</string>
+    <string name="ws_err_clipboard_write_denied">“Write clipboard” is off for this device on the PC.</string>
+    <string name="ws_err_notifications_denied">“Forward notifications” is off for this device on the PC.</string>
     <string name="ws_msg_app_launch_requested">Launch requested for app %1$d.</string>
     <string name="ws_msg_app_window_closed">Window closed for app %1$d.</string>
     <string name="ws_msg_app_transfer_requested">Transfer requested for app %1$d.</string>
-    <string name="ws_err_terminal_grant_required">The terminal grant is required for the integrated terminal.</string>
+    <string name="ws_err_terminal_grant_required">“Integrated terminal” must be on for this device to use the terminal.</string>
     <string name="ws_msg_terminal_opened">Terminal opened in the workstation.</string>
     <string name="ws_msg_process_terminated">Process %1$d terminated.</string>
     <string name="ws_msg_peripheral_updated">Peripheral updated.</string>
-    <string name="ws_err_peripheral_not_granted">The %1$s peripheral class is not granted.</string>
+    <string name="ws_err_peripheral_not_granted">“%1$s” is off for this device on the PC.</string>
     <string name="ws_msg_browser_grant_issued">Browser code ready.</string>
     <string name="ws_msg_browser_grant_revoked">Browser access ended.</string>
     <string name="ws_err_action_failed">Workstation action failed.</string>
@@ -1192,4 +1190,8 @@
     <string name="widget_wake_no_mac">Turn the PC on and open Nightjar once. After that, this button can wake it.</string>
     <string name="widget_wake_failed">No wake signal was sent. Check that this device is on your home network.</string>
     <string name="pc_problem_app_sound_missing">The PC is set to send only one app’s sound and can’t pick it up right now, so the stream is silent. It keeps trying. If the sound stays away, open the streaming app’s console on the PC, set “Audio source” to “System audio” and reconnect.</string>
+    <string name="keyboard_shortcuts_combo">Controller combo</string>
+    <string name="keyboard_shortcuts_combo_none">Off</string>
+    <string name="keyboard_shortcuts_combo_help">Hold the first button, then press the second. While a shortcut has a combo, the PC gets a short press of the first button only when you let go, and a long one a quarter of a second late.</string>
+    <string name="keyboard_shortcuts_combo_taken">Already used by %1$s</string>
 </resources>

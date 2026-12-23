@@ -774,13 +774,27 @@ public final class WorkHostState {
     @Nullable private volatile String role;
     @Nullable private NativeWorkstation.AttachmentTicket lastTicket;
     @Nullable private RetainedContinuity retainedContinuity;
+    /** This device's own entry as the controller, as the PC named it while attached. */
+    @Nullable private Member ownVisit;
+    private boolean lossOpen;
     @Nullable private AttachmentIdentity continuedAttachmentIdentity;
     @Nullable private NativeWorkstation.Refused lastRefusal;
     @Nullable private String lastMessage;
     @Nullable private String lastError;
     private long requestId;
     private long latestAttachRequest;
+    /**
+     * Disconnect, handoff or end, asked on this visit and not answered yet. When the connection goes
+     * before the answer, that is no dropout: the PC ends a visit before it says so.
+     */
+    @Nullable private String leaving;
+    /**
+     * The PC refused, or the question failed. It can have ended the visit all the same, so only a
+     * status that still names the visit shows that it goes on.
+     */
+    private boolean leavingFailed;
     private long latestStatusRequest;
+    private boolean statusAsked;
 
     private long displaysRevision;
     private List<Display> displays = Collections.emptyList();
@@ -1073,6 +1087,7 @@ public final class WorkHostState {
     public boolean supportsMultiApp() { return capabilities.multiApp; }
     public boolean supportsMicrophone() { return capabilities.microphone; }
     public boolean supportsDesktopPresentation() { return capabilities.desktopPresentation; }
+    public boolean supportsWindowEnd() { return capabilities.windowEnd; }
 
     public boolean securityKeyEnabled() {
         return supportsSecurityKeys() && grants.control
@@ -1128,7 +1143,7 @@ public final class WorkHostState {
     public void setClipboardReadEnabled(boolean on) {
         if (!grants.clipboardRead && on) {
             failLocal("clipboard read", text("ws_err_clipboard_read_denied",
-                    "Clipboard read is not granted on the host."));
+                    "“Read clipboard” is off for this device on the PC."));
             return;
         }
         useClipboardRead = on;
@@ -1138,7 +1153,7 @@ public final class WorkHostState {
     public void setClipboardWriteEnabled(boolean on) {
         if (!grants.clipboardWrite && on) {
             failLocal("clipboard write", text("ws_err_clipboard_write_denied",
-                    "Clipboard write is not granted on the host."));
+                    "“Write clipboard” is off for this device on the PC."));
             return;
         }
         useClipboardWrite = on;
@@ -1148,7 +1163,7 @@ public final class WorkHostState {
     public void setNotificationsEnabled(boolean on) {
         if (!grants.notifications && on) {
             failLocal("notifications", text("ws_err_notifications_denied",
-                    "Notifications are not granted on the host."));
+                    "“Forward notifications” is off for this device on the PC."));
             return;
         }
         useNotifications = on;
@@ -1245,6 +1260,24 @@ public final class WorkHostState {
     /** True while detached state is retained for an explicit, binding-checked resume. */
     public boolean hasRetainedResumeState() {
         return retainedContinuity != null;
+    }
+
+    /**
+     * The connection was lost and the PC hasn't said what became of Work: it gives no answer, or
+     * still names the lost visit.
+     */
+    public boolean isLossOpen() {
+        return lossOpen && retainedContinuity != null;
+    }
+
+    /** Somebody asked to leave this visit, or the one whose connection was lost before the PC's answer. */
+    boolean isLeaving() {
+        return leaving != null;
+    }
+
+    private void leave(String action) {
+        leaving = action;
+        leavingFailed = false;
     }
 
     /** Fingerprint of the paired host, pinned certificate and local client identity. */
@@ -2017,14 +2050,24 @@ public final class WorkHostState {
     /** Called by the controller on a transient transport loss; keeps file entries resumable. */
     public void markTransportLost() {
         retainedContinuity = captureContinuity();
+        lossOpen = true;
         continuedAttachmentIdentity = null;
         invalidateAttachmentState();
         attachmentToken = null;
         lastTicket = null;
         phase = "detached";
         presentationKind = PresentationKind.APPS;
-        lastMessage = text("ws_msg_connection_lost_resume",
-                "Connection lost. Resume to reconnect.");
+        if ("disconnect".equals(leaving) || "handoff".equals(leaving)) {
+            // The visit is over either way, as somebody wanted.
+            boolean handoff = "handoff".equals(leaving);
+            if (handoff) discardRetainedResumeState();
+            lastError = null;
+            lastMessage = handoff ? text("ws_msg_handed_off", "Control handed off.")
+                    : text("ws_msg_disconnected", "Disconnected; work keeps running.");
+        } else {
+            lastMessage = text("ws_msg_connection_lost_resume",
+                    "Connection lost. Resume to reconnect.");
+        }
         inputReleased = false;
         notifyChanged();
     }
@@ -2091,14 +2134,6 @@ public final class WorkHostState {
         notifyChanged();
     }
 
-    public void addTransfer(FileTransfer transfer) {
-        if (transfer == null) return;
-        List<FileTransfer> next = new ArrayList<>(transfers);
-        next.add(transfer);
-        transfers = Collections.unmodifiableList(next);
-        notifyChanged();
-    }
-
     /** Dismiss just the displayed offer. A later offer can reuse its identifier. */
     public void declineFileOffer(@NonNull FileOffer displayed) {
         List<FileOffer> next = new ArrayList<>(fileOffers);
@@ -2149,12 +2184,12 @@ public final class WorkHostState {
         if (accepted.isWireBacked()) {
             if (!grants.canClipboardRead()) {
                 failLocal("file offer", text("ws_err_clipboard_read_denied",
-                        "Clipboard read is not granted on the host."));
+                        "“Read clipboard” is off for this device on the PC."));
                 return false;
             }
             if (!grants.canFilesRead()) {
                 failLocal("file offer", text("ws_err_files_read_denied",
-                        "Files read access is not granted on the host."));
+                        "“Read files” is off for this device on the PC."));
                 return false;
             }
             if (fileTransferHandler == null) {
@@ -2177,8 +2212,8 @@ public final class WorkHostState {
             failLocal("file offer", text(isUploadDirection(accepted.direction)
                             ? "ws_err_files_write_denied" : "ws_err_files_read_denied",
                     isUploadDirection(accepted.direction)
-                            ? "Files write access is not granted on the host."
-                            : "Files read access is not granted on the host."));
+                            ? "“Write files” is off for this device on the PC."
+                            : "“Read files” is off for this device on the PC."));
             return false;
         }
         fileOffers = Collections.unmodifiableList(next);
@@ -2213,13 +2248,13 @@ public final class WorkHostState {
         if (!grants.canClipboardWrite()) {
             deleteQuietly(stagingPath);
             failLocal("upload", text("ws_err_clipboard_write_denied",
-                    "Clipboard write is not granted on the host."));
+                    "“Write clipboard” is off for this device on the PC."));
             return false;
         }
         if (!grants.canFilesWrite()) {
             deleteQuietly(stagingPath);
             failLocal("upload", text("ws_err_files_write_denied",
-                    "Files write access is not granted on the host."));
+                    "“Write files” is off for this device on the PC."));
             return false;
         }
         if (hasActiveFileTransfer()) {
@@ -2277,15 +2312,15 @@ public final class WorkHostState {
             boolean upload = isUploadDirection(matched.direction);
             if (matched.clipboard && upload && !grants.canClipboardWrite()) {
                 failLocal("file transfer", text("ws_err_clipboard_write_denied",
-                        "Clipboard write is not granted on the host."));
+                        "“Write clipboard” is off for this device on the PC."));
             } else if (matched.clipboard && !upload && !grants.canClipboardRead()) {
                 failLocal("file transfer", text("ws_err_clipboard_read_denied",
-                        "Clipboard read is not granted on the host."));
+                        "“Read clipboard” is off for this device on the PC."));
             } else {
                 failLocal("file transfer", text(upload
                                 ? "ws_err_files_write_denied" : "ws_err_files_read_denied",
-                        upload ? "Files write access is not granted on the host."
-                                : "Files read access is not granted on the host."));
+                        upload ? "“Write files” is off for this device on the PC."
+                                : "“Read files” is off for this device on the PC."));
             }
             return false;
         }
@@ -2495,23 +2530,23 @@ public final class WorkHostState {
                 if (!grants.canClipboardWrite()) {
                     throw new NativeApiException(NativeApiException.Kind.UNAVAILABLE,
                             text("ws_err_clipboard_write_denied",
-                                    "Clipboard write is not granted on the host."));
+                                    "“Write clipboard” is off for this device on the PC."));
                 }
                 if (!grants.canFilesWrite()) {
                     throw new NativeApiException(NativeApiException.Kind.UNAVAILABLE,
                             text("ws_err_files_write_denied",
-                                    "Files write access is not granted on the host."));
+                                    "“Write files” is off for this device on the PC."));
                 }
             } else {
                 if (!grants.canClipboardRead()) {
                     throw new NativeApiException(NativeApiException.Kind.UNAVAILABLE,
                             text("ws_err_clipboard_read_denied",
-                                    "Clipboard read is not granted on the host."));
+                                    "“Read clipboard” is off for this device on the PC."));
                 }
                 if (!grants.canFilesRead()) {
                     throw new NativeApiException(NativeApiException.Kind.UNAVAILABLE,
                             text("ws_err_files_read_denied",
-                                    "Files read access is not granted on the host."));
+                                    "“Read files” is off for this device on the PC."));
                 }
             }
             return;
@@ -2519,8 +2554,8 @@ public final class WorkHostState {
         if (upload ? !grants.canFilesWrite() : !grants.canFilesRead()) {
             throw new NativeApiException(NativeApiException.Kind.UNAVAILABLE,
                     text(upload ? "ws_err_files_write_denied" : "ws_err_files_read_denied",
-                            upload ? "Files write access is not granted on the host."
-                                    : "Files read access is not granted on the host."));
+                            upload ? "“Write files” is off for this device on the PC."
+                                    : "“Read files” is off for this device on the PC."));
         }
     }
 
@@ -2539,7 +2574,7 @@ public final class WorkHostState {
         }
         if (!grants.canFilesRead() && !grants.canFilesWrite()) {
             failLocal("files", text("ws_err_files_grant_required",
-                    "The files grant is required to browse shared folders."));
+                    "“Read files” must be on for this device to browse shared folders."));
             return;
         }
         final long request = nextRequestId();
@@ -2553,7 +2588,7 @@ public final class WorkHostState {
             if (!grants.canFilesRead() && !grants.canFilesWrite()) {
                 throw new NativeApiException(NativeApiException.Kind.UNAVAILABLE,
                         text("ws_err_files_grant_required",
-                                "The files grant is required to browse shared folders."));
+                                "“Read files” must be on for this device to browse shared folders."));
             }
             return NativeWorkstation.FilesRequest.listShares(attachment, gen, request)
                     .post(client);
@@ -2577,7 +2612,7 @@ public final class WorkHostState {
         }
         if (!grants.canFilesRead()) {
             failLocal("files", text("ws_err_files_read_denied",
-                    "Files read access is not granted on the host."));
+                    "“Read files” is off for this device on the PC."));
             return;
         }
         if (!shares.contains(share)) return;
@@ -2657,7 +2692,7 @@ public final class WorkHostState {
         }
         if (!grants.canFilesRead()) {
             failLocal("files", text("ws_err_files_read_denied",
-                    "Files read access is not granted on the host."));
+                    "“Read files” is off for this device on the PC."));
             return;
         }
         final long expectedBrowseEpoch = browseEpoch;
@@ -2737,7 +2772,7 @@ public final class WorkHostState {
         final Long share = shareId;
         if (!grants.canFilesRead()) {
             failLocal("download", text("ws_err_files_read_denied",
-                    "Files read access is not granted on the host."));
+                    "“Read files” is off for this device on the PC."));
             return;
         }
         if (!capabilities.filesDownload) {
@@ -2778,7 +2813,7 @@ public final class WorkHostState {
             }
             if (!capabilities.filesDownload || !grants.canFilesRead()) {
                 failLocal("download", text("ws_err_files_read_denied",
-                        "Files read access is not granted on the host."));
+                        "“Read files” is off for this device on the PC."));
                 return;
             }
             if (fileTransferHandler != null) {
@@ -2825,7 +2860,7 @@ public final class WorkHostState {
         if (!grants.canFilesWrite()) {
             deleteQuietly(stagingPath);
             failLocal("upload", text("ws_err_files_write_denied",
-                    "Files write access is not granted on the host."));
+                    "“Write files” is off for this device on the PC."));
             return;
         }
         if (fileTransferHandler == null) {
@@ -2866,7 +2901,7 @@ public final class WorkHostState {
                     if (!grants.canFilesWrite()) {
                         deleteQuietly(stagingPath);
                         failLocal("upload", text("ws_err_files_write_denied",
-                                "Files write access is not granted on the host."));
+                                "“Write files” is off for this device on the PC."));
                         return;
                     }
                     if (fileTransferHandler != null) {
@@ -2923,11 +2958,6 @@ public final class WorkHostState {
         clearDirectory();
     }
 
-
-    public void clearIssuedBrowserGrant() {
-        issuedBrowserGrant = null;
-        notifyChanged();
-    }
 
     private void resetBrowserAccess() {
         pendingBrowserRequest = 0;
@@ -3003,14 +3033,30 @@ public final class WorkHostState {
 
     /** Refreshes authenticated host status and invokes {@code onFreshStatus} on success. */
     public void refreshStatusThen(@Nullable Runnable onFreshStatus) {
+        askStatus(onFreshStatus, null);
+    }
+
+    private void askStatus(@Nullable Runnable onFreshStatus, @Nullable String errorToKeep) {
         final long call = ++latestStatusRequest;
         final long expectedEpoch = attachmentEpoch;
-        run("status", client::workstationStatusJson, json -> {
-            if (call != latestStatusRequest || attachmentEpoch != expectedEpoch) return;
-            applyStatus(json);
+        statusAsked = true;
+        runForAttachment("status", null, client::workstationStatusJson, json -> {
+            if (call != latestStatusRequest) return;
+            statusAsked = false;
+            // An answer from before the attachment changed says nothing, but nobody waits for it now.
+            boolean current = attachmentEpoch == expectedEpoch;
+            if (current) applyStatus(json);
+            if (errorToKeep != null) lastError = errorToKeep;
             notifyChanged();
-            if (onFreshStatus != null) onFreshStatus.run();
+            if (current && onFreshStatus != null) onFreshStatus.run();
+        }, () -> {
+            if (call == latestStatusRequest) statusAsked = false;
         });
+    }
+
+    /** The newest question for the status has neither an answer nor failed yet. */
+    boolean isStatusAsked() {
+        return statusAsked;
     }
 
     /** POST /workstation/session start. Explicit user action only. */
@@ -3112,6 +3158,7 @@ public final class WorkHostState {
                             attachment, gen, request, expectedGen, expectedRevision)),
                     reply -> applySessionReply(reply, "handoff"));
         } else {
+            leave("handoff");
             run("handoff", () -> client.workstationSession(NativeWorkstation.SessionRequest.handoff(
                     attachment, gen, request, expectedGen, expectedRevision)),
                     reply -> applySessionReply(reply, "handoff"));
@@ -3128,6 +3175,7 @@ public final class WorkHostState {
         latestAttachRequest = 0;
         final long request = nextRequestId();
         final long gen = generation != 0 ? generation : 1;
+        leave("disconnect");
         run("disconnect", () -> client.workstationSession(NativeWorkstation.SessionRequest.disconnect(
                 attachment, gen, request, generation, revision)),
                 reply -> applySessionReply(reply, "disconnect"));
@@ -3157,6 +3205,7 @@ public final class WorkHostState {
         latestAttachRequest = 0;
         final long request = nextRequestId();
         final long gen = generation != 0 ? generation : 1;
+        leave("end");
         run("end", () -> client.workstationSession(NativeWorkstation.SessionRequest.end(
                 attachment, gen, request, generation, revision, confirmEnd)),
                 reply -> applySessionReply(reply, "end"));
@@ -3625,7 +3674,7 @@ public final class WorkHostState {
     public void openTerminal() {
         if (!grants.terminal) {
             failLocal("terminal", text("ws_err_terminal_grant_required",
-                    "The terminal grant is required for the integrated terminal."));
+                    "“Integrated terminal” must be on for this device to use the terminal."));
             return;
         }
         final String attachment = attachmentToken;
@@ -3694,7 +3743,7 @@ public final class WorkHostState {
     public void setPeripheralClassEnabled(@NonNull String peripheralClass, boolean enabled) {
         if (!grants.hasPeripheral(peripheralClass)) {
             failLocal("peripheral", text("ws_err_peripheral_not_granted",
-                    "The %1$s peripheral class is not granted.", peripheralClass));
+                    "“%1$s” is off for this device on the PC.", peripheralClass));
             return;
         }
         peripheralClassEnabled.put(peripheralClass, enabled);
@@ -3878,24 +3927,28 @@ public final class WorkHostState {
     }
 
     private static void deleteQuietly(@Nullable String path) {
-        if (path == null || path.isEmpty()) return;
-        try {
-            File file = new File(path);
-            if (file.isFile()) {
-                //noinspection ResultOfMethodCallIgnored
-                file.delete();
-            }
-        } catch (RuntimeException ignored) {
-        }
+        if (path != null && !path.isEmpty()) WorkFileStore.deleteQuietly(new File(path));
     }
 
     private void reportError(String action, NativeApiException error) {
-        lastError = error.getMessage() == null
-                ? text("ws_err_action_failed", "Workstation action failed.")
-                : error.getMessage();
-        lastMessage = null;
+        // No answer is part of the lost connection, and that message already says what to do.
+        if (!("status".equals(action) && isLossOpen()
+                && error.getKind() == NativeApiException.Kind.NETWORK)) {
+            lastError = error.getMessage() == null
+                    ? text("ws_err_action_failed", "Workstation action failed.")
+                    : error.getMessage();
+            lastMessage = null;
+        }
         notifyError(action, error);
         notifyChanged();
+        askWhetherLeft(action);
+    }
+
+    /** Asks once whether the visit goes on, and lets the reason for the question stand. */
+    private void askWhetherLeft(String action) {
+        if (!action.equals(leaving) || !hasAttachment()) return;
+        leavingFailed = true;
+        askStatus(null, lastError);
     }
 
     void failLocal(String action, String message) {
@@ -3939,6 +3992,7 @@ public final class WorkHostState {
 
     private void applySessionReply(NativeWorkstation.SessionReply reply, String action) {
         if (reply.isTicket() && reply.ticket != null) {
+            leaving = null;
             NativeWorkstation.AttachmentTicket ticket = reply.ticket;
             boolean callerRelease = "handoff".equals(action) && isReleasedTicket(ticket);
             boolean disconnect = "disconnect".equals(action);
@@ -3997,6 +4051,8 @@ public final class WorkHostState {
                         attachmentEpoch, ticket.generation, filesPolicyRevision,
                         ticket.role, ticket.scope);
                 currentIdentity = newIdentity;
+                ownVisit = null;
+                lossOpen = false;
                 continuedAttachmentIdentity = continued ? newIdentity : null;
                 if (!continued && discard) notifyRetainedFilesDiscarded();
                 presentationKind = NativeWorkstation.PRESENTATION_DESKTOP.equals(ticket.scope)
@@ -4039,6 +4095,7 @@ public final class WorkHostState {
             lastMessage = null;
         }
         notifyChanged();
+        if (reply.isRefused()) askWhetherLeft(action);
     }
 
     private void applyStatus(Json.Obj json) {
@@ -4054,6 +4111,7 @@ public final class WorkHostState {
         phase = json.optString("phase", "unknown");
         ready = json.optBoolean("ready", false);
         controller = parseMember(json.optObject("controller"), 0);
+        followOwnVisit();
         // A label and join time are display metadata. Only retain a known
         // visit from the same authoritative audience, never across revisions.
         List<Member> previousViewers = previousGeneration == generation
@@ -4128,6 +4186,31 @@ public final class WorkHostState {
                 rawTelemetry.optInt("bitrate_kbps", 0),
                 rawTelemetry.optLong("sample_age_ms", 0));
         reconcileRetainedContinuityAfterStatus();
+    }
+
+    /**
+     * Right after a lost connection the PC may not have noticed it yet and names this device as
+     * before. That is neither somebody else's visit nor the end of the offer to resume.
+     */
+    private void followOwnVisit() {
+        lossOpen = false;
+        if (hasAttachment()) {
+            if (leavingFailed && isOwnVisit(controller)) leaving = null;
+            // The first entry only: a later one can belong to somebody who took over.
+            if (ownVisit == null && currentIdentity != null
+                    && "control".equals(currentIdentity.role)) {
+                ownVisit = controller;
+            }
+        } else if (retainedContinuity != null && "active".equals(phase) && isOwnVisit(controller)) {
+            lossOpen = true;
+            phase = "detached";
+            controller = null;
+        }
+    }
+
+    private boolean isOwnVisit(@Nullable Member named) {
+        return ownVisit != null && named != null && ownVisit.device.equals(named.device)
+                && ownVisit.sinceUnixMs == named.sinceUnixMs;
     }
 
     private void reconcileRetainedContinuityAfterStatus() {

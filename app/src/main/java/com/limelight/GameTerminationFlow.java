@@ -4,6 +4,7 @@
  */
 package com.limelight;
 
+import android.content.Context;
 import android.view.WindowManager;
 import android.widget.Toast;
 
@@ -43,6 +44,7 @@ final class GameTerminationFlow {
             final int portFlags, final int errorCode) {
         LimeLog.info("Stream failed");
         conn.streamFailed = true;
+        conn.setEndedWithError(true);
         final boolean packedRefused = NightjarSessionJni.isPacked444Refused(errorCode);
         final boolean transientRecoveryFailure = !packedRefused && game.streamRecovery.isRecoveryAttempt()
                 && (NightjarPolicyJni.recoveryTransientStartup(stage, portFlags, errorCode)
@@ -127,11 +129,16 @@ final class GameTerminationFlow {
         });
     }
 
-    static void connectionTerminated(Game game, GameConnection conn, final int reportedErrorCode) {
+    static void connectionTerminated(Game game, GameConnection conn, final int toldErrorCode) {
         LimeLog.info("Stream disconnected");
         game.streamTerminated = true;
         final boolean exitRequested = game.hostExitRequested;
         conn.streamFailed |= !exitRequested;
+        // Before a reconnect: the PC may have ended the stream itself meanwhile, such as a guest's.
+        final boolean askAfterSilence = toldErrorCode == -1 && !exitRequested && game.conn != null && MoonBridge.hostGaveUp();
+        final String silenceReason = askAfterSilence ? game.conn.hostFailureReason() : null;
+        final int reportedErrorCode = askAfterSilence
+                ? NightjarPolicyJni.exitCodeAfterSilence(silenceReason) : toldErrorCode;
         if (reportedErrorCode == MoonBridge.ML_ERROR_GRACEFUL_TERMINATION) {
             LimeLog.info("Connection terminated: the PC ended the stream");
         } else if (exitRequested) {
@@ -154,6 +161,7 @@ final class GameTerminationFlow {
         int[] pre = NightjarSessionJni.sessionEvaluateTermination(
                 reportedErrorCode, exitRequested, hostGone, endedSession, false, false, videoStarted, autoReconnect);
         final int errorCode = pre[0];
+        conn.setEndedWithError(!exitRequested && errorCode != MoonBridge.ML_ERROR_GRACEFUL_TERMINATION);
         final boolean mayHaveMoved = !hostGone && !exitRequested
                 && (reportedErrorCode == MoonBridge.ML_ERROR_GRACEFUL_TERMINATION
                         || NightjarPolicyJni.recoveryTransientTermination(reportedErrorCode))
@@ -164,7 +172,7 @@ final class GameTerminationFlow {
         final NativeApiClient moveClient = movedTo != null ? game.conn.nativeApiClient() : null;
         if (movedTo != null) LimeLog.info("Connection terminated: the stream moved to " + movedTo);
         final String hostFailure = !exitRequested && NightjarPolicyJni.exitHostEndedStream(errorCode)
-                && game.conn != null ? game.conn.hostFailureReason() : null;
+                && game.conn != null ? silenceReason != null ? silenceReason : game.conn.hostFailureReason() : null;
         if (hostFailure != null) LimeLog.severe("The PC reported: " + hostFailure);
         final boolean guestEnded = NativeGuests.ended(hostFailure);
 
@@ -250,7 +258,7 @@ final class GameTerminationFlow {
                     lost += "\n\n" + game.getString(R.string.network_grace_gave_up, game.prefConfig.networkGraceSeconds);
                 }
                 return lost;
-            case "no_video_traffic": return game.getResources().getString(R.string.no_video_received_error);
+            case "no_video_traffic": return noVideoText(game, game.conn != null && game.conn.sentJumboUntested());
             case "no_video_frame":
                 MediaCodecDecoderRenderer frames = game.decoderRenderer;
                 return game.getResources().getString(frames != null && frames.isPyroWaveHlgLost()
@@ -273,6 +281,12 @@ final class GameTerminationFlow {
             default:
                 return game.getResources().getString(R.string.stream_ended_by_pc_error, Game.errorCodeText(errorCode));
         }
+    }
+
+    static String noVideoText(Context context, boolean jumboUntested) {
+        String text = context.getString(R.string.no_video_received_error);
+        // The pass is used up, so the next start tests again.
+        return jumboUntested ? text + "\n\n" + context.getString(R.string.jumbo_untested_no_video) : text;
     }
 
     private static void endTerminatedStream(Game game, GameConnection conn, int errorCode, String movedTo,

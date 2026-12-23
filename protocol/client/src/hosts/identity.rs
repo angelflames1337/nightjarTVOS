@@ -15,7 +15,7 @@ use crate::http::{ClientIdentity, crypto, der};
 const IDENTITY_FILE: &str = "identity.json";
 
 /// In-memory and serialized representation of a loaded or generated client identity.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LoadedIdentity {
     pub unique_id: String,
     pub certificate_pem: String,
@@ -23,6 +23,16 @@ pub struct LoadedIdentity {
     pub certificate_der: Vec<u8>,
     pub private_key_pkcs8: Vec<u8>,
     pub persisted: bool,
+}
+
+/// Without the key, so no log line can carry it.
+impl std::fmt::Debug for LoadedIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedIdentity")
+            .field("unique_id", &self.unique_id)
+            .field("persisted", &self.persisted)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LoadedIdentity {
@@ -137,6 +147,39 @@ impl IdentityStore {
                 "{} could not be read, so it is left as it is to keep what it holds",
                 path.display()
             )));
+        }
+        let text = serde_json::to_string_pretty(identity).map_err(io::Error::other)?;
+        write_atomic(&path, text.as_bytes(), true)
+    }
+
+    /// Saves the first key of a new device, unless there is one by now: another window made its own at
+    /// the same time, and a PC may be paired with it already. Returns the one that counts. The caller
+    /// keeps other processes out meanwhile.
+    pub fn save_first(&self, identity: &IdentityFile) -> io::Result<IdentityFile> {
+        if self.read_only {
+            return Ok(identity.clone());
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(saved) = self.read_unlocked().map_err(io::Error::other)? {
+            return Ok(saved);
+        }
+        let text = serde_json::to_string_pretty(identity).map_err(io::Error::other)?;
+        write_atomic(&self.path(), text.as_bytes(), true)?;
+        Ok(identity.clone())
+    }
+
+    /// Replaces a readable `identity.json` by `identity` and keeps a copy of the old one beside it
+    /// (`identity.json.before-moonlight`). Without the copy nothing is replaced.
+    pub fn replace_identity(&self, identity: &IdentityFile) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.path();
+        let saved = self.read_unlocked().map_err(io::Error::other)?;
+        self.unreadable.check_writable(&path)?;
+        if saved.is_some() {
+            back_up(&path, "before-moonlight")?;
         }
         let text = serde_json::to_string_pretty(identity).map_err(io::Error::other)?;
         write_atomic(&path, text.as_bytes(), true)

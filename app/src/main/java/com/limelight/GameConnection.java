@@ -52,6 +52,8 @@ import com.limelight.utils.ClipboardSync;
 import com.limelight.utils.ShortcutHelper;
 import com.limelight.utils.UiHelper;
 import com.limelight.utils.WifiDiagnostics;
+import com.limelight.utils.WifiDirectListening;
+import com.limelight.utils.WifiFacts;
 
 import java.net.InetAddress;
 import java.util.Collections;
@@ -71,6 +73,8 @@ final class GameConnection {
     HostLossWatch hostLossWatch;
     private Runnable openPlaySettled;
     volatile boolean streamFailed;
+    /** The stream did not start, or ended with an error: no stream tip follows it. */
+    private volatile boolean endedWithError;
     volatile String movedAwayTo;
     long moveWatchHandle;
     Runnable moveWatchTask;
@@ -81,6 +85,8 @@ final class GameConnection {
     static final long BLE_CLOSE_WAIT_MS = 3000;
     static final long CONTROLLER_BACK_MS = 1500;
     private final Runnable sayControllerLost = this::sayControllerLost;
+    /** What {@link #tellSlowerGames} last told this connection's PC, null before. Main thread. */
+    private Boolean toldLeftToPc;
     @VisibleForTesting static final int MOVE_WATCH_READS = 50;
 
     final LaunchCurtainController launchCurtain;
@@ -90,6 +96,7 @@ final class GameConnection {
         launchCurtain = new LaunchCurtainController(game, LaunchCurtainController.NATIVE, screen -> {
             if (game.spinner == screen) game.spinner = null;
             screen.dismiss();
+            game.videoOutput.screens.look();
         }, text -> game.messages.alert(text, Toast.LENGTH_LONG),
                 () -> LaunchCurtainController.dismissOnHost(game.conn != null ? game.conn.nativeApiClient() : null));
     }
@@ -114,12 +121,32 @@ final class GameConnection {
         }
     }
 
-    private void requestHostTiming() {
-        if (game.conn == null || !game.conn.getHostDetails().caps.has(HostCapabilities.Feature.HOST_TIMING)
+    /** A new connection: the PC knows nothing of what an earlier one was told. */
+    @VisibleForTesting void requestHostTiming() {
+        toldLeftToPc = null;
+        tellSlowerGames();
+    }
+
+    /**
+     * Asks the PC for its timing of each picture, and says with it whether this device leaves evening out a game slower
+     * than the stream to the PC: when the stream starts, and again when that changed. Main thread.
+     */
+    void tellSlowerGames() {
+        ComputerDetails host = game.conn == null ? null : game.conn.getHostDetails();
+        if (host == null || !host.caps.has(HostCapabilities.Feature.HOST_TIMING)
                 || !MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_HOST_TIMING)) {
             return;
         }
-        MoonBridge.sendHostTimingRequest(true);
+        boolean leftToPc = game.decoderRenderer != null && game.decoderRenderer.leavesSlowerGamesToPc();
+        if (toldLeftToPc != null && toldLeftToPc == leftToPc
+                || !MoonBridge.sendHostTimingRequest(true, game.prefConfig.framePacing, leftToPc)) {
+            return;
+        }
+        if (leftToPc || toldLeftToPc != null) {
+            LimeLog.info(leftToPc ? "Slower games: left to the PC, which may repeat their pictures"
+                    : "Slower games: no longer left to the PC");
+        }
+        toldLeftToPc = leftToPc;
     }
 
     private void requestLinkNotice() {
@@ -183,6 +210,17 @@ final class GameConnection {
         return tv;
     }
 
+    private boolean streamsOverWifi() {
+        WifiFacts facts = game.wifiDiagnostics.latest();
+        return game.connected && facts != null && facts.onWifi();
+    }
+
+    private void tellWifiDirectStopped() {
+        if (!game.connected) return;
+        game.messages.follow(game.getString(R.string.stream_wifi_direct_stopped));
+        game.messages.follow(game.getString(R.string.stream_wifi_direct_miracast));
+    }
+
     boolean streamEnding() { return game.streamTerminated || game.exiting || game.connectionStopThread != null; }
 
     void noteVideoDisplay(Display display, boolean removed) {
@@ -208,6 +246,7 @@ final class GameConnection {
                     game.finish();
                 });
         if (screen == null) return null;
+        if (game.streamRecovery.isReconnect()) screen.followsLostStream();
         GameStreamUiSetup.readCoverInto(game, this, screen);
         return screen;
     }
@@ -345,6 +384,12 @@ final class GameConnection {
         }
     }
 
+    /** Known before the stream is taken down, which is when Home is in front again. */
+    void setEndedWithError(boolean failed) {
+        endedWithError = failed;
+        com.limelight.tips.StreamTips.failed(failed);
+    }
+
     void stopConnection() {
         if (game.conn != null) {
             ComputerDetails details = game.conn.getHostDetails();
@@ -352,8 +397,11 @@ final class GameConnection {
                 com.limelight.console.HostFeed.noteStreamEnded(details.uuid);
             }
         }
+        // The bitrate, the renderer and the settings are still the stream's.
+        if (game.connecting || game.connected || endedWithError) game.streamTips.stop(endedWithError);
         destroyMoveWatch();
         endPlayback();
+        game.menuActions.hostActions.stopSpatialSound();
         if (hostLossWatch != null) hostLossWatch.stop();
         if (openPlaySettled != null) game.bitrateHandler.removeCallbacks(openPlaySettled);
         game.adaptation.stopFoundationAbr();
@@ -382,6 +430,7 @@ final class GameConnection {
         game.adaptation.clientTookBitrate = false;
         game.bitrateHandler.removeCallbacks(game.checkReconfigure);
         game.bitrateHandler.removeCallbacks(game.updateQuality);
+        game.videoOutput.screens.stop();
         game.videoOutput.clearDecoderActions();
         if (game.adaptiveQuality != null) game.adaptiveQuality.close();
         game.adaptiveQuality = null;
@@ -604,20 +653,25 @@ final class GameConnection {
                 startStreamGuests();
                 startStreamDvr();
             }));
+            game.menuActions.hostActions.watchSpatialSound();
             game.getIntent().removeExtra(Game.EXTRA_RECOVERY_MEDIA_FAILURE);
             game.bitrateHandler.removeCallbacks(game.adaptation.sampleStreamHealth);
             game.bitrateHandler.postDelayed(game.adaptation.sampleStreamHealth, 1000);
+            game.streamTips.start();
             game.bitrateHandler.removeCallbacks(game.videoOutput.pollContentRateVote);
             if (game.prefConfig.contentRateFrameRate) game.bitrateHandler.postDelayed(game.videoOutput.pollContentRateVote, 1000);
             game.videoOutput.startRefreshSwitchPolling();
             if (game.wifiDiagnostics == null) game.wifiDiagnostics = new WifiDiagnostics(game);
             game.wifiDiagnostics.start();
+            game.wifiDirect = WifiDirectListening.create(game, isAndroidTv(), this::streamsOverWifi,
+                    () -> game.runOnUiThread(this::tellWifiDirectStopped));
             game.streamRecovery.onStreamConnected(SystemClock.elapsedRealtime());
             game.recoveryAppId = game.app.getControl() == NvApp.Control.NONE
                     ? game.app.getAppId() : game.conn.getHostDetails().runningGameId;
             game.recoveryAppUuid = game.app.getControl() == NvApp.Control.NONE
                     ? game.app.getAppUuid() : game.conn.getHostDetails().runningGameUuid;
             game.touchInput.updateGameTouchProfile();
+            game.magnifier.onStreamReady();
             game.controllerHandler.resendControllerArrivals();
             game.overlays.updateHardwareMetricsPolling();
             LimeLog.info("Stream connected");
@@ -638,7 +692,8 @@ final class GameConnection {
                 if (warning != null) {
                     boolean known = com.limelight.nvstream.http.LaunchWarning.VIRTUAL_DISPLAY_UNAVAILABLE.equals(warningCode)
                             || com.limelight.nvstream.http.LaunchWarning.VIRTUAL_DISPLAY_DISABLED_BY_CLIENT.equals(warningCode);
-                    if (known && !game.prefConfig.disableWarnings) game.messages.alert(warning, Toast.LENGTH_LONG);
+                    boolean always = com.limelight.nvstream.http.LaunchWarning.always(warningCode);
+                    if (always || known && !game.prefConfig.disableWarnings) game.messages.alert(warning, Toast.LENGTH_LONG);
                     else game.messages.note(warning);
                 }
             }

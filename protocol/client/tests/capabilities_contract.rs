@@ -122,6 +122,7 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::AwayWakeRelay => "away_wake_relay",
         Feature::StreamDoctorV2 => "stream_doctor_v2",
         Feature::LaunchCurtain => "launch_curtain",
+        Feature::HeadphoneSurround => "headphone_surround",
         Feature::HubSync => "hub_sync",
         Feature::PartyAudio => "party_audio",
         Feature::Gf16Fec => "gf16_fec",
@@ -131,6 +132,7 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::ChaChaCipher => "chacha_cipher",
         Feature::AeadAudio => "aead_audio",
         Feature::AckedLtr => "acked_ltr",
+        Feature::InputRepeat => "input_repeat",
         Feature::HdrCalibration => "hdr_calibration",
         Feature::GamepadOverride => "gamepad_override",
         Feature::WorkstationWorkspaces => "workstation_workspaces",
@@ -141,6 +143,8 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::MonitorSwitch => "monitor_switch",
         Feature::DvrDownload => "dvr_download",
         Feature::WorkstationAgent => "workstation_agent",
+        Feature::GameUpdates => "game_updates",
+        Feature::ScreenChange => "screen_change",
     }
 }
 

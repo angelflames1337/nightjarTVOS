@@ -25,9 +25,16 @@ impl Launcher {
 
     /// The app starts with a PC paired. With no pairing seen, the install comes from a version
     /// before the card and made its first pairing long ago: pairing that PC again offers nothing.
-    /// True when the settings changed and want saving.
-    pub fn paired_before_setup_card(&mut self) -> bool {
-        !std::mem::replace(&mut self.settings.setup_card_seen, true)
+    /// True when the settings changed and want saving. `nothing_saved`: it never wrote its settings,
+    /// so the Stream exit shortcut it had, the default of its time, is kept here.
+    pub fn paired_before_setup_card(&mut self, nothing_saved: bool) -> bool {
+        if std::mem::replace(&mut self.settings.setup_card_seen, true) {
+            return false;
+        }
+        if nothing_saved {
+            self.settings.gamepad_quit_combo = crate::config::GamepadQuitCombo::StartSelectLbRb;
+        }
+        true
     }
 
     /// The setup card's title and line while it shows: its PC is still paired, no device waits to
@@ -118,9 +125,20 @@ impl Launcher {
         );
         let close = round_button(ui, close, Icon::Close, tr("Dismiss"));
         self.focus_item(&close, "setup-card-dismiss", false);
-        // The button is small and stands between the top bar and the hero: egui's arrow keys pick
-        // what lies straight above or below and would pass it. A move by Up or Down from one side
-        // of the card to the other stops on it instead.
+        self.stop_on_card(ui, rect, &close);
+        ui.add_space(space::M);
+        if close.clicked() {
+            self.settings.setup_card_host = None;
+            // Its button goes with it: a controller goes on at the page's first item.
+            self.focus_screen |= close.has_focus();
+        }
+        close.clicked()
+    }
+
+    /// A card's buttons are small and stand between the stage and the shelves: egui's arrow keys pick
+    /// what lies straight above or below and would pass them. A move by Up or Down from one side of the
+    /// card at `rect` to the other stops on its button `entry` instead.
+    pub(super) fn stop_on_card(&mut self, ui: &Ui, rect: Rect, entry: &Response) {
         let focused = ui
             .ctx()
             .memory(|m| m.focused())
@@ -131,18 +149,11 @@ impl Launcher {
                 || (from.bottom() <= rect.top() && now.top() >= rect.bottom());
             if crossed && matches!(self.dialog, Dialog::None) && !egui::Popup::is_any_open(ui.ctx())
             {
-                close.request_focus();
+                entry.request_focus();
             }
         }
         if ui.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowDown)) {
             self.setup_card_from = focused;
         }
-        ui.add_space(space::M);
-        if close.clicked() {
-            self.settings.setup_card_host = None;
-            // Its button goes with it: a controller goes on at the page's first item.
-            self.focus_screen |= close.has_focus();
-        }
-        close.clicked()
     }
 }

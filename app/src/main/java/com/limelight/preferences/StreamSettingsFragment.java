@@ -49,6 +49,8 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     final Map<String, Preference> allPreferences = new HashMap<>();
     /** The category each setting belongs to, so a setting taken out of it can go back to its place. */
     final Map<String, PreferenceGroup> homes = new HashMap<>();
+    private final Map<String, Integer> orders = new HashMap<>();
+    private List<PreferenceCategory> essentialGroups;
     /** Settings that do not apply right now: out of the list and out of search. */
     final Set<String> hidden = new HashSet<>();
     /** Settings behind Customize or their section's More row while it is closed: out of the list, still found by search. */
@@ -121,8 +123,6 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 }
                 searchSummariesStale = true;
                 refreshState();
-                // Show debug settings, or a changed Debug setting, adds or removes Debug's chip.
-                if (screen != null) screen.ui.updateChips();
                 if (PreferenceConfiguration.USB_FORWARDING_PREF_STRING.equals(key)) {
                     com.limelight.binding.usb.UsbForwarding.syncPersistentPermission(getActivity());
                 }
@@ -148,6 +148,8 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         }
         StreamSettings activity = (StreamSettings) getActivity();
         if (activity == null) return;
+        // The same list shows another page now.
+        activity.listedPage = activity.shownPage();
         if (!"simple".equals(newSection) || !activity.searchQuery.isEmpty()) dismissRecommendedReset();
         SharedPreferences prefs = getPreferenceManager().getSharedPreferences();
         if (refreshOptions) {
@@ -251,12 +253,33 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         else hidden.add(key);
     }
 
-    private void place(String key, boolean attached) {
+    /** Puts a row into its own category, or into its group on Essentials, which shows rows of several sections; or out of both. */
+    private void place(String key, boolean attached, boolean essentials) {
         Preference pref = allPreferences.get(key);
         PreferenceGroup home = homes.get(key);
         if (pref == null || home == null) return;
-        if (attached) home.addPreference(pref);
-        else home.removePreference(pref);
+        int index = SettingsEssentials.KEYS.indexOf(key);
+        PreferenceGroup borrowed = index < 0 ? null : essentialGroups().get(SettingsEssentials.groupOf(key));
+        PreferenceGroup target = !attached ? null : essentials ? borrowed : home;
+        if (home != target) home.removePreference(pref);
+        if (borrowed != null && borrowed != target) borrowed.removePreference(pref);
+        if (target == null || target.findPreference(key) == pref) return;
+        // Rows stand in their order in XML, on Essentials in the order they are listed there.
+        pref.setOrder(essentials ? index : orders.get(key));
+        target.addPreference(pref);
+    }
+
+    /**
+     * The groups of the Essentials page, made once. A row takes its preference manager, which reads and stores its value, from the
+     * group it is put into, so the groups get theirs from a screen before they hold any row.
+     */
+    List<PreferenceCategory> essentialGroups() {
+        if (essentialGroups == null) {
+            essentialGroups = SettingsEssentials.groups(getActivity());
+            PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(getActivity());
+            for (PreferenceCategory group : essentialGroups) screen.addPreference(group);
+        }
+        return essentialGroups;
     }
 
     /**
@@ -283,6 +306,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         boolean controllers = SettingRules.controllersOn(prefs);
         for (String key : SettingRules.CONTROLLER_ROWS) setShown(key, controllers);
         boolean controllerMouse = SettingRules.controllerMouseApplies(prefs);
+        setShown("radial_wheel_places", SettingRules.radialWheelApplies(prefs));
         setShown("analog_scrolling", controllerMouse);
         setShown("checkbox_mouse_emulation_fixed_step", controllerMouse);
         setShown(PreferenceConfiguration.MOUSE_EMULATION_SENSITIVITY_PREF_STRING, controllerMouse);
@@ -292,6 +316,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         for (String key : SettingRules.ON_SCREEN_ROWS) setShown(key, onScreen);
         boolean mic = SettingRules.micOn(prefs);
         for (String key : SettingRules.MIC_ROWS) setShown(key, mic);
+        setShown(SettingRules.MIC_HAND_BACK, com.limelight.binding.audio.MicrophoneHandBack.offered(context));
         boolean audioHaptics = prefs.getBoolean(PreferenceConfiguration.AUDIO_HAPTICS_PREF_STRING, false);
         for (String key : SettingRules.AUDIO_HAPTICS_ROWS) setShown(key, audioHaptics);
         // The rows that do nothing in this mode or on this device leave the list but not search, and a changed value
@@ -379,14 +404,13 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         }
         boolean essentials = SettingsEssentials.showing(activity);
         for (Map.Entry<PreferenceCategory, List<Preference>> entry : searchCategories.entrySet()) {
-            boolean compact = essentials && SettingsEssentials.includesGroup(entry.getKey().getKey());
             for (Preference pref : entry.getValue()) {
                 String key = pref.getKey();
                 if (SettingsPreviews.HDR.equals(key)) {
                     pref.setLayoutResource(essentials ? R.layout.settings_preference : R.layout.settings_preference_preview);
                 }
-                boolean included = compact ? SettingsEssentials.KEYS.contains(key) : !folded.contains(key);
-                place(key, included && !hidden.contains(key) && !idle.contains(key));
+                boolean included = essentials ? SettingsEssentials.KEYS.contains(key) : !folded.contains(key);
+                place(key, included && !hidden.contains(key) && !idle.contains(key), essentials);
             }
         }
         if (attachGroups) {
@@ -399,12 +423,15 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         String section = StreamSettings.normalizeSection(getArguments() == null ? null : getArguments().getString(ARG_SECTION));
         PreferenceScreen screen = getPreferenceScreen();
         if (section == null || screen == null || !((StreamSettings) getActivity()).searchQuery.isEmpty()) return;
-        for (String key : SettingsEssentials.SECTION.equals(section) ? SettingsEssentials.GROUPS : StreamSettings.SECTIONS.get(section)) {
-            Preference group = allPreferences.get(key);
+        List<Preference> groups = new ArrayList<>();
+        if (SettingsEssentials.SECTION.equals(section)) groups.addAll(essentialGroups());
+        else for (String key : StreamSettings.SECTIONS.get(section)) groups.add(allPreferences.get(key));
+        for (Preference group : groups) {
             if (!(group instanceof PreferenceGroup)) continue;
             if (((PreferenceGroup) group).getPreferenceCount() > 0) screen.addPreference(group);
             else screen.removePreference(group);
         }
+        StreamSettingsChrome.spaceGroups(screen);
     }
 
     /** What this device offers, asked once: Android answers the same until it updates. */
@@ -542,10 +569,14 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
             searchSummariesStale = true;
         }
         updateSimpleScreenSummary();
-        // Microphone access can be withdrawn in Android settings; the switch follows it.
+        // The PIN lock's own page is one of the places the player comes back from.
+        StreamSettingsRowBindings.showGamesOutside(this);
+        // Microphone access can be withdrawn in Android settings; the switch follows it, but not a permission the person
+        // gave back themselves, which the screen has just asked for again.
         SwitchPreference mic = (SwitchPreference) findPreference(PreferenceConfiguration.ENABLE_MIC_PREF_STRING);
         boolean micRevoked = false;
-        if (mic != null && mic.isChecked() && !hasMicPermission()) {
+        if (mic != null && mic.isChecked() && !hasMicPermission()
+                && !com.limelight.binding.audio.MicrophoneHandBack.isAsking()) {
             mic.setChecked(false);
             showMicPermissionDenied();
             micRevoked = true;
@@ -576,7 +607,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         StreamSettings activity = (StreamSettings) getActivity();
         ListView list = getView().findViewById(android.R.id.list);
         if (list == null) return;
-        StreamSettingsChrome.linkListToSearch(list, activity.findViewById(R.id.settings_search));
+        activity.ui.linkLists();
         if (activity.searchResultKey != null) {
             String key = activity.searchResultKey;
             boolean focus = activity.focusRow;
@@ -761,7 +792,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         }
         ListPreference codec = (ListPreference) findPreference("video_format");
         StreamSettingsSearchAndSummaries.updateCodecSummary(this, codec, codec.getValue(), hdr.isChecked());
-        StreamSettingsChrome.stylePreferences(screen, getActivity());
+        StreamSettingsChrome.stylePreferences(screen);
         for (int i = 0; i < screen.getPreferenceCount(); i++) {
             PreferenceCategory category = (PreferenceCategory) screen.getPreference(i);
             List<Preference> preferences = new ArrayList<>();
@@ -771,6 +802,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 preferences.add(pref);
                 allPreferences.put(pref.getKey(), pref);
                 homes.put(pref.getKey(), category);
+                orders.put(pref.getKey(), pref.getOrder());
             }
             // A group whose settings this device cannot use is left out entirely.
             if (!preferences.isEmpty()) {

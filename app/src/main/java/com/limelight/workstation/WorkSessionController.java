@@ -7,10 +7,12 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.limelight.R;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiException;
 import com.limelight.nativeapi.NativeWorkstation;
@@ -99,6 +101,11 @@ public final class WorkSessionController implements WorkHostState.Listener {
     private static final Map<WorkHostState, WeakReference<WorkSessionController>> ACTIVE_BY_STATE =
             Collections.synchronizedMap(new WeakHashMap<>());
 
+    /** Whether any Workstation session is open, also one paused under a file picker or another screen. */
+    public static boolean isAnyLive() {
+        return !ACTIVE_BY_STATE.isEmpty();
+    }
+
     /** Returns the live controller owning {@code state}, or null when none is bound. */
     @Nullable
     public static WorkSessionController forState(@Nullable WorkHostState state) {
@@ -108,6 +115,8 @@ public final class WorkSessionController implements WorkHostState.Listener {
     }
 
     private static final long POLL_INTERVAL_MS = 4;
+    private static final long LOSS_ASK_AGAIN_MS = 2_000L;
+    private static final long LOSS_ASK_AGAIN_MOST_MS = 10_000L;
     private static final long AGENT_POLL_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(1500L);
     private static final long AGENT_SAFETY_SHUTDOWN_TIMEOUT_MS = 5_000L;
     private static final long AGENT_TAKEOVER_SHUTDOWN_TIMEOUT_MS = 20_000L;
@@ -143,6 +152,8 @@ public final class WorkSessionController implements WorkHostState.Listener {
     private final WorkVideoDecoder videoDecoder;
     private final WorkAudioPlayer audioPlayer;
     private final WorkClipboardBridge clipboardBridge;
+    /** The connection was lost, and what came from Work stays until resuming it is over. */
+    private boolean clipboardKeptToResume;
     private final WorkWebAuthnBridge webAuthnBridge;
     private final Host host;
     @Nullable private final byte[] hostCertDer;
@@ -738,12 +749,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
         return presentation;
     }
 
-    public boolean isPolling() {
-        synchronized (pollLock) {
-            return pollFuture != null && !pollFuture.isCancelled();
-        }
-    }
-
     /** Testable seam around {@link ParcelFileDescriptor#adoptFd(int)} for JVM unit tests. */
     interface FdAdopter {
         @Nullable ParcelFileDescriptor adopt(int rawFd);
@@ -755,6 +760,56 @@ public final class WorkSessionController implements WorkHostState.Listener {
         this.fdAdopter = adopter;
     }
 
+    /** Runs a step on the main thread after a delay. */
+    interface Later {
+        void run(@NonNull Runnable step, long delayMs);
+    }
+
+    private Later later = this::runLater;
+    private boolean askingAgain;
+    private int askedAgain;
+
+    void setLaterForTest(@NonNull Later later) {
+        this.later = later;
+    }
+
+    private void runLater(@NonNull Runnable step, long delayMs) {
+        if (transportExecutor == null || transportExecutor.isShutdown()) return;
+        try {
+            transportExecutor.schedule(() -> runOnMain(step), delayMs, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException closing) {
+            // Work is being closed, so nobody waits for the answer.
+        }
+    }
+
+    /**
+     * The network is away, or the PC hasn't noticed the lost connection yet: ask, less and less
+     * often, until its status says what became of Work. Each answer and each failure leads here
+     * again. A question before that would only make the answer on its way worthless, so none is
+     * asked while another one is open, whoever asked it.
+     */
+    private void askAgainAfterLoss() {
+        if (!state.isLossOpen()) {
+            askedAgain = 0;
+            return;
+        }
+        if (askingAgain || released) return;
+        askingAgain = true;
+        long delayMs = Math.min(LOSS_ASK_AGAIN_MS << Math.min(askedAgain, 8), LOSS_ASK_AGAIN_MOST_MS);
+        later.run(() -> {
+            askingAgain = false;
+            // In the background nothing is asked; coming back asks anyway.
+            if (released || paused || !state.isLossOpen() || state.isStatusAsked()) return;
+            askedAgain++;
+            state.refreshStatus();
+        }, delayMs);
+    }
+
+    /** Whether Work is attached or offers to resume. */
+    public boolean isKept() {
+        return state.hasAttachment() || state.hasRetainedResumeState();
+    }
+
     /** Test seam to toggle post-transition authenticated status refreshes deterministically. */
     void setRefreshStatusAfterTransitionsForTest(boolean enabled) {
         refreshStatusAfterTransitions = enabled;
@@ -764,14 +819,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
     void setAgentShutdownTimeoutsForTest(long safetyMs, long takeoverMs) {
         agentSafetyShutdownTimeoutMs = Math.max(1L, safetyMs);
         agentTakeoverShutdownTimeoutMs = Math.max(1L, takeoverMs);
-    }
-
-    /** Refreshes authenticated host status first and then resumes with the fresh baseline. */
-    public void reconnectWithFreshStatus() {
-        if (!requireControl("resume")) return;
-        pendingAction = "resume";
-        suppressedTicket = null;
-        state.refreshStatusThen(state::resume);
     }
 
     private void syncShortcutModeFromPreferences() {
@@ -1092,10 +1139,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
         return latestAgentFeedback;
     }
 
-    public boolean isAgentFeedbackError() {
-        return latestAgentFeedbackError;
-    }
-
     public void addAgentStatusListener(@NonNull AgentStatusListener listener) {
         if (listener == null) return;
         agentListeners.addIfAbsent(listener);
@@ -1368,16 +1411,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
                 status.panicHotkeyRegistered ? status.panicHotkey : "", items);
     }
 
-    /** Reads the optional read-only routes once a controller is attached. */
-    public void refreshOptionalState() {
-        if (!projected || !state.hasAttachment()) return;
-        state.refreshDisplays();
-        state.refreshApps();
-        state.refreshViewers();
-        state.refreshPeripherals();
-        state.refreshManage();
-    }
-
     public void applyStatusJson(@NonNull Json.Obj status) {
         state.applyStatusJson(status);
     }
@@ -1503,7 +1536,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
         if (!state.grants().terminal) {
             NativeApiException denied = new NativeApiException(
                     NativeApiException.Kind.INVALID_ARGUMENT,
-                    "The terminal grant is required for the integrated terminal.");
+                    "“Integrated terminal” must be on for this device to use the terminal.");
             host.onWorkError("terminal", denied);
             return;
         }
@@ -1516,10 +1549,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
 
     public void revokeBrowserGrant(@NonNull String token) {
         act("browser grant", () -> state.revokeBrowserGrant(token));
-    }
-
-    public void clearIssuedBrowserGrant() {
-        act("browser grant", state::clearIssuedBrowserGrant);
     }
 
     /**
@@ -1699,7 +1728,8 @@ public final class WorkSessionController implements WorkHostState.Listener {
         failPendingPresentationOnInterruption();
         inputRouter.releaseHeldInput();
         webAuthnBridge.onBackground();
-        clearLiveMediaOnLoss();
+        // A file picker, a permission dialog or a new form of the screen. Leaving Work releases it.
+        stopLiveMedia();
         if (boundPrimarySurface != null) boundPrimarySurface.setBlanked(true);
         if (presentation != null) {
             presentation.setBlanked(true);
@@ -1823,7 +1853,8 @@ public final class WorkSessionController implements WorkHostState.Listener {
         manualInputReleased = false;
         releasedByFocusLoss = false;
         focusRegainedWhilePaused = false;
-        clearLiveMediaOnLoss();
+        if (bridge.supportsReconnect()) stopLiveMediaToResume();
+        else clearLiveMediaOnLoss();
         inputRouter.releaseHeldInput();
         if (bridge.supportsReconnect()) {
             stopPollLoop();
@@ -2061,23 +2092,23 @@ public final class WorkSessionController implements WorkHostState.Listener {
             if (upload) {
                 if (!state.grants().canClipboardWrite()) {
                     return str("ws_err_clipboard_write_denied",
-                            "Clipboard write is not granted on the host.");
+                            "“Write clipboard” is off for this device on the PC.");
                 }
                 return str("ws_err_files_write_denied",
-                        "Files write access is not granted on the host.");
+                        "“Write files” is off for this device on the PC.");
             }
             if (!state.grants().canClipboardRead()) {
                 return str("ws_err_clipboard_read_denied",
-                        "Clipboard read is not granted on the host.");
+                        "“Read clipboard” is off for this device on the PC.");
             }
             return str("ws_err_files_read_denied",
-                    "Files read access is not granted on the host.");
+                    "“Read files” is off for this device on the PC.");
         }
         return upload
                 ? str("ws_err_files_write_denied",
-                        "Files write access is not granted on the host.")
+                        "“Write files” is off for this device on the PC.")
                 : str("ws_err_files_read_denied",
-                        "Files read access is not granted on the host.");
+                        "“Read files” is off for this device on the PC.");
     }
 
     private boolean downloadAllowed(boolean clipboard) {
@@ -2983,7 +3014,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
                 state.supportsPenInput(), state.supportsClipboardImages(),
                 state.supportsFilesDownload(), state.supportsFileCancel(), state.supportsMultiApp(),
                 state.supportsMicrophone(), state.supportsDesktopPresentation(),
-                tabletGranted);
+                state.supportsWindowEnd(), tabletGranted);
     }
 
     private void drainPollEvents() {
@@ -3023,6 +3054,9 @@ public final class WorkSessionController implements WorkHostState.Listener {
             }
         } else if ("video_bound".equals(event)) {
             videoHostStopped = false;
+        } else if ("video_waiting".equals(event) && bridge.isNoWindowOpen()
+                && !videoDecoder.isBlanked()) {
+            videoDecoder.clear();
         }
         if (deferred == null) handleSinglePollEvent(event, service);
         else deferred.add(new String[]{event, service});
@@ -3062,6 +3096,13 @@ public final class WorkSessionController implements WorkHostState.Listener {
                         str("ws_err_full_desktop_refused",
                                 "Host presentation could not switch to full desktop."));
             }
+            return;
+        }
+        if ("video_waiting".equals(event)) {
+            // The host has no new picture yet. The native session asks again on its own, and
+            // sound, clipboard and files go on.
+            inputRequested = false;
+            failPendingPresentationOnInterruption();
             return;
         }
         if ("bound".equals(event) && "input".equals(service)) {
@@ -3105,7 +3146,9 @@ public final class WorkSessionController implements WorkHostState.Listener {
             stopMicrophoneCapture();
         }
         if ((isStopped || isRefused) && "clipboard".equals(service)) {
-            clipboardBridge.detach();
+            // Stopped is also the answer to our own pause; without the permission the next sync clears.
+            if (isRefused) clipboardBridge.detach();
+            else clipboardBridge.pause();
             clipboardRequested = false;
             lastClipboardRead = false;
             lastClipboardWrite = false;
@@ -3131,6 +3174,11 @@ public final class WorkSessionController implements WorkHostState.Listener {
         if (released || paused) return;
         boolean attached = bridge.isConnected() && state.hasAttachment()
                 && !state.isDetached() && !state.isBlocked() && !state.isEnded();
+        boolean noWindow = attached && bridge.isNoWindowOpen();
+        if (boundPrimarySurface != null) {
+            boundPrimarySurface.setBlankMessage(
+                    noWindow ? str("ws_no_window", "No window open in Work") : null);
+        }
         boolean inputReleased = state.isInputReleased();
         if (!attached) {
             videoRequested = false;
@@ -3154,7 +3202,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
         }
 
         // 2. Focused presented surface input negotiation (BeginInput) — only after rendered frame.
-        if (attached && !inputReleased && state.grants().control && !inputHostStopped
+        if (attached && !noWindow && !inputReleased && state.grants().control && !inputHostStopped
                 && !inputRequested && !bridge.isInputLive() && !bridge.isNegotiationInFlight()) {
             long[] target = resolvePresentedInputTarget();
             if (target != null) {
@@ -3236,7 +3284,13 @@ public final class WorkSessionController implements WorkHostState.Listener {
             if (clipboardRequested && attached && !inputReleased) {
                 bridge.controlChannel("{\"op\":\"stop_clipboard\"}");
             }
-            clipboardBridge.detach();
+            if (clipboardKeptToResume || (attached && liveControl && state.grants().canClipboardRead())) {
+                clipboardBridge.pause();
+            } else {
+                clipboardBridge.detach();
+            }
+            // The permission went away or the exchange was turned off, not only the focus.
+            if (attached && !inputReleased) clipboardBridge.startSession();
             clipboardRequested = false;
             lastClipboardRead = false;
             lastClipboardWrite = false;
@@ -3271,7 +3325,8 @@ public final class WorkSessionController implements WorkHostState.Listener {
                     lastClipboardFilesWrite = filesWrite;
                 }
             }
-            clipboardBridge.updateGrants(read, write);
+            clipboardBridge.updateGrants(read, write, state.grants().canClipboardRead());
+            clipboardBridge.catchUp(System.nanoTime() / 1_000_000L);
         }
 
         // 5. Microphone capture (generation-owned and capability-gated).
@@ -3494,7 +3549,9 @@ public final class WorkSessionController implements WorkHostState.Listener {
         if (!state.supportsClipboardImages()) return;
         byte[] rgba = image.rgba();
         try {
-            bridge.copyClipboardImage(image.width, image.height, rgba);
+            if (!bridge.copyClipboardImage(image.width, image.height, rgba)) {
+                clipboardBridge.localCopyNotSent();
+            }
         } finally {
             java.util.Arrays.fill(rgba, (byte) 0);
             image.wipe();
@@ -3506,7 +3563,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
         if (!bridge.isConnected() || state.isInputReleased()) return;
         if (!state.hasLiveControlAttachment() || !state.grants().canClipboardWrite()
                 || !state.clipboardWriteEnabled()) return;
-        bridge.copyClipboardText(text);
+        if (!bridge.copyClipboardText(text)) clipboardBridge.localCopyNotSent();
     }
 
     private void onLocalInputReleased() {
@@ -3522,7 +3579,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
         clipboardStopRebindAttempts = 0;
         webAuthnBridge.onBackground();
         audioPlayer.clear();
-        clipboardBridge.detach();
+        clipboardBridge.pause();
         stopMicrophoneCapture();
         microphoneRequested = false;
         microphoneBound = false;
@@ -3530,7 +3587,30 @@ public final class WorkSessionController implements WorkHostState.Listener {
         microphoneHostStopped = false;
     }
 
+    /**
+     * The connection is gone, but Work offers to resume: nobody has left it, so its copies stay,
+     * unless somebody had asked to leave and only the PC's answer was missing.
+     */
+    private void stopLiveMediaToResume() {
+        if (state.isLeaving()) {
+            clearLiveMediaOnLoss();
+            return;
+        }
+        stopLiveMedia();
+        clipboardKeptToResume = true;
+    }
+
     private void clearLiveMediaOnLoss() {
+        stopLiveMedia();
+        clearClipboard();
+    }
+
+    private void clearClipboard() {
+        clipboardKeptToResume = false;
+        clipboardBridge.detach();
+    }
+
+    private void stopLiveMedia() {
         videoRequested = false;
         videoBound = false;
         videoHostStopped = false;
@@ -3563,8 +3643,11 @@ public final class WorkSessionController implements WorkHostState.Listener {
         webAuthnBridge.onConnectionLost();
         audioPlayer.clear();
         videoDecoder.clear();
-        clipboardBridge.detach();
-        if (boundPrimarySurface != null) boundPrimarySurface.setBlanked(true);
+        clipboardBridge.pause();
+        if (boundPrimarySurface != null) {
+            boundPrimarySurface.setBlankMessage(null);
+            boundPrimarySurface.setBlanked(true);
+        }
         if (presentation != null) presentation.setBlanked(true);
     }
 
@@ -3680,6 +3763,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
                     handleFileEvent(ev);
                 }
                 if (paused) return;
+                if (bridge.takeWindowFailing()) showWindowFailing();
                 syncExternalSurfaceIncarnations(surfaces);
                 syncLiveMediaGrants();
                 maybeFlushPendingClipboardFileOp();
@@ -3694,6 +3778,13 @@ public final class WorkSessionController implements WorkHostState.Listener {
         }
     }
 
+    /** Says why a window stands still. The native session keeps asking for it on its own. */
+    private void showWindowFailing() {
+        Context context = appContext;
+        if (context == null) return;
+        Toast.makeText(context, R.string.ws_window_failing, Toast.LENGTH_LONG).show();
+    }
+
     private void stopPollLoop() {
         synchronized (pollLock) {
             if (pollFuture != null) {
@@ -3701,24 +3792,6 @@ public final class WorkSessionController implements WorkHostState.Listener {
                 pollFuture = null;
             }
         }
-    }
-
-    /**
-     * Opens one published application surface in a freeform window where Android supports it,
-     * otherwise opens the in-app {@link WorkWindowSwitcher}. Display surfaces are left to
-     * {@link WorkPresentation}.
-     */
-    public boolean openSurface(@NonNull WorkSessionBridge.Surface surface) {
-        if (surface == null || !surface.isApplication()) return false;
-        Context context = host.context();
-        WorkWindowSwitcher switcher = host.windowSwitcher();
-        if (context != null) {
-            return WorkFreeformLauncher.launchOrSwitch(context, surface.appId, null, switcher);
-        }
-        if (switcher != null) {
-            switcher.show();
-        }
-        return false;
     }
 
     // ------------------------------------------------------------------
@@ -3760,6 +3833,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
             inputRouter.releaseHeldInput();
         }
         syncAttachment();
+        askAgainAfterLoss();
         syncInputReleased();
         if (projected && host.primarySurfaceHost() != null) {
             bindPrimarySurfaceHost(host.primarySurfaceHost());
@@ -3908,6 +3982,12 @@ public final class WorkSessionController implements WorkHostState.Listener {
             host.onWorkError(action, error);
             return;
         }
+        if (error.getKind() == NativeApiException.Kind.NETWORK && !bridge.isConnected()
+                && state.hasRetainedResumeState()) {
+            // Still the same lost network. Work goes on at the PC, and the offer to resume stays.
+            host.onWorkError(action, error);
+            return;
+        }
         // A request that got no answer on a weak network, or that this device gave up itself, says nothing about the
         // session while its own connection is up. When that goes too, the transport loss keeps it for a resume.
         if ((error.isUnreachable() && !bridge.isConnected())
@@ -3958,6 +4038,11 @@ public final class WorkSessionController implements WorkHostState.Listener {
                 && !ticket.token.isEmpty();
         if (!hold) {
             attachingTicket = null;
+            // Work was ended, disconnected or taken over instead of resumed, or the PC withdrew the permission.
+            if (clipboardKeptToResume && (releasedAck || !state.isDetached()
+                    || !state.grants().canClipboardRead())) {
+                clearClipboard();
+            }
             if (disconnectRetention && attachedTicket != null) {
                 stopPollLoop();
                 clearLiveMediaOnLoss();
@@ -3990,7 +4075,7 @@ public final class WorkSessionController implements WorkHostState.Listener {
                     && !releasedAck && !handoffOrDisconnect && state.isDetached()) {
                 // Reconnectable transport loss: keep resumable downloads and native handle alive.
                 stopPollLoop();
-                clearLiveMediaOnLoss();
+                stopLiveMediaToResume();
                 inputRouter.releaseHeldInput();
                 attachedTicket = null;
                 attachedPhase = null;
@@ -4080,6 +4165,8 @@ public final class WorkSessionController implements WorkHostState.Listener {
             return;
         }
         attachedTicket = token;
+        clipboardKeptToResume = false;
+        clipboardBridge.startSession();
         suppressedTicket = null;
         attachedRevision = state.revision();
         attachedPhase = state.phase();

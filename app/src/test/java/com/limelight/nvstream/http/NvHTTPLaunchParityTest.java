@@ -2,6 +2,7 @@
 package com.limelight.nvstream.http;
 
 import com.limelight.nvstream.ConnectionContext;
+import com.limelight.nvstream.ConnectionStartup;
 import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.utils.ClipboardSync;
@@ -13,8 +14,6 @@ import java.io.InputStream;
 import java.io.StringReader;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.security.PrivateKey;
-import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -55,12 +54,7 @@ public class NvHTTPLaunchParityTest {
 
     private NvHTTP http() throws IOException {
         return new NvHTTP(new ComputerDetails.AddressTuple("192.0.2.1", 47989), 47984,
-                "1234567890abcdef", null, new LimelightCryptoProvider() {
-            public X509Certificate getClientCertificate() { return null; }
-            public PrivateKey getClientPrivateKey() { return null; }
-            public byte[] getPemEncodedClientCertificate() { return new byte[0]; }
-            public String encodeBase64String(byte[] data) { return ""; }
-        });
+                "1234567890abcdef", null, ConnectionStartup.crypto());
     }
 
     private String fixture(String name) throws Exception {
@@ -173,6 +167,53 @@ public class NvHTTPLaunchParityTest {
         }
         assertTrue(new StreamConfiguration.Builder().setRateChange(true).build().getRateChange());
         assertFalse(new StreamConfiguration.Builder().build().getRateChange());
+    }
+
+    /** A foldable names its other screen only to a PC that offers it; every other launch stays as it was. */
+    @Test
+    public void theOtherScreenIsNamedOnlyToAPcThatOffersIt() throws Exception {
+        for (String server : new String[] {"sunshine", "apollo", "vibepollo", "gamestream", "butterpollo",
+                "rubylight", "rubylight-30"}) {
+            ConnectionContext context = foldContext(TestHosts.fixture(server + "-serverinfo.xml"), null);
+            String plain = NvHTTP.getLaunchQuery(context, 42, false);
+            context = foldContext(context.hostCaps, new int[] {2448, 1848});
+            assertEquals(server, plain, NvHTTP.getLaunchQuery(context, 42, false));
+            assertFalse(server, NvHTTP.asksScreenChange(context));
+        }
+
+        HostCapabilities offered = HostCapabilities.fromServerInfo(fixture("rubylight-30-serverinfo.xml")
+                .replace("</root>", "<ScreenChangeVersion>1</ScreenChangeVersion></root>"));
+        assertTrue(offered.has(HostCapabilities.Feature.SCREEN_CHANGE));
+        String plain = NvHTTP.getLaunchQuery(foldContext(offered, null), 42, false);
+        assertFalse(plain.contains("rlScreenChange") || plain.contains("rlOtherScreen"));
+        assertFalse(NvHTTP.asksScreenChange(foldContext(offered, null)));
+
+        ConnectionContext asked = foldContext(offered, new int[] {2448, 1848});
+        String query = NvHTTP.getLaunchQuery(asked, 42, false);
+        assertTrue(query, query.contains("&rlScreenChange=1&rlOtherScreen=2448x1848&"));
+        assertEquals(plain, query.replace("&rlScreenChange=1&rlOtherScreen=2448x1848", ""));
+        assertTrue(NvHTTP.asksScreenChange(asked));
+
+        // A stream launched at a reduced size has no screen's size to name a second one beside.
+        asked.negotiatedWidth = 1280;
+        asked.negotiatedHeight = 720;
+        assertFalse(NvHTTP.getLaunchQuery(asked, 42, false).contains("rlOtherScreen"));
+        // The PC's own monitor keeps its size.
+        ConnectionContext physical = foldContext(offered, new int[] {2448, 1848});
+        physical.hostDisplay = HostDisplayChoice.PHYSICAL;
+        boolean choosesDisplay = offered.has(HostCapabilities.Feature.HOST_DISPLAY_MODES);
+        assertEquals(!choosesDisplay, NvHTTP.asksScreenChange(physical));
+    }
+
+    private ConnectionContext foldContext(HostCapabilities caps, int[] other) throws Exception {
+        ConnectionContext context = context("rubylight-serverinfo.xml");
+        context.hostCaps = caps;
+        context.streamConfig = new StreamConfiguration.Builder().setApp(new NvApp("Game", 42, false))
+                .setResolution(1972, 1248).setRefreshRate(120).setLaunchRefreshRate(120)
+                .setVirtualDisplay(true, 100).setOtherScreen(other).build();
+        context.negotiatedWidth = 1972;
+        context.negotiatedHeight = 1248;
+        return context;
     }
 
     @Test

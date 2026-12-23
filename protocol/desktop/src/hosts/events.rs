@@ -1,5 +1,8 @@
 //! The workers' answers, applied on the UI thread: `Hosts::drain` and what each answer changes in the list.
 
+use nightjar_policy::hosts::drop_former_addresses;
+
+use super::found::MOST_ADDRESSES;
 use super::*;
 
 impl Hosts {
@@ -206,13 +209,22 @@ impl Hosts {
                     addresses,
                     port,
                 } => changed |= self.apply_discovery(name, addresses, port),
-                Event::Remote { id, result } => match result {
-                    Ok(Some(address)) => changed |= self.apply_remote_address(id, address),
-                    Ok(None) => {
-                        eprintln!("nightjar: STUN: no answer, the PC has no remote address yet")
+                Event::Remote { id, result } => {
+                    let waiting = self.wan_waiting.take().unwrap_or_default();
+                    let answer = result.as_ref().ok().copied().flatten();
+                    self.wan = Some((Instant::now(), answer));
+                    match result {
+                        Ok(Some(address)) => {
+                            for id in std::iter::once(id).chain(waiting) {
+                                changed |= self.apply_remote_address(id, address);
+                            }
+                        }
+                        Ok(None) => {
+                            eprintln!("nightjar: STUN: no answer, the PC has no remote address yet")
+                        }
+                        Err(e) => eprintln!("nightjar: STUN failed: {e}"),
                     }
-                    Err(e) => eprintln!("nightjar: STUN failed: {e}"),
-                },
+                }
                 Event::Invited { result, .. } => {
                     let applied = result
                         .and_then(|redeemed| self.apply_invite(&redeemed).map(|id| (redeemed, id)));
@@ -326,7 +338,6 @@ impl Hosts {
                     if !matches!(host.art.get(&app), Some(Art::Ready(_))) {
                         continue;
                     }
-                    let amb_id = host.ambient.get(&app).map(egui::TextureHandle::id);
                     let Some(Art::Ready(texture)) = Arc::make_mut(&mut host.art).get_mut(&app)
                     else {
                         unreachable!()
@@ -337,7 +348,7 @@ impl Hosts {
                         image,
                         egui::TextureOptions::LINEAR,
                     );
-                    crate::ambient::rebind_art(ctx, old_art_id, sharp.id(), amb_id);
+                    crate::ambient::rebind_art(ctx, old_art_id, sharp.id());
                     *texture = sharp;
                     match sized {
                         Some(sized) => {
@@ -355,6 +366,7 @@ impl Hosts {
                     app,
                     version,
                     image,
+                    prepared,
                 } => {
                     let frame = self.art_frame;
                     let mut landed = None;
@@ -369,6 +381,9 @@ impl Hosts {
                                     image,
                                     egui::TextureOptions::LINEAR,
                                 );
+                                if let Some(prepared) = prepared {
+                                    crate::ambient::register_prepared(ctx, texture.id(), prepared);
+                                }
                                 landed = Some(texture.id());
                                 Art::Ready(texture)
                             }
@@ -407,7 +422,6 @@ impl Hosts {
                     app,
                     version,
                     image,
-                    ambient,
                     prepared,
                     sized,
                 } => {
@@ -422,25 +436,6 @@ impl Hosts {
                         .get_mut(id)
                         .filter(|h| h.art_versions.get(&app) == Some(&version) && !keeps(h))
                     {
-                        let amb_id = match ambient {
-                            Some(ambient) => {
-                                Arc::make_mut(&mut host.ambient_glow)
-                                    .insert(app, crate::ambient::glow_of(&ambient));
-                                let handle = ctx.load_texture(
-                                    format!("ambient-{id}-{app}"),
-                                    ambient,
-                                    egui::TextureOptions::LINEAR,
-                                );
-                                let tex_id = handle.id();
-                                Arc::make_mut(&mut host.ambient).insert(app, handle);
-                                Some(tex_id)
-                            }
-                            None => {
-                                Arc::make_mut(&mut host.ambient_glow).remove(&app);
-                                Arc::make_mut(&mut host.ambient).remove(&app);
-                                None
-                            }
-                        };
                         let art = match image {
                             Some(image) => {
                                 let texture = ctx.load_texture(
@@ -449,12 +444,7 @@ impl Hosts {
                                     egui::TextureOptions::LINEAR,
                                 );
                                 if let Some(prepared) = prepared {
-                                    crate::ambient::register_prepared(
-                                        ctx,
-                                        Some(texture.id()),
-                                        amb_id,
-                                        prepared,
-                                    );
+                                    crate::ambient::register_prepared(ctx, texture.id(), prepared);
                                 }
                                 landed = Some(texture.id());
                                 Art::Ready(texture)
@@ -656,6 +646,11 @@ impl Hosts {
                 Event::Quit { id, result } => {
                     self.refresh_after_exit(id);
                     out.push(Event::Quit { id, result });
+                }
+                event @ Event::GameUpdate { id, .. } => {
+                    // The store takes a few seconds: read the library again for a while.
+                    self.refresh_after_exit(id);
+                    out.push(event);
                 }
                 Event::Wake { id, run, result } => {
                     self.poll_one(id);
@@ -1090,6 +1085,7 @@ impl Hosts {
                         kept.other_addresses.push(a);
                     }
                 }
+                drop_former_addresses(&mut kept.other_addresses, |_| false);
                 if kept.local_endpoint.is_none() {
                     kept.local_endpoint = dropped.local_endpoint;
                 }
@@ -1325,7 +1321,8 @@ impl Hosts {
         addresses: Vec<IpAddr>,
         port: u16,
     ) -> bool {
-        let texts = addresses.iter().map(IpAddr::to_string).collect();
+        let addresses = addresses.iter().take(MOST_ADDRESSES);
+        let texts = addresses.map(IpAddr::to_string).collect();
         self.sighted(name, texts, port, None)
     }
 
@@ -1410,6 +1407,7 @@ impl Hosts {
                 }
             })
             .map(|(at, _)| at);
+        let room = self.room_for_checks() > 0;
         if let Some(host) = listed.map(|at| &mut self.list[at]) {
             if host.record.name.is_empty() {
                 host.record.name = name;
@@ -1460,7 +1458,8 @@ impl Hosts {
                     // cannot repeatedly displace each other and restart probes.
                     let before = host.announced.len();
                     for address in texts {
-                        if address != record.address
+                        if host.announced.len() + record.other_addresses.len() < MOST_ADDRESSES
+                            && address != record.address
                             && !record.other_addresses.contains(&address)
                             && !host.announced.contains(&address)
                         {
@@ -1473,11 +1472,15 @@ impl Hosts {
                 };
                 let id = host.id;
                 if host.asked_poll.is_none()
+                    && (room || !host.only_found())
                     && (fresh || host.last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL))
                 {
                     self.check_lan(id);
                 }
             }
+            return false;
+        }
+        if !self.make_place(first) {
             return false;
         }
         let ipv4 = first.parse::<Ipv4Addr>().is_ok();
@@ -1488,11 +1491,12 @@ impl Hosts {
             http_port: port,
             ..Default::default()
         });
-        if ipv4 {
-            self.find_remote_address(id);
+        let changed = ipv4 && self.find_remote_address(id);
+        // Without room it is due as soon as there is.
+        if room {
+            self.poll_one(id);
         }
-        self.poll_one(id);
-        false
+        changed
     }
 
     /// Duration until the next host in [`Hosts::due`] or [`Hosts::check_waking_lan`] is due to be
@@ -1508,7 +1512,10 @@ impl Hosts {
             return None;
         }
         let mut earliest: Option<Duration> = None;
-        for h in &self.list {
+        // One that waits for room is asked once a check lands, which wakes the window.
+        let room = self.room_for_checks() > 0;
+        let may_ask = |h: &&Host| room || !h.only_found() || Some(h.id) == waking;
+        for h in self.list.iter().filter(may_ask) {
             let candidate = if (shown
                 || Some(h.id) == waking
                 || h.recheck_until.is_some_and(|until| now < until))
@@ -1558,7 +1565,7 @@ impl Hosts {
 
     /// Takes a STUN answer as the PC's remote address. The PC's own ExternalIP, once it has
     /// answered with one, stays.
-    fn apply_remote_address(&mut self, id: u64, address: Ipv4Addr) -> bool {
+    pub(super) fn apply_remote_address(&mut self, id: u64, address: Ipv4Addr) -> bool {
         let Some(host) = self.get_mut(id) else {
             return false;
         };
@@ -1589,8 +1596,6 @@ fn invalidate_host_cover_textures(host: &mut Host, updated_covers: &[u32]) {
     let hero_art = Arc::make_mut(&mut host.hero_art);
     let versions = Arc::make_mut(&mut host.art_versions);
     let hero_versions = Arc::make_mut(&mut host.hero_art_versions);
-    let ambient = Arc::make_mut(&mut host.ambient);
-    let glow = Arc::make_mut(&mut host.ambient_glow);
     let sized = Arc::make_mut(&mut host.art_sized);
     let retry = Arc::make_mut(&mut host.art_retry);
     let hero_retry = Arc::make_mut(&mut host.hero_art_retry);
@@ -1600,8 +1605,6 @@ fn invalidate_host_cover_textures(host: &mut Host, updated_covers: &[u32]) {
         hero_art.remove(&app);
         versions.remove(&app);
         hero_versions.remove(&app);
-        ambient.remove(&app);
-        glow.remove(&app);
         sized.remove(&app);
         retry.remove(&app);
         hero_retry.remove(&app);
@@ -1609,9 +1612,9 @@ fn invalidate_host_cover_textures(host: &mut Host, updated_covers: &[u32]) {
 }
 
 /// Makes `address` the PC's own, keeping the old one among its others. A pinned PC keeps its
-/// address: an answer from another one was still in flight when the user pinned it. True when the
-/// record changed.
-fn move_to(record: &mut HostRecord, address: &str) -> bool {
+/// address: an answer from another one was still in flight when the user pinned it. Only the last
+/// few it had stay ([`nightjar_policy::hosts::drop_former_addresses`]). True when the record changed.
+pub(super) fn move_to(record: &mut HostRecord, address: &str) -> bool {
     if record.address == address || record.pinned_address.is_some() {
         return false;
     }
@@ -1620,6 +1623,7 @@ fn move_to(record: &mut HostRecord, address: &str) -> bool {
     // An older build kept the remote address as the PC's own: it stays the remote one.
     if !record.other_addresses.contains(&old) && record.remote_address.as_ref() != Some(&old) {
         record.other_addresses.push(old);
+        drop_former_addresses(&mut record.other_addresses, |_| false);
     }
     let port = http_port(record.http_port);
     record.set_primary_endpoint(address, port);

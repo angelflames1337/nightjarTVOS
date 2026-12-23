@@ -78,7 +78,7 @@ final class StreamMenuCatalog {
                 entries.add(entry(Section.QUICK, Item.NIGHT_MODE, R.string.stream_night_mode, R.drawable.ic_night_mode, night.value));
             }
             NativeAudio.Setting surround = o.hostAudio.get(NativeCapabilities.HEADPHONE_SURROUND);
-            if (o.headphoneSurroundOffered && surround != null && surround.switchable()) {
+            if (o.headphoneSurroundOffered && !o.spatialSoundByDevice && surround != null && surround.switchable()) {
                 entries.add(entry(Section.QUICK, Item.HEADPHONE_SURROUND, R.string.stream_headphone_surround,
                         R.drawable.ic_headphones, surround.value));
             }
@@ -135,6 +135,9 @@ final class StreamMenuCatalog {
                 if (o.zoomEnabled || o.zoomed) {
                     entries.add(action(Section.DISPLAY, Item.ZOOM_RESET, R.string.desktop_zoom_reset, R.drawable.ic_zoom_out));
                 }
+                // Also where this stream cannot show it: the tile then says which setting to change.
+                entries.add(entry(Section.DISPLAY, Item.MAGNIFIER, R.string.stream_tile_magnifier,
+                        R.drawable.ic_magnifier, o.magnifierOpen));
             }
             entries.add(action(Section.DISPLAY, Item.OVERLAY_PAGE, R.string.stream_overlay_page, R.drawable.ic_chart));
             if (o.pictureInPicture && o.localOutput) {
@@ -310,15 +313,19 @@ final class StreamMenuCatalog {
         return new Entry(section, item, label, icon, null, false);
     }
 
+    /** What only a touch screen can use: a television's Control Center leaves it out. */
+    static final java.util.Set<Item> TOUCH_ONLY = Collections.unmodifiableSet(java.util.EnumSet.of(Item.TOUCH_MODE,
+            Item.ONSCREEN_CONTROLS, Item.CONTROLS_LAYOUT, Item.MIC_BUTTON, Item.MENU_BUTTON, Item.GAME_CONTROLS,
+            Item.ZOOM, Item.ZOOM_RESET, Item.MAGNIFIER));
+
+    static boolean television(Context context) {
+        return (context.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_TYPE_MASK)
+                == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+    }
+
     static List<Entry> pageEntries(Activity activity, Page target, Options o) {
         List<Entry> list = target == Page.MAIN ? mainPage(o) : target == Page.NATIVE ? nativePage(o) : overlayPage(o);
-        if ((activity.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_TYPE_MASK)
-                == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION) {
-            list.removeIf(entry -> entry.item == Item.TOUCH_MODE || entry.item == Item.ONSCREEN_CONTROLS ||
-                    entry.item == Item.CONTROLS_LAYOUT || entry.item == Item.MIC_BUTTON || entry.item == Item.MENU_BUTTON ||
-                    entry.item == Item.GAME_CONTROLS ||
-                    entry.item == Item.ZOOM || entry.item == Item.ZOOM_RESET);
-        }
+        if (television(activity)) list.removeIf(entry -> TOUCH_ONLY.contains(entry.item));
         return list;
     }
 
@@ -345,10 +352,10 @@ final class StreamMenuCatalog {
         return items;
     }
 
-    // The model's cells that say something about the stream read better as rows with their value than as one more tile.
+    // The model's cells that lead to a page of their own, or say something about the stream, are rows and not one more tile.
     static boolean isStatusRow(String id) {
         return id.equals(id(Item.BITRATE)) || id.equals(id(Item.RATE_CHANGE))
-                || id.equals(id(Item.OVERLAY_PAGE)) || id.equals(id(Item.NATIVE_PAGE));
+                || id.equals(id(Item.OVERLAY_PAGE)) || id.equals(id(Item.NATIVE_PAGE)) || id.equals(id(Item.SHORTCUTS));
     }
 
     static int heading(Page target, Options o) {
@@ -384,6 +391,7 @@ final class StreamMenuCatalog {
             case "quality": return R.string.stream_tile_quality;
             case "video_output": return R.string.stream_tile_video_output;
             case "zoom": return R.string.stream_tile_zoom;
+            case "magnifier": return R.string.stream_tile_magnifier;
             case "send_clipboard": return R.string.stream_tile_send_clipboard;
             case "get_clipboard": return R.string.stream_tile_get_clipboard;
             case "pc_commands": return R.string.stream_tile_pc_commands;
@@ -493,19 +501,28 @@ final class StreamMenuCatalog {
         return null;
     }
 
-    // A choice of several: a check on the chosen one, announced as selected.
-    static void markChoice(MaterialButton button, boolean chosen) {
-        if (!chosen) {
-            button.setIconTint(android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT));
-        }
-        ViewCompat.setStateDescription(button, button.getContext().getString(chosen ?
-                R.string.stream_choice_selected : R.string.stream_choice_not_selected));
-    }
-
-    // A non-QUICK boolean switch row keeps its own feature icon visible while exposing selected state (T9-18).
+    // A switch of a sheet says its state as selected (T9-18).
     static void markToggleRow(MaterialButton button, boolean checked) {
         button.setSelected(checked);
         ViewCompat.setStateDescription(button, button.getContext().getString(checked ?
                 R.string.stream_choice_selected : R.string.stream_choice_not_selected));
+    }
+
+    /**
+     * Whether an entry is a tile: a switch, or something done at once. What leads to a page, a dialog or a screen is a row with a
+     * chevron, and one of several to choose from a row with a check.
+     */
+    static boolean isTile(Entry entry) {
+        if (entry.checked != null) return entry.icon != R.drawable.ic_check;
+        switch (entry.item) {
+            case KEYBOARD: case PC_KEYBOARD: case KEYBOARD_KEYS: case MOUSE_CURSOR: case MIC_BUTTON: case MENU_BUTTON:
+            case FLIP_SCREEN: case ZOOM_RESET: case PICTURE_IN_PICTURE: case HOST_MENU:
+            case CLIPBOARD_SEND: case CLIPBOARD_RECEIVE: case IMAGE_CLIPBOARD_SEND: case IMAGE_CLIPBOARD_RECEIVE:
+            case SUSPEND_GAME: case RESUME_GAME: case SAVE_CLIP: case RECORD: case OVERLAY_COPY:
+            case RECONNECT: case NATIVE_RESUME: case DISCONNECT: case END_HOST_SESSION: case END_SESSION: case CLOSE_GAME: case QUIT_GAME:
+                return true;
+            default:
+                return false;
+        }
     }
 }

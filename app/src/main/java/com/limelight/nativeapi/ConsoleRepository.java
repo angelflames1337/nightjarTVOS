@@ -19,7 +19,6 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -129,6 +128,13 @@ public final class ConsoleRepository {
                 computer -> HostEndpoint.of(computer, uniqueId, crypto),
                 new CachedAppListSource(app.getCacheDir()), System::currentTimeMillis,
                 new WakeTargets(app), cert, key, uniqueId, cert != null && key != null);
+    }
+
+    /** The saved games of {@code computers}, for a reader that talks to no PC. */
+    public static ConsoleSnapshot saved(Context context, List<ComputerDetails> computers) {
+        Context app = context.getApplicationContext();
+        return new ConsoleRepository(openAndMigrate(app), null, null, new CachedAppListSource(app.getCacheDir()),
+                System::currentTimeMillis, null, null, null, "", false).cached(computers);
     }
 
     private static byte[] derCert(com.limelight.nvstream.http.LimelightCryptoProvider crypto) {
@@ -422,6 +428,15 @@ public final class ConsoleRepository {
         }
     }
 
+    /** Asks the game's store on the PC to update it ({@link NativeApiClient#updateGame}); blocks on the network. */
+    public boolean updateGame(ComputerDetails computer, String installId) throws NativeApiException {
+        HostEndpoint endpoint = endpoints.endpoint(computer);
+        if (endpoint == null) {
+            throw new NativeApiException(NativeApiException.Kind.UNAVAILABLE, computer.name + " has no address");
+        }
+        return new NativeApiClient(transport, endpoint).updateGame(installId);
+    }
+
     public ConsoleSnapshot.AddedGame addToLibrary(ComputerDetails computer, String gameId) throws NativeApiException {
         HostEndpoint endpoint = endpoints.endpoint(computer);
         if (endpoint == null) {
@@ -532,16 +547,6 @@ public final class ConsoleRepository {
         } catch (RuntimeException | UnsatisfiedLinkError e) {
             LimeLog.warning("Console setHidden failed: " + e.getMessage());
         }
-    }
-
-    public String projectHome(List<ComputerDetails> computers, String filterJson, String query,
-                              String sortBy, String sortOrder) {
-        return NightjarConsoleJni.repoProjectHome(handle, hostsJson(computers, false, null, null),
-                filterJson, query, sortBy, sortOrder);
-    }
-
-    public String gameDetail(List<ComputerDetails> computers, String hostId, int appId, boolean nativeApi) {
-        return NightjarConsoleJni.repoGameDetail(handle, hostsJson(computers, false, null, null), hostId, appId, nativeApi);
     }
 
     private String hostsJson(List<ComputerDetails> computers, boolean network,

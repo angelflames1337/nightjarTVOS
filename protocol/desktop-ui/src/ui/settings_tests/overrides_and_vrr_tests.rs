@@ -59,6 +59,7 @@ fn the_section_key_table_is_what_the_page_draws() {
         upscaling: crate::config::Upscaling::Fsr1,
         virtual_display: true,
         controller_mouse: true,
+        gamepad_radial_wheel: true,
         microphone: true,
         overlay: true,
         client_roaming: true,
@@ -108,6 +109,67 @@ fn the_section_key_table_is_what_the_page_draws() {
                 .filter(|k| only_here(k, vrr))
                 .collect();
             assert_eq!(drawn, listed, "{section}, VRR {vrr}");
+        }
+    }
+}
+
+/// A PC's, game's and profile's own page shows only settings read from there, while browsing and in
+/// the search: the main settings alone keep the app's own, and Wake-on-LAN and Play over the
+/// internet matter before a game of the PC is chosen.
+#[test]
+fn a_pcs_games_and_profiles_pages_show_only_what_can_differ_there() {
+    use crate::config::{DESKTOP_OVERRIDE_KEYS, DESKTOP_SETTING_KEYS};
+    let mut f = settings_with(Settings::default());
+    open_folds(&mut f);
+    let id = f.hosts.list[0].id;
+    let profile = f.l.profiles.create("Couch", Overrides::default()).unwrap();
+    // Words the rows below are found by, with every other row they bring.
+    let words = [
+        "wake",
+        "internet",
+        "control center size",
+        "mute in background",
+        "sounds",
+        "mcp",
+        "language",
+    ];
+    for (page, wake, internet) in [
+        (Screen::Settings, true, true),
+        (Screen::HostSettings(id), true, true),
+        (Screen::ProfileSettings(profile), true, false),
+        (Screen::AppSettings(id), false, false),
+    ] {
+        f.l.go(page);
+        let mut drawn = Vec::new();
+        for section in SETTINGS_SECTIONS {
+            if page != Screen::Settings && matches!(section, "App" | "Recommended" | "Advanced") {
+                continue;
+            }
+            f.l.settings_view.section = section;
+            f.settle();
+            drawn.extend(setting_keys(&f));
+        }
+        for query in words {
+            f.l.settings_view.query = query.into();
+            f.settle();
+            drawn.extend(setting_keys(&f));
+        }
+        f.l.settings_view.query.clear();
+        if page != Screen::Settings {
+            for key in &drawn {
+                assert!(
+                    DESKTOP_OVERRIDE_KEYS.contains(key) || !DESKTOP_SETTING_KEYS.contains(key),
+                    "{page:?} shows {key}, which only the main settings hold"
+                );
+            }
+        }
+        for (key, there) in [
+            ("wake_on_lan", wake),
+            ("internet_play", internet),
+            ("control_center_scale", page == Screen::Settings),
+            ("mute_on_focus_loss", true),
+        ] {
+            assert_eq!(drawn.contains(&key), there, "{page:?}: {key}");
         }
     }
 }
@@ -469,7 +531,7 @@ fn left_never_lands_on_another_rows_reset() {
             ..Settings::default()
         },
     ];
-    for width in [1280.0, 900.0] {
+    for width in [1280.0, 960.0] {
         for (case, settings) in changed.iter().enumerate() {
             for step in 0..8 {
                 let mut f = settings_with(settings.clone());
@@ -771,6 +833,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
             "emulated_controller",
             "stick_outer_deadzone",
             "controller_motion",
+            "gyro_button",
             "swap_face_buttons",
             "gamepad_quit_combo",
             "controller_mouse",
@@ -778,6 +841,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
             "mouse_fixed_step",
             "mouse_emulation_sensitivity",
             "gamepad_radial_wheel",
+            "radial_wheel_slots",
             "gamepad_touchpad_as_mouse",
             "background_controllers",
             "disable_ui_gamepad",
@@ -810,6 +874,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
             && !d.swap_face_buttons
             && !d.mouse_fixed_step
             && !d.gamepad_radial_wheel
+            && d.radial_wheel_slots.is_empty()
             && !d.gamepad_touchpad_as_mouse
     );
     assert!(
@@ -822,9 +887,10 @@ fn the_controller_editor_keeps_every_key_and_default() {
     );
     assert_eq!(d.rumble_feel, nightjar_policy::rumble::RumbleFeel::Standard);
     assert_eq!(
-        d.gamepad_quit_combo,
-        crate::config::GamepadQuitCombo::StartSelectLbRb
+        d.gyro_button,
+        nightjar_policy::controller::gyro_button::GyroButton::Always
     );
+    assert_eq!(d.gamepad_quit_combo, crate::config::GamepadQuitCombo::Off);
     assert_eq!(
         d.gamepad_menu_combo,
         crate::config::GamepadMenuCombo::StartSelect,
@@ -868,6 +934,13 @@ fn ios_settings_hides_desktop_rows_and_shows_mobile_rows() {
     f.settle();
     open_folds(&mut f);
     assert!(!shows(&f, "Native decoders"), "{:?}", f.drawn);
+
+    // No other app on the device can reach Nightjar to control it.
+    f.l.settings_view.section = "Advanced";
+    f.settle();
+    open_folds(&mut f);
+    assert!(!shows(&f, "Enable MCP computer use"), "{:?}", f.drawn);
+    assert!(shows(&f, "SteamGridDB API key"), "{:?}", f.drawn);
 }
 
 /// When Nightjar opens is one choice for Home and the start screen; A chosen game is listed once a
@@ -1098,7 +1171,7 @@ fn lower_bitrate_open_screenshot() {
     f.shoot(&dir, "settings-lower-bitrate-open-1920x1080");
 }
 
-/// The exit shortcut reset (or loaded) onto the Control Center's combo: one combination never does
+/// The exit shortcut set (or loaded) onto the Control Center's combo: one combination never does
 /// both, so the Control Center goes back to its default, Start+Select, which no exit shortcut is.
 #[test]
 fn the_control_center_combo_gives_way_to_the_exit_shortcut() {
@@ -1115,7 +1188,7 @@ fn the_control_center_combo_gives_way_to_the_exit_shortcut() {
         GamepadMenuCombo::StartSelectLbRb,
         "no clash, kept"
     );
-    f.l.settings.gamepad_quit_combo = GamepadQuitCombo::default();
+    f.l.settings.gamepad_quit_combo = GamepadQuitCombo::StartSelectLbRb;
     f.settle();
     assert_eq!(
         f.l.settings.gamepad_menu_combo,
@@ -1124,7 +1197,7 @@ fn the_control_center_combo_gives_way_to_the_exit_shortcut() {
     assert_eq!(
         f.l.settings.gamepad_quit_combo,
         GamepadQuitCombo::StartSelectLbRb,
-        "the exit shortcut keeps its reset"
+        "the exit shortcut keeps its choice"
     );
 }
 
@@ -1265,6 +1338,16 @@ fn emulated_controller_extended_models_gate_on_gamepad_override_and_round_trip()
         "{:?}",
         f.drawn
     );
+    // It is past the end of the list, which scrolls.
+    let over = f
+        .placed
+        .iter()
+        .rev()
+        .find(|(t, ..)| t == "Steam Controller")
+        .expect("in the list")
+        .1
+        .center();
+    wheel(&mut f, over, -2000.0);
     click_last(&mut f, "DualSense (USB/IP)");
     assert_eq!(f.l.edit_settings.emulated_controller, "usbip_ds5");
     assert!(f.l.edit_overrides.has(&["emulated_controller"]));

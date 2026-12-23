@@ -107,6 +107,10 @@ final class MediaCodecOverlayReport {
                         r.balancedOnOutput + ", outputs queued for vsync " + r.balancedOnVsync + ")" : "") +
                 (r.refreshSlots.planned() > 0 ? ", refreshes claimed " + r.refreshSlots.planned() +
                         ", shared " + r.refreshSlots.shared() : "") +
+                (r.sourceBeat.planned() > 0 ? ", in the game's own rhythm " + r.sourceBeat.planned() + ", " +
+                        r.sourceBeat.held() + " held a refresh" : "") +
+                (r.vsyncPacer.externalHold != null ? ", Balanced on an external display: " +
+                        r.vsyncPacer.externalHold.held() + " held a refresh" : "") +
                 (r.vulkanOutputs > 0 ? ", Vulkan renderer " + r.vulkanOutputs + " outputs" : "") +
                 // Fractional V-Sync, or Smoothest and the FPS limit at a whole multiple (smoothDisplayNs).
                 (r.heldAnchorRefreshes > 1 ? ", each frame held " + r.heldAnchorRefreshes + " refreshes" : "") +
@@ -242,7 +246,7 @@ final class MediaCodecOverlayReport {
         String codec = (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 ? "PyroWave" :
                 (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0 ? "AV1" :
                 (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0 ? "HEVC" : "H.264";
-        boolean hdr10PlusActive = r.vulkanHelper.vulkanPassesHdr10Plus() ||
+        boolean hdr10PlusActive = r.vulkanHelper.vulkanPassesHdr10Plus() || r.vulkanHelper.packedPassesHdr10Plus() ||
                 MediaCodecHdrControl.directPassesHdr10Plus(r);
         String color = Boolean.TRUE.equals(r.currentHdrMode) ?
                 HdrFormatPolicy.overlayWord(r.announcedHdrFormat, r.dolbyVisionActive, hdr10PlusActive) :
@@ -349,7 +353,7 @@ final class MediaCodecOverlayReport {
             }
         }
         decode.append('\n').append(t.latencyOverlay);
-        double[][] timings = t.latencySummary;
+        double[][] timings = t.recentLatencySummary;
         float panelHz = PerformanceOverlay.panelHz(vsyncNs, r.outputDisplay == null ? -1 :
                 r.outputDisplay.getMode().getRefreshRate());
         CharSequence statsText = PerformanceOverlay.statisticsText(r.context, stream, PerformanceOverlay.renderedFps(frameRates),

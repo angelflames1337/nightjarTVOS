@@ -122,11 +122,13 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         }
     }
     final GameAdaptation adaptation = new GameAdaptation(this);
+    final GameStreamTips streamTips = new GameStreamTips(this);
     final GameRecovery streamRecovery = new GameRecovery(this);
     final GameVideoOutput videoOutput = new GameVideoOutput(this);
     final GameConnection streamConnection = new GameConnection(this);
     final GameStagedExit stagedExitController = new GameStagedExit(this);
     final GameRadialWheel radialWheel = new GameRadialWheel(this);
+    final GameMagnifier magnifier = new GameMagnifier(this);
     private final GameOnscreenControls onscreenControls = new GameOnscreenControls(this);
     private final GameStreamLoops streamLoops = new GameStreamLoops(this);
     final GameLifecycle lifecycle = new GameLifecycle(this);
@@ -273,6 +275,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     final Handler bitrateHandler = new Handler(Looper.getMainLooper());
     final com.limelight.utils.StreamHealth streamHealth = new com.limelight.utils.StreamHealth();
     com.limelight.utils.WifiDiagnostics wifiDiagnostics;
+    com.limelight.utils.WifiDirectListening wifiDirect;
     int healthOriginalBitrate, healthTrialBitrate;
     // 0x553C rate changes, for a Rust stream whose host offered them; null otherwise.
     StreamRateChanges rateChanges;
@@ -445,6 +448,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     // The mouse mode the player locked with the mouse mode hotkeys (AutomaticMouse.locked), which lasts for the stream
     // and its automatic reconnects.
     static final String EXTRA_MOUSE_MODE_LOCK = "rubylight.mouseModeLock";
+    // The magnifier is open, which lasts for the stream and its automatic reconnects.
+    static final String EXTRA_MAGNIFIER_OPEN = "rubylight.magnifierOpen";
     // When the user returned from that trip: marks the resume and starts its own deadline.
     static final String EXTRA_TRIP_RESUME_STARTED = "rubylight.tripResumeStarted";
 
@@ -797,6 +802,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
     @Override public void streamMoved(String device) { streamConnection.streamMoved(device); }
     @Override public void joinWaiting() { streamConnection.showStage(R.string.guest_waiting); }
+    @Override public void steamAccountWaiting() { streamConnection.showStage(R.string.steam_account_waiting); }
     @Override public void launchConfirmationRequired(LaunchConfirmation confirmation) { streamConnection.launchConfirmationRequired(confirmation); }
     @Override public void launchConfirmationFinished() { streamConnection.launchConfirmationFinished(); }
     @Override public void launchActionCompleted(String message) { streamConnection.launchActionCompleted(message); }
@@ -852,6 +858,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     @Override public void rateChange(RateChangeResult result) { runOnUiThread(() -> adaptation.onRateChange(result)); }
+    @Override public void screenChange(int sequence, int reason, int panel) { runOnUiThread(() -> videoOutput.screens.onResult(sequence, reason, panel)); }
     @Override public void dvrState(int requestId, int state, int reason, int bufferedSecs, int capacitySecs, int recordingSecs,
                                    long quotaUsedBytes, long quotaLimitBytes) {
         runOnUiThread(() -> { if (streamDvr != null) streamDvr.onState(requestId, state, reason, bufferedSecs, recordingSecs); });

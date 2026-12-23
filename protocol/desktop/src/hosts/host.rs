@@ -49,11 +49,6 @@ pub struct Host {
     pub art: Arc<HashMap<i32, Art>>,
     /// Wide hero key art fetched when `artwork.hero.is_some()` (or cached from SteamGridDB).
     pub hero_art: Arc<HashMap<i32, Art>>,
-    /// Each cover's ambient, baked with it on the art thread: what the backdrop cross-fades to
-    /// (`glass::CrossFade`) and baked glass samples. None while the cover loads, or without one.
-    pub ambient: Arc<HashMap<i32, egui::TextureHandle>>,
-    /// What each cover glows with on its page, taken from its ambient.
-    pub ambient_glow: Arc<HashMap<i32, egui::Color32>>,
     /// The cover version each `art` entry was asked for (empty for classic box art).
     pub(super) art_versions: Arc<HashMap<i32, String>>,
     /// The artwork version each `hero_art` entry was asked for.
@@ -139,6 +134,7 @@ impl Host {
     pub(super) fn invalidate_identity(&mut self) {
         self.native_epoch += 1;
         std::mem::take(&mut self.internet_polls).cancel();
+        nightjar_core::internet::end_beside(&self.record.unique_id);
     }
 
     pub(super) fn reset_hub_state(&mut self) {
@@ -234,6 +230,12 @@ impl Host {
             || (self.info.is_none() && self.native.library.is_some())
     }
 
+    /// Whether the PC can still say which network adapters it has. Only its answer to a paired
+    /// device tells: a Rubylight PC hides its native API from others.
+    pub fn may_list_adapters(&self) -> bool {
+        self.native_api() || !self.info.as_ref().is_some_and(|i| i.paired)
+    }
+
     /// The games Home shows for the PC: its native library, else its app list as a library
     /// ([`crate::console::classic_library`]).
     pub fn library(&self) -> Option<&Library> {
@@ -304,8 +306,6 @@ impl Host {
         let known = self.art_versions.get(&app);
         if known.is_some_and(|known| replaces(known, version)) {
             Arc::make_mut(&mut self.art).remove(&app);
-            Arc::make_mut(&mut self.ambient).remove(&app);
-            Arc::make_mut(&mut self.ambient_glow).remove(&app);
             Arc::make_mut(&mut self.art_sized).remove(&app);
         }
         if self.has_art(app) {
@@ -448,8 +448,6 @@ impl Host {
             art: Arc::clone(&self.art),
             offline_covers: self.paired() && !self.record.unique_id.is_empty(),
             hero_art: Arc::clone(&self.hero_art),
-            ambient: Arc::clone(&self.ambient),
-            ambient_glow: Arc::clone(&self.ambient_glow),
             art_versions: Arc::clone(&self.art_versions),
             hero_art_versions: Arc::clone(&self.hero_art_versions),
             art_sized: Arc::clone(&self.art_sized),
@@ -559,9 +557,11 @@ impl Target {
         }
     }
 
-    /// The PC forgot this device after the snapshot was taken: nothing else about it changed.
-    pub(super) fn unpaired_as(&mut self, now: &Self) {
-        self.entry.shared.server_certificate = None;
+    /// The PC forgot or paired this device after the snapshot was taken: nothing else about it
+    /// changed.
+    pub(super) fn paired_as(&mut self, now: &Self) {
+        let pin = &now.entry.shared.server_certificate;
+        self.entry.shared.server_certificate.clone_from(pin);
         self.epoch = now.epoch;
     }
 

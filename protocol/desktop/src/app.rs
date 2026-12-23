@@ -6,15 +6,18 @@
 
 use super::*;
 
+pub(crate) mod backup;
 mod command;
 mod control;
 mod control_center;
 mod launch;
 mod launch_probe;
 mod launcher;
+mod magnifier;
 mod overlay;
 mod renderer;
 mod session;
+mod tips;
 mod win_renderer;
 
 pub(crate) use launch::*;
@@ -70,6 +73,8 @@ impl App {
     pub(crate) fn save_for_next_run(&mut self) {
         self.save_edits();
         self.save_hosts_and_place();
+        // It has logged why.
+        let _ = self.store.finish_saves();
     }
 
     pub(crate) fn should_sync_wake_relay(
@@ -135,6 +140,7 @@ impl App {
             s.mcp_human_takeover_cooldown_ms,
             s.mcp_max_actions_per_sec,
             s.mcp_spectator_virtual_display,
+            s.mcp_troubleshooting_enabled,
         );
         if sig == self.mcp_settings_sig {
             return;
@@ -149,42 +155,77 @@ impl App {
     }
 
     fn apply_mcp_bridge_config(&mut self) {
-        let mut cfg = self.launcher.settings.mcp_guard_config();
-        if self.mcp_bridge_cli.allow_control {
-            cfg.enabled = true;
-        }
-        if let Some(bridge) = self.mcp_bridge.as_ref() {
-            let held = bridge.update_config(cfg);
-            if !held.is_empty()
-                && let Some((streaming, _)) = self.streaming.as_mut()
-            {
-                streaming.release_agent_held(&held);
-                streaming.raise_all_keys();
-                streaming.needs_redraw = true;
-            }
-            self.launcher.mcp_bridge_status = ui::McpBridgeStatus::Ready;
-        } else if cfg.enabled
-            || self.mcp_bridge_cli.enabled
-            || self.mcp_bridge_cli.allow_control
-            || self.mcp_bridge_cli.allow_dev
+        let (held, status) = mcp_bridge::follow(
+            &mut self.mcp_bridge,
+            &self.launcher.settings,
+            &self.mcp_bridge_cli,
+            &self.waker,
+        );
+        if !held.is_empty()
+            && let Some((streaming, _)) = self.streaming.as_mut()
         {
-            match mcp_bridge::McpBridge::start_with_options(
-                cfg,
-                self.mcp_bridge_cli.allow_dev,
-                self.mcp_bridge_cli.socket.as_deref(),
-                self.waker.clone(),
-            ) {
-                Ok(bridge) => {
-                    self.mcp_bridge = Some(bridge);
-                    self.launcher.mcp_bridge_status = ui::McpBridgeStatus::Ready;
-                }
-                Err(e) => {
-                    eprintln!("nightjar: MCP bridge failed to start: {e}");
-                    self.launcher.mcp_bridge_status = ui::McpBridgeStatus::Failed(e);
-                }
+            streaming.release_agent_held(&held);
+            streaming.raise_all_keys();
+            streaming.needs_redraw = true;
+        }
+        if self.mcp_bridge.is_none() {
+            // Nothing keeps these current any more.
+            self.launcher.assist = ui::AssistView::default();
+            self.overlay.agent_hud = None;
+            self.overlay.agent_banner_rect = None;
+            let _ = self.overlay.reset_agent_banner_all();
+        }
+        self.launcher.mcp_bridge_status = status;
+    }
+
+    /// Keeps the AI troubleshooting card current and tells the player when an assistant waits
+    /// for an answer.
+    pub(crate) fn sync_assist(&mut self) {
+        let view = match self.mcp_bridge.as_ref() {
+            Some(bridge) => match bridge.assist().view(self.assist_viewed) {
+                Some(view) => view,
+                None => return,
+            },
+            None => return,
+        };
+        self.assist_viewed = Some(Instant::now());
+        let notice = view.new_since(&self.launcher.assist);
+        self.launcher.assist = view;
+        let Some(notice) = notice else {
+            return;
+        };
+        match self.streaming.as_mut() {
+            Some((streaming, _)) => streaming.add_toast(tr(notice)),
+            None => self.launcher.toast(tr(notice)),
+        }
+    }
+
+    /// The player's click on the AI troubleshooting card.
+    pub(crate) fn assist_click(&mut self, click: &ui::AssistClick) {
+        let Some(bridge) = self.mcp_bridge.as_ref() else {
+            return;
+        };
+        let store = &self.store;
+        let mut saved = None;
+        let done = bridge
+            .assist()
+            .click(click, &self.launcher.settings, |next| {
+                store.save_settings(&next).map_err(|e| e.to_string())?;
+                saved = Some(next);
+                Ok(())
+            });
+        if let Some(settings) = saved {
+            self.launcher.settings = settings;
+            // The rest of a save: what else follows the settings.
+            self.command(ui::Command::SaveSettings);
+        }
+        match done {
+            Ok(()) if matches!(click, ui::AssistClick::Apply(_) | ui::AssistClick::Undo(_)) => {
+                self.launcher
+                    .toast(tr("Saved. It counts from the next stream."));
             }
-        } else {
-            self.launcher.mcp_bridge_status = ui::McpBridgeStatus::Stopped;
+            Ok(()) => {}
+            Err(refusal) => self.launcher.toast(ui::assist_refusal(&refusal)),
         }
     }
 
@@ -303,6 +344,8 @@ impl App {
             self.push_teardown(ended);
         }
         self.save_hosts_and_place();
+        // It has logged why.
+        let _ = self.store.finish_saves();
         self.pads.close_all();
         self.hdr_cal_painter.release();
         self.gui.destroy();
@@ -406,8 +449,7 @@ impl App {
     }
 
     pub(crate) fn save_hosts(&mut self) {
-        if let Err(e) = self.host_store.save_records(&self.hosts.records()) {
-            eprintln!("nightjar: saving hosts failed: {e}");
+        if save_hosts(&self.store, &self.hosts).is_err() {
             self.save_failed();
         }
     }
@@ -493,6 +535,14 @@ impl App {
         if self.launch_pending() || !self.launcher.can_open_link() {
             return;
         }
+        // A link to a game leaves the page, and with it what the player has under way there.
+        if self
+            .links
+            .waits_with(rubylight_protocol::play_uri::PlayUri::is_link)
+            && self.busy_for_play_link()
+        {
+            return;
+        }
         let Some(link) = self.links.take() else {
             return;
         };
@@ -504,7 +554,11 @@ impl App {
             }
             SDL_RaiseWindow(self.window);
         }
-        self.launcher.open_link(&link);
+        if rubylight_protocol::play_uri::PlayUri::is_link(&link) {
+            self.open_play_link(&link);
+        } else {
+            self.launcher.open_link(&link);
+        }
     }
 
     /// Add PC's camera closed with something: a pairing code pairs at once, as Add PC's pasted link
@@ -532,6 +586,68 @@ impl App {
         self.added = Some((id, self.launcher.screen, Instant::now() + ADDED_WAIT));
     }
 
+    /// PC `id` has paired. If that began with "Pair again" on another card, it takes its place, once
+    /// it is known to be that PC.
+    pub(crate) fn paired_again(&mut self, id: u64) {
+        let asked = self.pair_again;
+        let Some((old, _)) = asked.filter(|(_, new)| self.hosts.canonical_id(*new) == id) else {
+            return;
+        };
+        self.pair_again = None;
+        if self.hosts.answers_at_address_of(id, old) {
+            self.take_over_soon(old, id);
+        }
+    }
+
+    /// PC `id` takes the place of the card `old` once [`Self::take_over_step`] knows it is that PC.
+    pub(crate) fn take_over_soon(&mut self, old: u64, id: u64) {
+        self.taking_over = Some((old, id, Instant::now() + ADAPTERS_WAIT));
+    }
+
+    /// Puts a PC that was paired again in the place of its old card. It waits for the PC's network
+    /// adapters, because another PC can have the same name; one without the native API, which has no
+    /// list of them, is taken by its name. Whether anything changed on screen.
+    pub(crate) fn take_over_step(&mut self) -> bool {
+        let Some((old, id, until)) = self.taking_over else {
+            return false;
+        };
+        let id = self.hosts.canonical_id(id);
+        // A settings page holds a copy that is saved when it closes, over what moves here.
+        if let Screen::HostSettings(open) | Screen::AppSettings(open) = self.launcher.screen
+            && [old, id].contains(&self.hosts.canonical_id(open))
+        {
+            return false;
+        }
+        if self.hosts.adapters_unread(old, id) {
+            if Instant::now() < until {
+                return false;
+            }
+            if self
+                .hosts
+                .get(id)
+                .is_none_or(hosts::Host::may_list_adapters)
+            {
+                // The read failed or never came, so this can be another PC: both cards stay, and
+                // "Pair again" compares them once more.
+                self.taking_over = None;
+                return false;
+            }
+        }
+        self.taking_over = None;
+        let replaced = replace_host(
+            &mut self.hosts,
+            &self.store,
+            &mut self.launcher.recents,
+            &mut self.launcher.favourites,
+            &mut self.launcher.open_game,
+            (old, id),
+        );
+        if replaced.is_err() {
+            self.save_failed();
+        }
+        true
+    }
+
     /// Starts pairing with a PC added by its address once it answers, as Android and webOS do, or
     /// says that nothing answered. Whether anything changed on screen.
     pub(crate) fn pair_added_step(&mut self) -> bool {
@@ -552,6 +668,9 @@ impl App {
             AddedStep::Wait => return false,
             AddedStep::Pair => self.command(Command::Pair(id)),
             AddedStep::NoAnswer => {
+                // Another listed PC can stand for the new card by now.
+                self.pair_again
+                    .take_if(|(_, new)| self.hosts.canonical_id(*new) == id);
                 let answered = self
                     .hosts
                     .list
@@ -561,7 +680,13 @@ impl App {
                 self.launcher
                     .toast(no_answer_text(error, cfg!(target_os = "ios"), answered));
             }
-            AddedStep::Done => {}
+            // It may be a PC that was paired all along and only now found at this address.
+            AddedStep::Done => {
+                if self.hosts.get(id).is_some_and(hosts::Host::paired) {
+                    self.hosts.refresh_native(id, true);
+                    self.paired_again(id);
+                }
+            }
         }
         self.added = None;
         step != AddedStep::Done
@@ -596,6 +721,8 @@ impl App {
 
 /// How long a PC added by its address may take to answer and still be paired on its own.
 const ADDED_WAIT: Duration = Duration::from_secs(15);
+/// How long a PC that was paired again may take to list its network adapters.
+const ADAPTERS_WAIT: Duration = Duration::from_secs(10);
 
 /// What a PC just added by its address needs next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -642,9 +769,7 @@ fn no_answer_text(error: Option<&str>, ios: bool, answered: bool) -> String {
 
 /// Saves the PC list, logging a failure (the caller tells the player once: [`App::save_failed`]).
 pub(crate) fn save_hosts(store: &config::Store, hosts: &Hosts) -> std::io::Result<()> {
-    let saved = nightjar_core::hosts::HostStore::open(store.dir())
-        .with_read_only(store.is_read_only())
-        .save_records(&hosts.records());
+    let saved = store.save_hosts(&hosts.records());
     if let Err(e) = &saved {
         eprintln!("nightjar: saving hosts failed: {e}");
     }
@@ -699,6 +824,24 @@ pub(crate) fn remove_host(
     }
     hosts.remove(id);
     save_hosts(store, hosts)
+}
+
+/// Puts PC `new` in the place of `old`, which was set up again: the name given here, the settings,
+/// the recent games and the favourites go on there, and the old card goes. With another name of
+/// its own, `new` may be another PC, and both stay.
+pub(crate) fn replace_host(
+    hosts: &mut Hosts,
+    store: &config::Store,
+    recents: &mut Vec<config::Recent>,
+    favourites: &mut Vec<config::Favourite>,
+    open_game: &mut Option<config::OpenGame>,
+    (old, new): (u64, u64),
+) -> std::io::Result<()> {
+    let Some((from, to)) = hosts.take_over(old, new) else {
+        return Ok(());
+    };
+    let moved = store.move_games(&from, &to, recents, favourites);
+    remove_host(hosts, store, recents, favourites, open_game, old).and(moved)
 }
 
 /// Minimum analog stick magnitude on `LEFTX`/`LEFTY` that breaks an idle launcher out of
@@ -1257,10 +1400,12 @@ impl App {
         {
             let _ = (wait, menu_frame, menu_visible);
             let pads_open = !self.pads.pads.is_empty();
-            if self
-                .pad_poll
-                .next_in(now, pads_open, true, pad_active, true)
-                .is_zero()
+            // Input that started this pass is read in it, before the next poll is due.
+            if crate::ios_main::take_pad_moved()
+                || self
+                    .pad_poll
+                    .next_in(now, pads_open, true, pad_active, true)
+                    .is_zero()
             {
                 // SAFETY: SDL joystick update on the main thread.
                 unsafe { SDL_UpdateJoysticks() };

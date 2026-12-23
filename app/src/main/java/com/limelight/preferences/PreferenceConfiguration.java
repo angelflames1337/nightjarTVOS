@@ -8,6 +8,7 @@ import android.view.Display;
 
 import com.limelight.binding.audio.MicGain;
 import com.limelight.binding.audio.MicProcessing;
+import com.limelight.binding.input.keyboard.PcKeyGroups;
 import com.limelight.binding.input.touch.FingerTapGesture;
 import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.computers.HostCapabilityCache;
@@ -59,6 +60,8 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public int oscOpacity;
     // stretchVideo mirrors videoScaling == STRETCH for the renderers; change both with setVideoScaling.
     public boolean stretchVideo, playHostAudio;
+    /** The sound is placed around the player, by this device or the PC ({@code binding.audio.SpatialSound}). */
+    public boolean spatialSound;
     public boolean disableWarnings = DEFAULT_DISABLE_TOASTS;
     public int videoScaling = VideoScaling.FIT, videoAlignment = VideoScaling.CENTER;
     public int streamOrientation = StreamOrientation.AUTO;
@@ -221,6 +224,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     /** The on-screen PC keyboard layout id or "auto", size, and opacity. */
     public String pcKeyboardLayout;
     public int pcKeyboardSize, pcKeyboardOpacity;
+    public PcKeyGroups pcKeyGroups = PcKeyGroups.ALL;
     public String fourFingerTap = FingerTapGesture.NONE;
     /** Three- and four-finger taps run their actions in Multi-touch too. */
     public boolean multiTouchFingerTaps;
@@ -250,6 +254,8 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean gamepadMotionSensors;
     public boolean gamepadTouchpadAsMouse;
     public boolean gamepadMotionSensorsFallbackToDevice;
+    /** The controller button that lets the gyro through ({@code list_gyro_button}); "always" needs none. */
+    public String gyroButton = DEFAULT_GYRO_BUTTON;
     public boolean reportDeviceBattery;
     /** The HEVC low-latency mode is Off; reference-frame invalidation for HEVC goes with it. */
     public boolean disableHevcLowLatency;
@@ -288,7 +294,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean clientRoaming, roamingMetered;
     /** Jumbo video packets (Rubylight's MaxVideoPacket and x-rl-max-packet-size). Off by default. */
     public boolean jumboFrames;
-    /** Keep Wi-Fi awake (Rubylight's WifiKeepAwakeVersion and x-rl-video[0].wifiKeepAwake). On by default. */
+    /** Keep Wi-Fi awake (Rubylight's WifiKeepAwakeVersion and x-rl-video[0].wifiKeepAwake). Off by default. */
     public boolean wifiKeepAwake;
     /** Play over the internet: a punched path to a PC that offers it, after every direct path. */
     public boolean internetPlay;
@@ -724,6 +730,18 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
                 ? prefs.getInt(PC_KEYBOARD_OPACITY_PREF_STRING, fallback)
                 : fallback;
         return Math.max(30, Math.min(100, raw));
+    }
+
+    /** The groups of keys the PC keyboard shows, live: its header changes them during a stream. */
+    public static PcKeyGroups readPcKeyGroups(Context context) {
+        return PreferenceReader.pcKeyGroups(PreferenceManager.getDefaultSharedPreferences(context));
+    }
+
+    public static void savePcKeyGroups(Context context, PcKeyGroups groups) {
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putBoolean(PC_KEYBOARD_FUNCTION_PREF_STRING, groups.function)
+                .putBoolean(PC_KEYBOARD_NUMBERS_PREF_STRING, groups.numbers)
+                .putBoolean(PC_KEYBOARD_NAVIGATION_PREF_STRING, groups.navigation).apply();
     }
 
     public static PreferenceConfiguration readPreferences(Context context) {

@@ -49,8 +49,8 @@ pub enum Notice {
     /// The next attempt waits for this first.
     WaitingFor(WaitingFor),
     Stage(Stage),
-    /// The PC waits for the person playing to let this device in.
-    JoinWaits,
+    /// The PC holds the start back until this is done.
+    StartWaits(nightjar_core::connect::join_wait::StartWait),
     Started,
     Terminated(i32),
     Control(ControlEvent),
@@ -86,6 +86,8 @@ pub enum Notice {
     HostMenu(Result<(), String>),
     /// The PC's night mode and headphone surround, read or changed from the stream controls.
     HostAudio(super::super::menu_extras::AudioAnswer),
+    /// What this device's output is now, for Spatial sound.
+    SpatialSound(super::super::spatial_sound::Look),
     /// Couch Party Audio state read or written over the native API.
     PartyAudio(super::super::party_audio::PartyAudioAnswer),
     /// The guests of this device's game, read or changed.
@@ -194,6 +196,9 @@ pub struct Shared {
     /// Why the last failed attempt of an automatic recovery failed, for the message when the
     /// recovery gives up (`connect::recovery_gave_up`).
     pub last_failure: Mutex<Option<String>>,
+    /// Why the PC ended the stream, when the session already asked it ([`Listener::host_failure`]):
+    /// the end's message does not ask again.
+    pub host_reason: Mutex<Option<String>>,
     /// The game another device plays, which this start would close: named in the question.
     pub replaces: Mutex<Option<nightjar_core::http::PlayingOn>>,
     /// The connect attempt whose listener may still end the stream; changed only with
@@ -234,6 +239,11 @@ pub struct Shared {
     /// Monotonic counter incremented on `SDL_EVENT_AUDIO_DEVICE_ADDED`/`REMOVED` so the audio
     /// thread reopens hotplugged or recovered output streams without waiting for restart.
     pub audio_devices_changed: AtomicU64,
+    /// The output places the stream's surround around the player right now (Spatial sound).
+    pub sound_placed: Arc<std::sync::atomic::AtomicBool>,
+    /// SDL opened a microphone in this stream. On iOS SDL then owns the audio session and gives it
+    /// the category its own open devices need, so the sound has to play through SDL as well.
+    pub sdl_microphone: std::sync::atomic::AtomicBool,
     /// The stream ends into a reconnect (`Streaming::keep_decoder_for_reconnect`): the decoder's
     /// device and codec context are kept for the session that follows it, when they serve it
     /// (`Decoder::cleanup`).
@@ -273,6 +283,7 @@ impl Shared {
             pacer_backlog: Default::default(),
             notices: Mutex::new(Vec::new()),
             last_failure: Mutex::new(None),
+            host_reason: Mutex::new(None),
             replaces: Mutex::new(None),
             attempt: AtomicU32::new(0),
             decoder_name: Mutex::new(String::new()),
@@ -290,6 +301,8 @@ impl Shared {
             present_refused: AtomicU64::new(0),
             render_device_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_devices_changed: AtomicU64::new(0),
+            sound_placed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sdl_microphone: std::sync::atomic::AtomicBool::new(false),
             keep_decoder: std::sync::atomic::AtomicBool::new(false),
             background_muted: std::sync::atomic::AtomicBool::new(false),
             stream_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
@@ -466,13 +479,27 @@ pub struct Events {
     shared: Arc<Shared>,
     /// The connect attempt this listener belongs to.
     attempt: u32,
+    /// What the PC answered [`Listener::host_failure`].
+    said: Mutex<Option<String>>,
 }
 
 impl Events {
     /// The listener of the current connect attempt.
     pub fn new(shared: Arc<Shared>) -> Self {
         let attempt = shared.attempt.load(Ordering::SeqCst);
-        Self { shared, attempt }
+        Self {
+            shared,
+            attempt,
+            said: Mutex::new(None),
+        }
+    }
+
+    /// A listener whose PC has given `reason` for the end.
+    #[cfg(test)]
+    pub(super) fn answered(shared: Arc<Shared>, reason: &str) -> Self {
+        let events = Self::new(shared);
+        *lock(&events.said) = Some(reason.to_owned());
+        events
     }
 }
 
@@ -486,12 +513,25 @@ impl Listener for Events {
     }
 
     fn connection_terminated(&self, error: i32) {
+        if self.shared.attempt.load(Ordering::SeqCst) == self.attempt {
+            // A connection only lost reconnects, or says so itself.
+            let ended = nightjar_policy::launch::host_ended_stream(error);
+            *lock(&self.shared.host_reason) = lock(&self.said).take().filter(|_| ended);
+        }
         if !self
             .shared
             .notify_from(self.attempt, Notice::Terminated(error))
         {
             eprintln!("nightjar: dropped the end ({error}) of an earlier connection attempt");
         }
+    }
+
+    fn host_failure(&self) -> Option<String> {
+        let client = lock(&self.shared.host_client).clone()?;
+        // The app may cancel this client's requests as it leaves the stream.
+        let said = client.detached().failure_reason();
+        lock(&self.said).clone_from(&said);
+        said
     }
 
     fn control_event(&self, event: ControlEvent) {

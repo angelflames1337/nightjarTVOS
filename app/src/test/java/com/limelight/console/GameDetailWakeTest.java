@@ -143,6 +143,10 @@ public class GameDetailWakeTest {
         assertTrue("in time", done.getAsBoolean());
     }
 
+    private static String offline(Page page) {
+        return HomeStage.join(page.screen.getString(R.string.console_host_offline), "Tower");
+    }
+
     /** The page of Portal on Tower, opened while Tower is away (with a MAC address, unless {@code mac} is null). */
     private final class Page {
         final ConsoleRig rig;
@@ -150,7 +154,8 @@ public class GameDetailWakeTest {
         final Detail screen;
         final HostFeed feed;
         final TextView play;
-        final TextView note;
+        /** Over the title: how the PC is. Under it: what the page waits for. */
+        final TextView state, note;
 
         Page(String mac) throws Exception {
             this(mac, false, false);
@@ -158,6 +163,11 @@ public class GameDetailWakeTest {
 
         /** {@code pressedOnHome}: opened by Wake up on Home; {@code answers}: Tower came back by itself meanwhile. */
         Page(String mac, boolean pressedOnHome, boolean answers) throws Exception {
+            this(mac, pressedOnHome, answers, false);
+        }
+
+        /** {@code quiet}: a link opened it. */
+        Page(String mac, boolean pressedOnHome, boolean answers, boolean quiet) throws Exception {
             rig = new ConsoleRig(temporary.newFolder());
             // The PC listed its games once while it was awake; now only that is left of it.
             rig.transport.reply("tower", "library", ok(library("r", game("t-portal", 11, "Portal", "steam:400", false))));
@@ -170,14 +180,16 @@ public class GameDetailWakeTest {
                     .putExtra(GameDetailActivity.EXTRA_APP_ID, 11)
                     .putExtra(GameDetailActivity.EXTRA_TITLE, "Portal")
                     .putExtra(GameDetailActivity.EXTRA_HOST_NAME, "Tower")
+                    .putExtra(GameDetailActivity.EXTRA_QUIET, quiet)
                     .putExtra(GameDetailActivity.EXTRA_WAKE_PLAY, pressedOnHome);
             controller = Robolectric.buildActivity(Detail.class, intent).setup().visible();
             screen = controller.get();
             feed = ReflectionHelpers.getField(screen, "feed");
             ReflectionHelpers.setField(feed, "binder", binder());
             host(answers, mac);
-            play = screen.findViewById(R.id.detail_play);
-            note = screen.findViewById(R.id.detail_note);
+            play = screen.findViewById(R.id.hero_play);
+            state = screen.findViewById(R.id.stage_status);
+            note = screen.findViewById(R.id.hero_line);
         }
 
         /** Tower as the feed reports it now. */
@@ -252,6 +264,64 @@ public class GameDetailWakeTest {
             page.readsDone();
             page.pass(1_000);
             assertEquals("exactly one start", 1, Detail.played.size());
+        } finally {
+            page.close();
+        }
+    }
+
+    @Test
+    public void aPageThatALinkOpenedAsksThePcForNothingUntilItIsUsed() throws Exception {
+        for (boolean online : new boolean[] {true, false}) {
+            Page page = new Page("aa:bb:cc:dd:ee:ff", false, online, true);
+            try {
+                page.rig.transport.calls.clear();
+                await(() -> page.play.isEnabled());
+                for (int i = 0; i < 3; i++) {
+                    page.host(online, "aa:bb:cc:dd:ee:ff");
+                    page.pass(2_000);
+                    page.readsDone();
+                }
+                assertEquals("the saved library is shown", "Portal",
+                        page.screen.<TextView>findViewById(R.id.hero_title).getText().toString());
+                assertTrue("no request: " + page.rig.transport.calls, page.rig.transport.calls.isEmpty());
+                assertTrue("no wake", Detail.woken.isEmpty());
+                assertTrue("no start", Detail.played.isEmpty());
+
+                page.screen.onUserInteraction();
+                page.pass(300);
+                page.readsDone();
+                assertEquals("used, it reads the PC like any page", online, !page.rig.transport.calls.isEmpty());
+            } finally {
+                page.close();
+            }
+        }
+    }
+
+    @Test
+    public void aPressMeantForTheBrowserDoesNotReachALinksPage() throws Exception {
+        Page page = new Page("aa:bb:cc:dd:ee:ff", false, true, true);
+        try {
+            long shown = ReflectionHelpers.<Long>getField(page.screen, "shownAt");
+            for (long at : new long[] {shown - 5_000, shown, shown + GameDetailActivity.LINK_PRESS_GUARD_MS - 1}) {
+                page.screen.dispatchKeyEvent(new android.view.KeyEvent(at, at, android.view.KeyEvent.ACTION_DOWN,
+                        android.view.KeyEvent.KEYCODE_DPAD_CENTER, 0));
+                page.screen.dispatchTouchEvent(android.view.MotionEvent.obtain(at, at,
+                        android.view.MotionEvent.ACTION_DOWN, 1f, 1f, 0));
+                assertTrue("still untouched", page.screen.quiet());
+            }
+            // Held since before the page: it only repeats.
+            page.screen.dispatchKeyEvent(new android.view.KeyEvent(shown - 1, shown + 5_000,
+                    android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_CENTER, 40));
+            assertTrue(page.screen.quiet());
+            assertTrue("no start", Detail.played.isEmpty());
+
+            long later = shown + GameDetailActivity.LINK_PRESS_GUARD_MS;
+            page.screen.dispatchTouchEvent(android.view.MotionEvent.obtain(later, later,
+                    android.view.MotionEvent.ACTION_DOWN, 1f, 1f, 0));
+            assertTrue("a press the player means counts", !page.screen.quiet());
+            // A mouse that moved over the page has not ended the wait for the click.
+            assertTrue(page.screen.tooSoon(later - 1));
+            assertTrue(!page.screen.tooSoon(later));
         } finally {
             page.close();
         }
@@ -493,8 +563,9 @@ public class GameDetailWakeTest {
             await(() -> Detail.woken.size() == 1);
 
             page.pass(WakeLaunch.TIMEOUT_MS + 2_000);
-            assertEquals("the waiting note is gone", page.screen.getString(R.string.library_offline),
-                    page.note.getText().toString());
+            assertEquals(offline(page), page.state.getText().toString());
+            assertFalse("the waiting note is gone", page.note.isShown()
+                    && page.note.getText().toString().equals(page.screen.getString(R.string.console_wake_waiting, "Tower")));
             assertEquals(page.screen.getString(R.string.console_wake_and_play), page.play.getText().toString());
             assertTrue("and Play is not greyed out, to try again", page.play.isEnabled());
 
@@ -561,8 +632,7 @@ public class GameDetailWakeTest {
     public void aPcWithoutAMacAddressOffersACheckInsteadOfPlay() throws Exception {
         Page page = new Page(null);
         try {
-            String offline = page.screen.getString(R.string.library_offline);
-            await(() -> page.note.getText().toString().equals(offline));
+            await(() -> page.state.getText().toString().equals(offline(page)));
             assertTrue(page.play.isEnabled());
             assertEquals(page.screen.getString(R.string.files_refresh), page.play.getText().toString());
             page.play.performClick();
@@ -582,8 +652,7 @@ public class GameDetailWakeTest {
                 .commit();
         Page page = new Page("aa:bb:cc:dd:ee:ff");
         try {
-            String offline = page.screen.getString(R.string.library_offline);
-            await(() -> page.note.getText().toString().equals(offline));
+            await(() -> page.state.getText().toString().equals(offline(page)));
             assertTrue(page.play.isEnabled());
             assertEquals(page.screen.getString(R.string.files_refresh), page.play.getText().toString());
             page.play.performClick();
@@ -626,13 +695,15 @@ public class GameDetailWakeTest {
         Page page = new Page("aa:bb:cc:dd:ee:ff");
         try {
             page.waitForWakeButton();
-            TextView check = page.screen.findViewById(R.id.detail_stream_options);
+            TextView check = page.screen.findViewById(R.id.detail_check);
             assertTrue(check.isShown());
-            assertEquals(page.screen.getString(R.string.files_refresh), check.getText().toString());
+            assertEquals(page.screen.getString(R.string.files_refresh), check.getContentDescription().toString());
             answer = nativeHost("tower", "Tower", true);
             check.performClick();
             check.performClick();
-            assertEquals(page.screen.getString(R.string.pc_checking), check.getText().toString());
+            assertEquals(page.screen.getString(R.string.pc_checking), page.play.getText().toString());
+            assertEquals(HomeStage.join(page.screen.getString(R.string.pc_checking), "Tower"), page.state.getText().toString());
+            assertFalse(check.isEnabled());
             assertFalse(page.play.isEnabled());
             View settings = page.screen.findViewById(R.id.detail_profile);
             assertTrue(settings.isShown() && settings.performClick());
@@ -643,8 +714,7 @@ public class GameDetailWakeTest {
             assertEquals(Collections.singletonList("tower"), polls);
             assertTrue(Detail.woken.isEmpty());
             assertTrue(Detail.played.isEmpty());
-            assertEquals(page.screen.getString(R.string.settings), check.getText().toString());
-            assertEquals(page.screen.getString(R.string.game_settings_action), check.getContentDescription());
+            assertFalse("nothing is left to check", check.isShown());
         } finally {
             page.close();
         }

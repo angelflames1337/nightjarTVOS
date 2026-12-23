@@ -75,6 +75,17 @@ fn waiting_text(what: recovery::WaitingFor) -> &'static str {
 
 /// Android's `guest_waiting`.
 const JOIN_WAITS: &str = en("Waiting for the person playing to let you in…");
+/// Android's `steam_account_waiting`.
+const STEAM_ACCOUNT_WAITS: &str = en("Changing the Steam account on the PC…");
+
+/// What a start says while the PC holds its answer back.
+fn wait_text(wait: nightjar_core::connect::join_wait::StartWait) -> &'static str {
+    use nightjar_core::connect::join_wait::StartWait;
+    match wait {
+        StartWait::Join => JOIN_WAITS,
+        StartWait::SteamAccount => STEAM_ACCOUNT_WAITS,
+    }
+}
 
 fn stage_text(stage: Stage) -> &'static str {
     match nightjar_core::connect::stage_key(stage) {
@@ -88,7 +99,7 @@ fn stage_text(stage: Stage) -> &'static str {
     }
 }
 
-pub use nightjar_desktop_config::failure_text::termination_text;
+pub use nightjar_desktop_config::failure_text::{jumbo_untested_text, termination_text};
 pub use nightjar_policy::launch::host_ended_stream;
 
 pub fn connect_timeout_text() -> String {
@@ -418,6 +429,9 @@ pub(super) fn session_config(
         // Set by the caller from the host's CursorShapeVersion once serverinfo is known.
         cursor_shape_large: false,
         cursor_state: false,
+        // Set by the caller: once the route is known, and as it connects.
+        jumbo_path: None,
+        timeline: Default::default(),
     }
 }
 
@@ -641,6 +655,15 @@ pub(super) fn audio_configuration(
         AudioChannels::Surround714 => core_lifecycle::RequestedAudioChannels::Surround714,
     };
     core_lifecycle::audio_configuration(req, host_714, output_714)
+}
+
+/// The channels Spatial sound asks for.
+pub(super) fn placed_audio(channels: u8) -> AudioConfiguration {
+    match channels {
+        12 => audio_configuration(AudioChannels::Surround714, true, true),
+        8 => audio_configuration(AudioChannels::Surround71, false, false),
+        _ => audio_configuration(AudioChannels::Stereo, false, false),
+    }
 }
 
 pub use super::host_client_for;

@@ -52,7 +52,11 @@ impl Streaming {
                         // One surface per warning: the Control Center line only, no toast beside
                         // it. The protocol carries no severity and the two known codes are
                         // continuations, not failures, so there is no known-severe set to toast
-                        // for; a severity field would be a separate protocol decision.
+                        // for; a severity field would be a separate protocol decision. Another
+                        // Steam account is the exception: it decides whose saves the game opens.
+                        if warning.code == nightjar_core::http::launch_warning::STEAM_ACCOUNT_KEPT {
+                            self.show_toast(text.clone());
+                        }
                         self.launch_notice = Some(text);
                     }
                 }
@@ -159,6 +163,7 @@ impl Streaming {
                     }
                     self.needs_redraw = true;
                 }
+                Notice::SpatialSound(look) => self.looked_at_output(look),
                 Notice::PartyAudio(answer) => self.party_audio_answered(answer),
                 Notice::NetworkChanged(hint, after_loss) => {
                     // A session without roaming (off, or a host that does not roam) never roams,
@@ -289,7 +294,7 @@ impl Streaming {
                     }
                 }
                 Notice::Stage(_)
-                | Notice::JoinWaits
+                | Notice::StartWaits(_)
                 | Notice::Reconnecting(_)
                 | Notice::WaitingFor(_)
                 | Notice::Started => {}
@@ -297,6 +302,7 @@ impl Streaming {
         }
         self.poll_guests();
         self.poll_party_audio();
+        self.poll_spatial_sound();
         // A controller forwarded over USB pauses here and comes back once that stops.
         if pads.arbitration_due() {
             let audio = self.controller_audio_available();
@@ -325,6 +331,7 @@ impl Streaming {
         match local_controller_action(sc26_action, self.pads_focused()) {
             Some(Action::Quit) => self.exit = Some(Exit::User),
             Some(Action::Menu) => self.guide_menu = true,
+            Some(Action::Shortcut(combo)) => self.send_pad_shortcut(pads, combo),
             _ => {}
         }
         if let Some(notice) = pads.take_sc26_permission_notice() {
@@ -462,7 +469,10 @@ impl Streaming {
                         .rumble_mixer
                         .set_device_host_amplitude(dev_amp, now_ms);
                     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-                    if self.settings.device_haptics_fallback && pads.pads.is_empty() {
+                    if super::mobile_runtime::device_rumbles(
+                        self.settings.device_haptics_fallback,
+                        pads.pads.iter().map(|pad| pad.rumble_supported()),
+                    ) {
                         crate::ios_bridge::set_haptics_rumble(
                             f32::from(low_frequency) / 65535.0,
                             f32::from(high_frequency) / 65535.0,
@@ -514,10 +524,8 @@ impl Streaming {
                 if let Some(csv) = &self.timing_csv {
                     csv.reports(&records);
                 }
-                for (r, _) in records {
-                    self.window.timing_host_us += u64::from(r.host_us);
-                    self.window.timing_encode_us += u64::from(r.encode_us);
-                    self.window.timing_n += 1;
+                for (r, extra) in records {
+                    self.window.host_timing(&r, extra.as_ref());
                     self.doctor.host_sent(r.frame, r.host_us, r.send_us);
                     self.timings.push_back((r.frame, u64::from(r.host_us)));
                     if self.timings.len() > 64 {
@@ -623,15 +631,20 @@ impl Streaming {
             #[cfg(target_os = "ios")]
             ControlEvent::TextInput(notice) => {
                 if self.facts.text_input && self.settings.keyboard_follows_text_fields {
+                    let playing = self.session.input(|q| q.playing(Instant::now()));
                     self.text_field.notice_ios(
                         &notice,
                         crate::ios_bridge::known_foldable(),
                         text_field::request(true, &self.plan.info.capabilities).field_rect,
+                        playing,
                     );
                 }
             }
             #[cfg(not(target_os = "ios"))]
-            ControlEvent::TextInput(notice) => self.text_field.notice(&notice),
+            ControlEvent::TextInput(notice) => {
+                let playing = self.session.input(|q| q.playing(Instant::now()));
+                self.text_field.notice(&notice, playing);
+            }
             ControlEvent::ClipboardSync(frame) => {
                 if let Some(step) = self
                     .clipboard_sync

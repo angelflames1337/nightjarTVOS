@@ -23,8 +23,6 @@ import java.lang.ref.WeakReference;
 import java.util.Set;
 
 public final class PinGate {
-    /** How long the PIN screen's approval of one PC's stream start stays valid. */
-    static final long GRANT_MS = 60_000;
     private static final long LAUNCH_MS = 3_000;
 
     private static boolean secondScreen;
@@ -62,22 +60,8 @@ public final class PinGate {
 
     // ---- The decisions, delegated to nightjar-policy::pin ----
 
-    static boolean appNeeded(boolean pinSet, PinStore.Mode mode, boolean unlocked) {
-        return NightjarPinJni.gateAppNeeded(pinSet, mode.value, unlocked);
-    }
-
-    static boolean streamNeeded(boolean pinSet, PinStore.Mode mode, Set<String> pcs, String uuid,
-                                boolean unlocked, boolean grantValid) {
-        return NightjarPinJni.gateStreamNeeded(pinSet, mode.value, pcsJson(pcs), uuid, unlocked, grantValid);
-    }
-
     static boolean contains(Set<String> pcs, String uuid) {
         return NightjarPinJni.gateContains(pcsJson(pcs), uuid);
-    }
-
-    /** Whether the app was left unlocked recently enough on this boot. */
-    static boolean withinGrace(boolean sameBoot, long leftAt, long now, int graceMinutes) {
-        return NightjarPinJni.gateWithinGrace(sameBoot, leftAt, now, graceMinutes);
     }
 
     private static String pcsJson(Set<String> pcs) {
@@ -91,6 +75,11 @@ public final class PinGate {
     }
 
     // ---- Entry points ----
+
+    /** Whether a PIN lock of any kind is on, unlocked or not. */
+    public static synchronized boolean lockOn(Context context) {
+        return store(context).mode() != PinStore.Mode.OFF;
+    }
 
     /** The app is locked and nothing has unlocked it. */
     public static synchronized boolean needsPinForApp(Context context) {

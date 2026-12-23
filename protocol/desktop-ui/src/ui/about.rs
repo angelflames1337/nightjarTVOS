@@ -112,10 +112,10 @@ pub(super) fn credit_line(credit: &Credit) -> String {
 impl Launcher {
     pub(super) fn about_page(&mut self, ui: &mut Ui, commands: &mut Vec<Command>) {
         let focus = std::mem::take(&mut self.focus_screen);
-        column(ui, SETTINGS_W, |ui| {
+        column(ui, design_tokens::LAYOUT_SETTINGS_MAX_WIDTH, |ui| {
             ui.label(
                 RichText::new(NAME)
-                    .font(semibold(text::TITLE))
+                    .font(bold(text::LARGE_TITLE))
                     .color(ON_SURFACE),
             );
             ui.label(
@@ -128,10 +128,10 @@ impl Launcher {
             );
             ui.label(
                 RichText::new(COPYRIGHT)
-                    .font(regular(text::CAPTION))
+                    .font(regular(text::LABEL))
                     .color(ON_SURFACE_VARIANT),
             );
-            ui.add_space(space::M);
+            ui.add_space(space::L);
             ui.horizontal_wrapped(|ui| {
                 let source = quiet_button(ui, "Source and licenses");
                 if focus {
@@ -163,8 +163,20 @@ impl Launcher {
                 ui.add_space(space::XS);
                 ui.label(
                     RichText::new(status_text)
-                        .font(regular(text::CAPTION))
+                        .font(regular(text::LABEL))
                         .color(if warn { *WARN } else { *ON_SURFACE_VARIANT }),
+                );
+            }
+            if let Some((name, command)) = (crate::platform_hooks::hooks().installed_by)() {
+                ui.add_space(space::XS);
+                ui.label(
+                    RichText::new(installed_by_line(
+                        name,
+                        command,
+                        (crate::platform_hooks::hooks().self_update_checks)(),
+                    ))
+                    .font(regular(text::CAPTION))
+                    .color(ON_SURFACE_VARIANT),
                 );
             }
             section(ui, "Credits");
@@ -179,10 +191,25 @@ impl Launcher {
             ui.add_space(space::M);
             ui.label(
                 RichText::new(tr("Artwork from SteamGridDB. Game facts from IGDB.com."))
-                    .font(regular(text::CAPTION))
+                    .font(regular(text::LABEL))
                     .color(ON_SURFACE_VARIANT),
             );
         });
+    }
+}
+
+/// How a copy from a package manager is updated: `here` when Update now works beside it.
+pub(super) fn installed_by_line(name: &str, command: &str, here: bool) -> String {
+    if here {
+        trf(
+            "Installed with {0}. You can also update it with: {1}",
+            &[&name, &command],
+        )
+    } else {
+        trf(
+            "Installed with {0}. Update it with: {1}",
+            &[&name, &command],
+        )
     }
 }
 
@@ -217,7 +244,7 @@ fn credit_row(ui: &mut Ui, name: &str, line: &str) {
             );
             ui.label(
                 RichText::new(line)
-                    .font(regular(text::CAPTION))
+                    .font(regular(text::LABEL))
                     .color(ON_SURFACE_VARIANT),
             );
         });

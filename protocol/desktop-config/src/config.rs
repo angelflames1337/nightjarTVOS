@@ -3,9 +3,13 @@
 //! (`%APPDATA%\Nightjar` on Windows, `~/.config/nightjar` on Linux).
 
 mod art;
+pub mod backup;
 mod defaults_gen;
 mod enums;
+mod files;
 mod host;
+mod kinds;
+mod merge;
 mod migrate;
 mod override_fields;
 mod profiles;
@@ -31,6 +35,8 @@ pub use defaults_gen::{
 };
 pub use enums::*;
 pub use host::*;
+pub use kinds::SETTINGS_TOGETHER;
+pub(crate) use override_fields::{apply_field, capture_field};
 pub use profiles::*;
 pub use start_bitrate::*;
 #[cfg(test)]
@@ -84,6 +90,9 @@ pub struct Settings {
     pub audio: AudioChannels,
     /// Preferred SDL playback device name; empty uses the OS default audio output.
     pub audio_output_device: String,
+    /// "Spatial sound": this device or the PC places the sound around the player
+    /// (`nightjar_policy::spatial_sound`).
+    pub spatial_sound: bool,
     pub play_audio_on_host: bool,
     /// "Mute audio": the stream's audio is received and never opened on an output
     /// (`pipeline::audio_renderer`).
@@ -156,6 +165,8 @@ pub struct Settings {
     /// Nintendo layout: swap A/B and X/Y.
     pub swap_face_buttons: bool,
     pub controller_motion: bool,
+    /// "Gyro button": the button that lets a gyro through (Android's `list_gyro_button`).
+    pub gyro_button: nightjar_policy::controller::gyro_button::GyroButton,
     pub controller_audio: bool,
     pub back_opens_menu: bool,
     /// "Back button as Guide": the controller's Back (Select, View) sends Guide to the PC (Android's
@@ -174,6 +185,9 @@ pub struct Settings {
     /// Hold Start (400 ms) 8-sector radial quick wheel. Off by default so Hold-Start controller
     /// mouse mode (750 ms) is preserved unless opted in.
     pub gamepad_radial_wheel: bool,
+    /// What sits in the wheel's 8 places (`nightjar_policy::wheel_slots::Wheel`), for every PC and
+    /// game alike. Empty is the usual wheel.
+    pub radial_wheel_slots: String,
     pub analog_scrolling: AnalogScrolling,
     pub mouse_fixed_step: bool,
     /// Controller mouse sensitivity in percent (25 to 200; 100 is default).
@@ -228,6 +242,9 @@ pub struct Settings {
     /// hints, and stutter popups (Android's `checkbox_disable_warnings`). On by default; manual
     /// Stream Doctor in the Control Center remains available on demand.
     pub hide_connection_warnings: bool,
+    /// "Stream tips": keeps a small summary of each stream on this device and suggests a setting
+    /// that did better here (`crate::tips`). Off deletes the summaries.
+    pub stream_tips: bool,
     /// Client roaming (Experimental): keep the stream when this device changes networks, with a
     /// Rubylight PC that supports it. On by default.
     pub client_roaming: bool,
@@ -270,6 +287,11 @@ pub struct Settings {
     /// reports its text fields (0x553B) is asked to, so the on-screen keyboard opens and closes
     /// with them where SDL has one (stream/text_field.rs). On by default.
     pub keyboard_follows_text_fields: bool,
+    /// The groups of keys the on-screen PC keyboard shows (Android's `checkbox_pc_keyboard_*`); its
+    /// header changes them during a stream too.
+    pub pc_keyboard_function_keys: bool,
+    pub pc_keyboard_number_row: bool,
+    pub pc_keyboard_navigation_keys: bool,
     /// Dual screen mode (Android's `checkbox_dual_screen`): with a second monitor and a PC that keeps
     /// a device's second stream beside its first, a stream starts a second one of the same game,
     /// full screen on the other monitor (`second_screen.rs`). Off by default.
@@ -335,6 +357,9 @@ pub struct Settings {
     pub home_layout: HomeLayout,
     pub home_group: HomeGroup,
     pub home_card_size: CardSize,
+    /// iPhone and iPad: the games show in the device's own search (`nightjar_policy::games_outside`;
+    /// Android's `checkbox_games_outside`). Without effect while a PIN lock is on.
+    pub games_outside: bool,
     /// iPhone Duo open: the launcher's side bar stands at the right edge, not the left.
     pub duo_rail_right: bool,
     /// What Home's rows and All games sort by, and which way.
@@ -353,6 +378,9 @@ pub struct Settings {
     pub setup_card_host: Option<u64>,
     /// The card was offered on this install: it never comes back, even after every PC is unpaired.
     pub setup_card_seen: bool,
+    /// The first run's offer to use Moonlight's PCs was answered: it stays away, and Add PC still
+    /// has it. No setting, as `settings_more_open`.
+    pub moonlight_offer_seen: bool,
     /// The Control Center was opened once on this device: the connecting screen stops saying how.
     pub control_center_opened: bool,
     /// Frame pacing was Lowest latency when Balanced became the default (Windows), and nothing says
@@ -429,6 +457,8 @@ pub struct Settings {
     pub picture_position_y: i32,
     /// Flip the stream display orientation 180 degrees.
     pub flip_screen: bool,
+    /// iPhone and iPad: a stream shows on a connected monitor or TV, and the device is its touchpad.
+    pub external_display: bool,
     /// Route game rumble to the device Taptic Engine when no rumble gamepad is active.
     pub device_haptics_fallback: bool,
     /// Synthesize real-time tactile feedback from stream audio (`nightjar_policy::audio_haptics`).
@@ -452,6 +482,10 @@ pub struct Settings {
     /// Desktop-only: master switch allowing a local MCP computer-use client to capture frames and
     /// inject input. Disabled by default; never overridable per PC, game, or profile.
     pub mcp_computer_use_enabled: bool,
+    /// Desktop-only: an AI assistant on this device may ask to read stream measurements, settings
+    /// and the redacted log, and to propose settings (`crate::assist`). Each access needs the
+    /// player's Allow. Apart from computer use, off by default, never overridable.
+    pub mcp_troubleshooting_enabled: bool,
     /// Desktop-only: require explicit human approval before an MCP agent can send input.
     pub mcp_require_session_approval: bool,
     /// Desktop-only: cooldown after human input before an MCP agent may resume (500..=60000 ms).
@@ -460,7 +494,8 @@ pub struct Settings {
     /// Desktop-only: sliding 1-second cap on MCP agent input actions (1..=60).
     #[serde(deserialize_with = "migrate::mcp_max_actions_per_sec")]
     pub mcp_max_actions_per_sec: u32,
-    /// Desktop-only: prefer an isolated spectator virtual display during MCP agent control.
+    /// Read by nothing here and without a row: an agent works in the stream's own window, and only
+    /// the host can give it a display of its own. Kept so that settings files keep their value.
     pub mcp_spectator_virtual_display: bool,
 }
 

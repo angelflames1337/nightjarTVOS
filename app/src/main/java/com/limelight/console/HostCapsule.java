@@ -50,6 +50,9 @@ final class HostCapsule {
         /** Shows only this PC's games on the screen ({@code uuid}), or every PC's (null), and saves the choice. */
         void setHostFilter(String uuid);
 
+        /** The PC to name whichever else answers, or null. */
+        default ComputerDetails openWorkPc() { return null; }
+
         /** All paired PCs currently known to the screen, even when a host filter is active. */
         default List<ComputerDetails> allHosts() { return Collections.emptyList(); }
     }
@@ -63,7 +66,8 @@ final class HostCapsule {
 
     /**
      * @param sheetHost the screen's root, which the sheet of PCs is laid over
-     * @param capsule the capsule, with its name ({@code home_pc_name}) and dot ({@code home_pc_dot}) inside
+     * @param capsule the frame's picker, with its name ({@code home_pc_name}) and dot ({@code home_pc_dot}) inside; null on a phone's page
+     *        that has the way back in its place
      */
     HostCapsule(ComponentActivity activity, ViewGroup sheetHost, View capsule, Screen screen) {
         this.activity = activity;
@@ -81,14 +85,33 @@ final class HostCapsule {
         return shown;
     }
 
-    /** Names the PC of {@code model}; hidden while there is none. */
+    private HomeModel.HostCard named(HomeModel model) {
+        ComputerDetails work = screen.openWorkPc();
+        for (HomeModel.HostCard card : model.hosts) {
+            if (work != null && card.uuid.equals(work.uuid)) return card;
+        }
+        return shownHost(model);
+    }
+
+    /** Names the PC of {@code model}; hidden while there is none. The pages without PCs of their own show the same one from now on. */
     void show(HomeModel model) {
-        HomeModel.HostCard shown = shownHost(model);
+        HomeModel.HostCard shown = named(model);
         final HomeModel.HostCard only = model.hosts.size() == 1 ? shown : null;
-        HomeChrome.showHost(capsule, shown, v -> {
+        PcPicker.own(capsule);
+        PcPicker.show(capsule, shown, v -> {
             if (only != null) showOptions(only);
             else showSheet();
         });
+        ShellPc.publish(activity, shown, rowsOf(model));
+    }
+
+    private List<HostSheet.Row> rowsOf(HomeModel model) {
+        List<HostSheet.Row> rows = new ArrayList<>();
+        HomeModel.HostCard current = named(model);
+        for (HomeModel.HostCard card : model.hosts) {
+            rows.add(HostSheet.rowOf(activity, card, screen.host(card.uuid), runningGameOf(model, card.uuid), card == current));
+        }
+        return rows;
     }
 
     /** Show each PC's status and return focus to the selector on Back. */
@@ -96,13 +119,7 @@ final class HostCapsule {
         if (menu != null) return;
         if (sheet == null) sheet = HostSheet.attach(activity, sheetHost, capsule);
         if (sheet.isOpen()) return;
-        HomeModel model = screen.model();
-        List<HostSheet.Row> rows = new ArrayList<>();
-        HomeModel.HostCard current = shownHost(model);
-        for (HomeModel.HostCard card : model.hosts) {
-            rows.add(HostSheet.rowOf(activity, card, screen.host(card.uuid), runningGameOf(model, card.uuid), card == current));
-        }
-        sheet.show(rows, this::showOptions);
+        sheet.show(rowsOf(screen.model()), this::showOptions);
     }
 
     /** Opens the existing options sheet for {@code uuid} without starting or resuming any game. */

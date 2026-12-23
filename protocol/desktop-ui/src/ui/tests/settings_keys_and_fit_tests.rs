@@ -60,6 +60,10 @@ fn at_150_percent_in_german_a_1280x720_window_clips_no_button() {
         assert_fits(&f, &format!("PCs, {}", state.name), false);
         // Every dialog a PC can open, at the busiest state.
         let id = f.hosts.list[0].id;
+        f.l.from_moonlight = Some(crate::ui::FromMoonlight {
+            found: true,
+            folder: None,
+        });
         let approving = |name: &str, busy: bool| Dialog::ApprovePairing {
             host: id,
             request: "a1".into(),
@@ -82,6 +86,7 @@ fn at_150_percent_in_german_a_1280x720_window_clips_no_button() {
                 error: None,
             },
             Dialog::PairingHelp,
+            Dialog::FromMoonlight,
             Dialog::Rename {
                 host: id,
                 text: String::new(),
@@ -297,7 +302,7 @@ fn the_options_dialog_shows_every_option_whole_or_fades_the_edge_it_scrolls_past
                 .memory(|m| m.area_rect(menu_id))
                 .expect("PC options menu");
             assert!(
-                menu_rect.top() >= super::chrome::BAR_TOP + super::chrome::BAR_H - 1.0
+                menu_rect.top() >= frame::bar_band(&f.ctx).max - 1.0
                     && menu_rect.bottom() <= screen.bottom() - 8.0 + 1.0,
                 "{what}: menu {menu_rect:?} must stay below top bar and inside window {screen:?}"
             );
@@ -463,7 +468,7 @@ fn a_pcs_options_in_a_short_window_stay_below_the_top_bar() {
         .memory(|m| m.area_rect(Id::unique(("menu", "host-options"))))
         .expect("the menu was laid out");
     assert!(
-        menu.top() >= chrome::BAR_TOP + chrome::BAR_H,
+        menu.top() >= frame::bar_band(&f.ctx).max,
         "clear of the top bar: {menu:?}"
     );
     assert!(menu.bottom() <= 720.0, "{menu:?}");
@@ -473,6 +478,61 @@ fn a_pcs_options_in_a_short_window_stay_below_the_top_bar() {
 fn at_150_percent_in_german_every_settings_page_fits_the_width() {
     let mut f = Frames::new(record("PC", true, false), Reach::Online);
     fit_150(&mut f);
+    every_settings_page_fits(f);
+}
+
+/// nightjar#442: a 65" 4K TV on a PC. Auto is 200 % there and 250 % was the end; the sizes above it
+/// fit every page as well.
+#[test]
+fn a_4k_tv_is_offered_300_and_400_percent_and_every_page_fits() {
+    for (steps, percent) in [(2, 300), (3, 400)] {
+        let mut f = Frames::new(record("PC", true, false), Reach::Online);
+        f.l.settings.language = crate::config::Language::German;
+        f.monitor = Some(vec2(3840.0, 2160.0));
+        f.window = f.monitor;
+        f.settle();
+        assert_eq!(f.ctx.zoom_factor(), 2.0, "Auto");
+        for _ in 0..steps {
+            f.press_with(Key::Equals, egui::Modifiers::COMMAND);
+        }
+        assert_eq!(f.l.settings.ui_zoom, percent);
+        f.size = vec2(3840.0, 2160.0) / (percent as f32 / 100.0);
+        f.settle();
+        assert_eq!(f.ctx.zoom_factor(), percent as f32 / 100.0);
+        every_settings_page_fits(f);
+    }
+}
+
+/// A window on that 4K screen: 400 % would leave 320x200 points of it, which only Ctrl+0 or the mouse
+/// lead out of. It shows as 250 %, the row says so, and the choice comes back with the room for it.
+#[test]
+fn a_window_too_small_for_a_large_size_shows_a_smaller_one_and_says_so() {
+    let mut f = Frames::new(record("PC", true, false), Reach::Online);
+    f.monitor = Some(vec2(3840.0, 2160.0));
+    f.window = Some(vec2(1280.0, 800.0));
+    f.l.settings.ui_zoom = 250;
+    f.press_with(Key::Equals, egui::Modifiers::COMMAND);
+    assert_eq!(f.l.settings.ui_zoom, 250, "the top step in this window");
+    f.l.settings.ui_zoom = 400;
+    f.size = vec2(1280.0, 4000.0);
+    f.l.go(Screen::Settings);
+    f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
+    f.l.settings_view.section = "App";
+    f.settle();
+    assert_eq!(f.ctx.zoom_factor(), 2.5);
+    assert!(shows(&f, "400%, here 250%"), "{:?}", f.drawn);
+    f.press_with(Key::Minus, egui::Modifiers::COMMAND);
+    assert_eq!(f.l.settings.ui_zoom, 200, "steps from the size shown");
+    f.l.settings.ui_zoom = 400;
+    f.window = f.monitor;
+    f.settle();
+    assert_eq!(f.ctx.zoom_factor(), 4.0, "maximised");
+    assert!(shows(&f, "400%") && !shows(&f, "400%, here 250%"));
+}
+
+fn every_settings_page_fits(mut f: Frames) {
+    // With the controller row in the shortcut's editor.
+    f.l.pad_shortcuts = Some(Default::default());
     // Every row of every section.
     f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
     let id = f.hosts.list[0].id;
@@ -483,6 +543,7 @@ fn at_150_percent_in_german_every_settings_page_fits_the_width() {
         Screen::Profiles,
         Screen::Controllers,
         Screen::Shortcuts,
+        Screen::WheelPlaces,
     ] {
         f.l.go(screen);
         f.settle();
@@ -505,6 +566,8 @@ fn at_150_percent_in_german_every_settings_page_fits_the_width() {
             f.l.settings_view.query.clear();
         }
     }
+    // The dialogs are held to the window's height, so not over a page that scrolls past its edge.
+    f.l.go(Screen::Profiles);
     for dialog in [
         Dialog::ProfileName {
             id: None,
@@ -516,6 +579,7 @@ fn at_150_percent_in_german_every_settings_page_fits_the_width() {
             id: None,
             name: String::new(),
             chord: String::new(),
+            combo: None,
             error: Some("Use between 1 and 8 keys in each chord.".into()),
         },
         Dialog::DeleteProfile {
@@ -562,6 +626,9 @@ fn at_150_percent_in_german_the_roaming_row_fits_with_each_choice() {
             f.l.settings.client_roaming = roaming;
             f.l.settings.roaming_metered = metered;
             f.l.go(screen);
+            f.settle();
+            // At 853 points the section is a page behind the list.
+            f.l.settings_view.page_open = true;
             f.settle();
             assert!(
                 shown(&f, "Netzwerkwechsel"),
@@ -731,6 +798,23 @@ fn ctrl_equals_minus_and_zero_step_the_zoom_except_in_a_text_field() {
     assert_eq!(f.l.settings.ui_zoom, 0, "a text field keeps Ctrl+=");
 }
 
+/// A webOS TV reports no screen to size the interface by: Auto, also after Reset all settings, is
+/// the size the TV's app names, and any size chosen applies as it is.
+#[test]
+fn auto_is_the_size_a_tvs_app_names() {
+    let mut f = Frames::new(record("PC", true, true), Reach::Online);
+    assert_eq!(f.ctx.zoom_factor(), 1.0, "a computer's 1080p screen");
+    f.l.auto_zoom = Some(150);
+    f.settle();
+    assert_eq!(f.ctx.zoom_factor(), 1.5);
+    f.l.settings.ui_zoom = 115;
+    f.settle();
+    assert_eq!(f.ctx.zoom_factor(), 1.15);
+    f.l.settings = crate::ui::settings::reset_to_defaults(&f.l.settings);
+    f.settle();
+    assert_eq!(f.ctx.zoom_factor(), 1.5);
+}
+
 #[test]
 fn the_options_list_follows_the_pc_state() {
     let mut host = Frames::new(record("PC", false, false), Reach::Online)
@@ -793,7 +877,7 @@ fn a_toast_shows_over_the_launcher_and_goes_away() {
     assert!(
         f.drawn
             .iter()
-            .any(|t| t == "Hades wird auf dem PC beendet …"),
+            .any(|t| t == "Hades wird auf dem PC beendet…"),
         "{:?}",
         f.drawn
     );

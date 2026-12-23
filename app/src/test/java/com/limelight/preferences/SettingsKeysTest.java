@@ -63,12 +63,12 @@ public class SettingsKeysTest {
     };
     // Rows that open a screen or a dialog and store nothing under their key.
     private static final Set<String> ACTIONS = new HashSet<>(Arrays.asList(
-            "gpu_driver", "color_lut", "reset_vendor_key_hangs", "keyboard_shortcuts_editor", "stream_hotkeys", "controller_button_mapping",
+            "gpu_driver", "color_lut", "reset_vendor_key_hangs", "keyboard_shortcuts_editor", "stream_hotkeys", "radial_wheel_places", "controller_button_mapping",
             "controller_test", "controller_stick_calibration", "gyro_mapping_profiles", "stream_profiles", "performance_overlay_customize", "reset_osc", "check_updates_now", "help", "latency_benchmark", "report_problem", "about_app", "reset_all", "export_latency_csv",
             "pin_lock",
             "backup_and_sync",
             "game_info_steamgriddb", "game_info_igdb_client_id", "game_info_igdb_client_secret",
-            "network_tests",
+            "network_tests", SettingRules.MIC_HAND_BACK,
             StreamSettings.PACE_CALIBRATION_KEY,
             StreamSettings.HDR_CALIBRATION_KEY,
             StreamSettings.SHARP_COLOR_KEY, StreamSettings.CONTROLLERS_KEY,
@@ -99,9 +99,11 @@ public class SettingsKeysTest {
             "simple_vrr_opt_in", "simple_vrr_last",
             "list_stream_menu_button_y", "list_stream_menu_button_x", "list_stream_menu_button_lb", "list_stream_menu_button_rb",
             com.limelight.console.OpenPlay.SETTING,
+            com.limelight.outside.GamesOutside.PREF,
             com.limelight.ui.AppTheme.THEME,
             com.limelight.ui.AppTheme.HIGH_CONTRAST,
             com.limelight.ui.AppTheme.HOME_ARTWORK,
+            com.limelight.tips.TipBook.SETTING,
             com.limelight.binding.input.GyroDiagnosticOverlay.PREF_SHOW_DIAGNOSTICS,
             com.limelight.ui.AppTheme.UI_SCALE,
             com.limelight.ui.AppTheme.CONTROL_CENTER_SCALE,
@@ -327,6 +329,7 @@ public class SettingsKeysTest {
         reads.put("checkbox_gamepad_touchpad_as_mouse", new Read(false, true, c -> c.gamepadTouchpadAsMouse));
         reads.put("checkbox_gamepad_motion_sensors", new Read(true, false, c -> c.gamepadMotionSensors));
         reads.put("checkbox_gamepad_motion_fallback", new Read(false, true, c -> c.gamepadMotionSensorsFallbackToDevice));
+        reads.put("list_gyro_button", new Read("always", "hold_l2", c -> c.gyroButton));
         reads.put("checkbox_report_device_battery", new Read(false, true, c -> c.reportDeviceBattery));
         reads.put("checkbox_vibrate_fallback", new Read(false, true, c -> c.vibrateFallbackToDevice));
         reads.put("seekbar_vibrate_fallback_strength", new Read(100, 150, c -> c.vibrateFallbackToDeviceStrength));
@@ -354,6 +357,9 @@ public class SettingsKeysTest {
         reads.put("list_pc_keyboard_layout", new Read("auto", "de", c -> c.pcKeyboardLayout));
         reads.put("seekbar_pc_keyboard_size", new Read(50, 60, c -> c.pcKeyboardSize));
         reads.put("seekbar_pc_keyboard_opacity", new Read(90, 60, c -> c.pcKeyboardOpacity));
+        reads.put("checkbox_pc_keyboard_function_keys", new Read(true, false, c -> c.pcKeyGroups.function));
+        reads.put("checkbox_pc_keyboard_number_row", new Read(true, false, c -> c.pcKeyGroups.numbers));
+        reads.put("checkbox_pc_keyboard_navigation_keys", new Read(true, false, c -> c.pcKeyGroups.navigation));
         reads.put("seekbar_mouse_speed", new Read(100, 200, c -> c.mouseSpeed));
         reads.put("seekbar_trackpad_sensitivity_x", new Read(100, -100, c -> c.trackpadSensitivityX));
         reads.put("seekbar_trackpad_sensitivity_y", new Read(100, -100, c -> c.trackpadSensitivityY));
@@ -378,6 +384,7 @@ public class SettingsKeysTest {
         reads.put("checkbox_show_touchpad_button", new Read(false, true, c -> c.showTouchpadButton));
         reads.put("checkbox_osc_steam_controls", new Read(false, true, c -> c.oscSteamControls));
         reads.put("seekbar_osc_opacity", new Read(90, 50, c -> c.oscOpacity));
+        reads.put("checkbox_spatial_sound", new Read(false, true, c -> c.spatialSound));
         reads.put("checkbox_host_audio", new Read(false, true, c -> c.playHostAudio));
         reads.put("checkbox_enable_mic", new Read(false, true, c -> c.enableMic));
         reads.put("list_mic_echo_cancel", new Read("auto", "off", c -> c.micEcho));
@@ -435,7 +442,7 @@ public class SettingsKeysTest {
         reads.put("checkbox_client_roaming", new Read(true, false, c -> c.clientRoaming));
         reads.put("checkbox_roaming_metered", new Read(false, true, c -> c.roamingMetered));
         reads.put("jumbo_frames", new Read(false, true, c -> c.jumboFrames));
-        reads.put("checkbox_wifi_keepawake", new Read(true, false, c -> c.wifiKeepAwake));
+        reads.put("checkbox_wifi_keepawake", new Read(false, true, c -> c.wifiKeepAwake));
         reads.put("checkbox_internet_play", new Read(true, false, c -> c.internetPlay));
         reads.put("conntest_auto", new Read(true, false, c -> c.conntestAuto));
         reads.put("checkbox_wake_on_lan", new Read(true, false, c -> c.wakeOnLan));

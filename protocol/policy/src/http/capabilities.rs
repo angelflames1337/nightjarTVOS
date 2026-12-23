@@ -160,6 +160,8 @@ impl HostCapabilities {
         evidence.launch_curtain_offered = listed(rubylight_native_api::feature::LAUNCH_CURTAIN);
         evidence.hub_sync_offered = listed(rubylight_native_api::feature::HUB_SYNC);
         evidence.party_audio_offered = listed(rubylight_native_api::feature::AUDIO_PARTY);
+        evidence.headphone_surround_offered =
+            listed(rubylight_native_api::feature::AUDIO_HEADPHONE_SURROUND);
         evidence.workstation_workspaces_offered = native.capabilities.api_version == 1
             && listed(rubylight_native_api::feature::WORKSTATION_WORKSPACES);
         evidence.workstation_control_offered = native.capabilities.api_version == 1
@@ -173,6 +175,8 @@ impl HostCapabilities {
         evidence.workstation_agent_offered =
             listed(rubylight_native_api::feature::WORKSTATION_AGENT)
                 && (permissions.view || permissions.launch || permissions.host_control);
+        evidence.game_updates_offered =
+            listed(rubylight_native_api::feature::LIBRARY_UPDATES) && permissions.launch;
         Self::from_evidence(evidence)
     }
 

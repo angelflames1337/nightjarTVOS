@@ -177,7 +177,16 @@ public interface WorkSessionBridge {
     default void setCapabilities(boolean securityKey, boolean wheelInput, boolean penInput,
                                  boolean clipboardImage, boolean filesDownload, boolean fileCancel,
                                  boolean multiApp, boolean microphone,
-                                 boolean desktopPresentation, boolean tabletGranted) {
+                                 boolean desktopPresentation, boolean windowEnd,
+                                 boolean tabletGranted) {
+    }
+
+    /**
+     * True once when the host stopped a window again right after it came back. The native session
+     * keeps asking for it on its own.
+     */
+    default boolean takeWindowFailing() {
+        return false;
     }
 
     /** True when the native handle survives a transient disconnect for reconnect + file resume. */
@@ -369,6 +378,11 @@ public interface WorkSessionBridge {
         return false;
     }
 
+    /** Whether Work goes on without a window. The next one that opens shows by itself. */
+    default boolean isNoWindowOpen() {
+        return false;
+    }
+
     /** True when a negotiated {@code RWBN} kind 5/6 video receiver is active. */
     default boolean isVideoLive() {
         return false;
@@ -508,14 +522,6 @@ public interface WorkSessionBridge {
         @NonNull
         public byte[] rgba() {
             return rgba.clone();
-        }
-
-        /** Copies the RGBA bytes into {@code out} and returns how many were copied. */
-        public int copyRgbaInto(@NonNull byte[] out) {
-            if (out == null) throw new IllegalArgumentException("out");
-            int length = Math.min(out.length, rgba.length);
-            System.arraycopy(rgba, 0, out, 0, length);
-            return length;
         }
 
         public int byteCount() {
@@ -677,15 +683,5 @@ public interface WorkSessionBridge {
     /** True when committed downloads must be published via an adopted native file descriptor. */
     default boolean requiresCommittedDownloadFd() {
         return false;
-    }
-
-    /** Returns the surface with {@code surfaceId}, or null when it is not published. */
-    @Nullable
-    static Surface findSurface(@Nullable List<Surface> surfaces, long surfaceId) {
-        if (surfaces == null) return null;
-        for (Surface surface : surfaces) {
-            if (surface != null && surface.surfaceId == surfaceId) return surface;
-        }
-        return null;
     }
 }

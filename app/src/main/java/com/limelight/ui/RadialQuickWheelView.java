@@ -1,5 +1,5 @@
 /**
- * Obsidian Ruby 8-sector radial quick wheel overlay rendered over the stream when holding Start.
+ * 8-sector radial quick wheel overlay rendered over the stream when holding Start.
  *
  * <p>Inspired by Moonlight V+'s Start-hold wheel overlay (qiin2333/moonlight-vplus, GPL-3.0).
  */
@@ -23,11 +23,12 @@ import androidx.core.content.ContextCompat;
 
 import com.limelight.R;
 import com.limelight.binding.input.StartRadialWheelState;
+import com.limelight.binding.input.WheelSlots;
 
 import java.util.Locale;
 
 /**
- * Draws the 8-sector radial quick wheel, active Rubylight Ruby sector highlight, center cancel hub,
+ * Draws the 8-sector radial quick wheel, the pointed-at sector, center cancel hub,
  * and 2-second cancelable disconnect confirmation countdown ring.
  */
 public final class RadialQuickWheelView extends View {
@@ -39,6 +40,8 @@ public final class RadialQuickWheelView extends View {
 
     private static final float SWEEP_DEG = 360f / StartRadialWheelState.SECTOR_COUNT;
     private static final float GAP_DEG = 2.6f;
+    /** What cannot be done now stands back this far. */
+    private static final float DISABLED = 0.45f;
 
     private final Paint scrimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint sectorFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -68,6 +71,10 @@ public final class RadialQuickWheelView extends View {
 
     private final String[] labels = new String[StartRadialWheelState.SECTOR_COUNT];
     private final boolean[] enabled = new boolean[StartRadialWheelState.SECTOR_COUNT];
+    /** The places that end the stream or the game: red, and counted down. */
+    private final boolean[] danger = new boolean[StartRadialWheelState.SECTOR_COUNT];
+    /** In the settings: no scrim, and the hub only names the place. */
+    private boolean editing;
     private int selectedSector = StartRadialWheelState.SECTOR_NONE;
     private boolean disconnectCountdown;
     private long disconnectRemainingMs;
@@ -106,23 +113,25 @@ public final class RadialQuickWheelView extends View {
         countdownArcPaint.setStyle(Paint.Style.STROKE);
         countdownArcPaint.setStrokeCap(Paint.Cap.ROUND);
 
+        Typeface regular = AppTheme.face(context);
+        Typeface bold = AppTheme.boldFace(context);
         labelPaint.setTextAlign(Paint.Align.CENTER);
-        labelPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        labelPaint.setTypeface(regular);
 
         disabledLabelPaint.setTextAlign(Paint.Align.CENTER);
-        disabledLabelPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        disabledLabelPaint.setTypeface(regular);
 
         selectedLabelPaint.setTextAlign(Paint.Align.CENTER);
-        selectedLabelPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        selectedLabelPaint.setTypeface(bold);
 
         dangerSelectedLabelPaint.setTextAlign(Paint.Align.CENTER);
-        dangerSelectedLabelPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        dangerSelectedLabelPaint.setTypeface(bold);
 
         hubTitlePaint.setTextAlign(Paint.Align.CENTER);
-        hubTitlePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        hubTitlePaint.setTypeface(bold);
 
         hubSubPaint.setTextAlign(Paint.Align.CENTER);
-        hubSubPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        hubSubPaint.setTypeface(regular);
 
         java.util.Arrays.fill(enabled, true);
         applyThemeColors();
@@ -162,30 +171,29 @@ public final class RadialQuickWheelView extends View {
             hubTitlePaint.setColor(Color.WHITE);
             hubSubPaint.setColor(Color.WHITE);
         } else {
-            int moon = ContextCompat.getColor(ctx, R.color.nj_color_moon);
+            int ink = ContextCompat.getColor(ctx, R.color.nj_surface_control_center_label);
             int moonInk = ContextCompat.getColor(ctx, R.color.nj_color_moon_ink);
-            scrimPaint.setColor(0x7A090B10);
-            sectorFillPaint.setColor(0xDE161922);
-            sectorDisabledFillPaint.setColor(0x9911131A);
-            sectorSelectedFillPaint.setColor((moon & 0x00FFFFFF) | 0xEB000000);
-            sectorDangerSelectedFillPaint.setColor(0xEBB51936);
-            sectorStrokePaint.setColor(0x7043495E);
-            sectorStrokePaint.setStrokeWidth(Math.max(1f, 1.25f * density));
+            scrimPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_surface_control_center_scrim));
+            sectorFillPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_surface_control_center_fill));
+            sectorDisabledFillPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_surface_control_center_rail_fill));
+            sectorSelectedFillPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_color_moon));
+            sectorDangerSelectedFillPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_color_danger_fill));
+            sectorStrokePaint.setColor(ContextCompat.getColor(ctx, R.color.nj_surface_control_center_rim_top));
+            sectorStrokePaint.setStrokeWidth(Math.max(1f, density));
             sectorAccentArcPaint.setColor(moonInk);
             sectorAccentArcPaint.setStrokeWidth(Math.max(2f, 3f * density));
-            hubFillPaint.setColor(0xEE101219);
-            hubStrokePaint.setColor(0x99F5F7FA);
-            hubStrokePaint.setStrokeWidth(Math.max(1.5f, 1.8f * density));
-            countdownTrackPaint.setColor(0x44FF7596);
+            hubFillPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_surface_control_center_fill));
+            hubStrokePaint.setStrokeWidth(Math.max(1.5f, 2f * density));
+            countdownTrackPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_surface_control_center_card_fill));
             countdownTrackPaint.setStrokeWidth(Math.max(3f, 4.5f * density));
-            countdownArcPaint.setColor(0xFFFF4F73);
+            countdownArcPaint.setColor(moonInk);
             countdownArcPaint.setStrokeWidth(Math.max(3f, 4.5f * density));
-            labelPaint.setColor(0xFFDDE2F0);
-            disabledLabelPaint.setColor(0x7ADDE2F0);
-            selectedLabelPaint.setColor(Color.WHITE);
-            dangerSelectedLabelPaint.setColor(Color.WHITE);
-            hubTitlePaint.setColor(Color.WHITE);
-            hubSubPaint.setColor(0xFFFF9FB6);
+            labelPaint.setColor(ink);
+            disabledLabelPaint.setColor(androidx.core.graphics.ColorUtils.setAlphaComponent(ink, Math.round(255 * DISABLED)));
+            selectedLabelPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_color_on_moon));
+            dangerSelectedLabelPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_color_on_danger_fill));
+            hubTitlePaint.setColor(ink);
+            hubSubPaint.setColor(ContextCompat.getColor(ctx, R.color.nj_surface_control_center_label_secondary));
         }
     }
 
@@ -211,15 +219,10 @@ public final class RadialQuickWheelView extends View {
     public void refreshDefaultLabels(boolean screenshotAvailable, boolean dvrAvailable,
                                      boolean micAvailable, boolean micMuted) {
         Context ctx = getContext();
-        labels[StartRadialWheelState.Sector.CONTROL_CENTER.index] = ctx.getString(R.string.radial_wheel_control_center);
-        labels[StartRadialWheelState.Sector.MOUSE_EMULATION.index] = ctx.getString(R.string.radial_wheel_mouse);
-        labels[StartRadialWheelState.Sector.KEYBOARD.index] = ctx.getString(R.string.radial_wheel_keyboard);
-        labels[StartRadialWheelState.Sector.HUD_CYCLE.index] = ctx.getString(R.string.radial_wheel_hud);
-        labels[StartRadialWheelState.Sector.SCREENSHOT.index] = ctx.getString(R.string.radial_wheel_screenshot);
-        labels[StartRadialWheelState.Sector.SAVE_CLIP.index] = ctx.getString(R.string.radial_wheel_save_clip);
-        labels[StartRadialWheelState.Sector.MIC_MUTE.index] = ctx.getString(
-                micMuted ? R.string.radial_wheel_mic_unmute : R.string.radial_wheel_mic_mute);
-        labels[StartRadialWheelState.Sector.DISCONNECT.index] = ctx.getString(R.string.radial_wheel_disconnect);
+        for (StartRadialWheelState.Sector sector : StartRadialWheelState.Sector.values()) {
+            labels[sector.index] = ctx.getString(actionLabel(sector, micMuted));
+            danger[sector.index] = sector == StartRadialWheelState.Sector.DISCONNECT;
+        }
 
         enabled[StartRadialWheelState.Sector.CONTROL_CENTER.index] = true;
         enabled[StartRadialWheelState.Sector.MOUSE_EMULATION.index] = true;
@@ -231,6 +234,55 @@ public final class RadialQuickWheelView extends View {
         enabled[StartRadialWheelState.Sector.DISCONNECT.index] = true;
         updateAccessibilityDescription();
         invalidate();
+    }
+
+    private static int actionLabel(StartRadialWheelState.Sector sector, boolean micMuted) {
+        switch (sector) {
+            case CONTROL_CENTER: return R.string.radial_wheel_control_center;
+            case MOUSE_EMULATION: return R.string.radial_wheel_mouse;
+            case KEYBOARD: return R.string.radial_wheel_keyboard;
+            case HUD_CYCLE: return R.string.radial_wheel_hud;
+            case SCREENSHOT: return R.string.radial_wheel_screenshot;
+            case SAVE_CLIP: return R.string.radial_wheel_save_clip;
+            case MIC_MUTE: return micMuted ? R.string.radial_wheel_mic_unmute : R.string.radial_wheel_mic_mute;
+            default: return R.string.radial_wheel_disconnect;
+        }
+    }
+
+    /** What a place says, as the wheel shows it: a wheel action's label may hold its own line break. */
+    public static String label(Context context, WheelSlots.Seat seat, boolean micMuted) {
+        switch (seat.kind) {
+            case ACTION: return context.getString(actionLabel(seat.action, micMuted));
+            case TILE: {
+                int tile = StreamMenuCatalog.tileLabel(seat.name);
+                return tile == 0 ? seat.name : context.getString(tile);
+            }
+            case KEYS: return context.getString(StreamMenu.builtInLabel(seat.id));
+            case SHORTCUT: return seat.name;
+            default: return "";
+        }
+    }
+
+    /** Shows the player's own places, clockwise from the top; {@code available} dims those that do nothing now. */
+    public void showPlaces(WheelSlots.Seat[] places, boolean[] available, boolean micMuted) {
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = label(getContext(), places[i], micMuted);
+            enabled[i] = available[i];
+            danger[i] = places[i].countdown;
+        }
+        updateAccessibilityDescription();
+        invalidate();
+    }
+
+    /** Draws the wheel as a picture for the settings: every place can be tapped, and nothing runs. */
+    public void setEditing(boolean editing) {
+        this.editing = editing;
+        invalidate();
+    }
+
+    /** What the hub and TalkBack call a place: an empty one has no label of its own. */
+    private String spoken(int sector) {
+        return labels[sector].isEmpty() ? getContext().getString(R.string.controller_mapping_disabled) : labels[sector];
     }
 
     /** Convenience overload deriving screenshot availability from {@link com.limelight.StreamScreenshot#isSupported()}. */
@@ -258,11 +310,16 @@ public final class RadialQuickWheelView extends View {
     }
 
     public void setDisconnectCountdown(boolean active, long remainingMs, float progress) {
+        setDisconnectCountdown(StartRadialWheelState.Sector.DISCONNECT.index, active, remainingMs, progress);
+    }
+
+    /** The countdown of the way out in {@code place}. */
+    public void setDisconnectCountdown(int place, boolean active, long remainingMs, float progress) {
         this.disconnectCountdown = active;
         this.disconnectRemainingMs = Math.max(0L, remainingMs);
         this.disconnectProgress = Math.max(0f, Math.min(1f, progress));
         if (active) {
-            this.selectedSector = StartRadialWheelState.Sector.DISCONNECT.index;
+            this.selectedSector = place;
         }
         updateAccessibilityDescription();
         invalidate();
@@ -271,10 +328,10 @@ public final class RadialQuickWheelView extends View {
     private void updateAccessibilityDescription() {
         if (disconnectCountdown) {
             String seconds = String.format(Locale.getDefault(), "%.1fs", disconnectRemainingMs / 1000f);
-            setContentDescription(labels[StartRadialWheelState.Sector.DISCONNECT.index] + ", " + seconds);
+            setContentDescription(spoken(selectedSector) + ", " + seconds);
         } else if (selectedSector >= 0 && selectedSector < labels.length) {
-            String desc = labels[selectedSector];
-            if (!enabled[selectedSector]) {
+            String desc = spoken(selectedSector);
+            if (!enabled[selectedSector] && !labels[selectedSector].isEmpty()) {
                 desc = desc + ", " + getContext().getString(R.string.radial_wheel_unavailable);
             }
             setContentDescription(desc);
@@ -322,7 +379,7 @@ public final class RadialQuickWheelView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        canvas.drawRect(0, 0, getWidth(), getHeight(), scrimPaint);
+        if (!editing) canvas.drawRect(0, 0, getWidth(), getHeight(), scrimPaint);
 
         if (outerRadius <= 0f) {
             return;
@@ -338,7 +395,7 @@ public final class RadialQuickWheelView extends View {
             float sweep = SWEEP_DEG - GAP_DEG;
             boolean sectorEnabled = enabled[i];
             boolean selected = (i == selectedSector);
-            boolean danger = (i == StartRadialWheelState.Sector.DISCONNECT.index);
+            boolean danger = this.danger[i];
 
             sectorPath.reset();
             sectorPath.arcTo(outerOval, startDeg, sweep, true);
@@ -358,8 +415,11 @@ public final class RadialQuickWheelView extends View {
             }
 
             double rad = Math.toRadians(centerDeg);
-            float lx = centerX + (float) Math.cos(rad) * textRadius;
-            float ly = centerY + (float) Math.sin(rad) * textRadius;
+            // Words lie flat: in the left and right slice they fill the ring from side to side and stand in its middle.
+            boolean across = Math.abs(Math.cos(rad)) > .99;
+            float from = across ? (innerRadius + outerRadius) * 0.5f : textRadius;
+            float lx = centerX + (float) Math.cos(rad) * from;
+            float ly = centerY + (float) Math.sin(rad) * from;
             TextPaint textPaint = !sectorEnabled
                     ? disabledLabelPaint
                     : selected
@@ -382,13 +442,14 @@ public final class RadialQuickWheelView extends View {
                     centerX, centerY + hubSubPaint.getTextSize() * 0.95f, hubTextMaxWidth, 2, hubSubPaint, 8.5f * density);
         } else {
             if (!highContrast) {
-                hubStrokePaint.setColor(selectedSector == StartRadialWheelState.SECTOR_NONE ? 0xCCFF7596 : 0x66F5F7FA);
+                hubStrokePaint.setColor(ContextCompat.getColor(getContext(), selectedSector == StartRadialWheelState.SECTOR_NONE
+                        ? R.color.nj_color_moon_ink : R.color.nj_surface_control_center_card_fill));
             }
             canvas.drawCircle(centerX, centerY, hubRadius, hubStrokePaint);
             String title = selectedSector >= 0 && selectedSector < labels.length
-                    ? labels[selectedSector]
-                    : getContext().getString(R.string.radial_wheel_cancel);
-            String sub = selectedSector >= 0
+                    ? spoken(selectedSector)
+                    : editing ? "" : getContext().getString(R.string.radial_wheel_cancel);
+            String sub = editing || (selectedSector >= 0 && labels[selectedSector].isEmpty()) ? "" : selectedSector >= 0
                     ? getContext().getString(isSectorEnabled(selectedSector)
                             ? R.string.radial_wheel_release_to_run
                             : R.string.radial_wheel_unavailable)
@@ -417,13 +478,15 @@ public final class RadialQuickWheelView extends View {
         float savedSize = paint.getTextSize();
         try {
             String[] lines = wrapForRadial(text, maxWidth, maxLines, paint);
-            float widest = 0f;
-            for (String line : lines) {
-                widest = Math.max(widest, paint.measureText(line));
-            }
+            float widest = widest(lines, paint);
             if (widest > maxWidth && widest > 0f) {
                 float scaled = Math.max(minTextSizePx, savedSize * (maxWidth / widest));
                 paint.setTextSize(scaled);
+                // Letters are rounded to whole pixels, so the scaled line can still be a little too wide.
+                while (scaled > minTextSizePx && widest(lines, paint) > maxWidth) {
+                    scaled = Math.max(minTextSizePx, scaled - 0.5f);
+                    paint.setTextSize(scaled);
+                }
             }
             float lineHeight = paint.getFontSpacing() * 0.92f;
             float startY = y - (lines.length - 1) * lineHeight * 0.5f;
@@ -436,6 +499,12 @@ public final class RadialQuickWheelView extends View {
         } finally {
             paint.setTextSize(savedSize);
         }
+    }
+
+    private static float widest(String[] lines, Paint paint) {
+        float widest = 0f;
+        for (String line : lines) widest = Math.max(widest, paint.measureText(line));
+        return widest;
     }
 
     private static String[] wrapForRadial(String text, float maxWidth, int maxLines, Paint paint) {

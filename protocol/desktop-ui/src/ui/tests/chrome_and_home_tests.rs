@@ -14,7 +14,7 @@ fn a_games_page_on_an_asleep_or_unpaired_pc_offers_the_way_back() {
     f.settle();
     f.hosts.list[0].reach = Reach::Offline;
     f.settle();
-    assert!(shows(&f, "Desk  \u{b7}  Offline"), "{:?}", f.drawn);
+    assert!(shows(&f, "Desk \u{b7} Offline"), "{:?}", f.drawn);
     assert!(!shows(&f, "Play"), "{:?}", f.drawn);
     let commands = f.press(Key::Enter);
     assert!(
@@ -22,6 +22,74 @@ fn a_games_page_on_an_asleep_or_unpaired_pc_offers_the_way_back() {
             .iter()
             .any(|c| matches!(c, Command::Refresh(h) | Command::Wake(h) if *h == pc))
     );
+}
+
+/// The PC says a game's store has an update to finish: its page says so beside a Play that still
+/// works, and Update now asks the store without starting anything.
+#[test]
+fn a_games_page_says_its_update_waits_and_asks_the_store_for_it() {
+    use rubylight_native_api::library::{GameUpdate, UpdateState};
+    let mut f = home_with_games(2);
+    let set = |f: &mut Frames, state, total, done| {
+        Arc::make_mut(f.hosts.list[0].native.library.as_mut().unwrap()).games[0].update =
+            Some(GameUpdate {
+                state,
+                bytes_total: total,
+                bytes_done: done,
+            });
+    };
+    let pc = f.hosts.list[0].id;
+    set(&mut f, UpdateState::Updating, Some(1000), Some(400));
+    f.l.go(Screen::Game {
+        host: pc,
+        app: 1000,
+    });
+    f.settle();
+    assert!(shows(&f, "Updating, 40 % \u{b7} Desk"), "{:?}", f.drawn);
+    assert!(!shows(&f, "Update now"), "it runs already: {:?}", f.drawn);
+
+    set(&mut f, UpdateState::Waiting, None, None);
+    f.settle();
+    assert!(shows(&f, "Update waiting \u{b7} Desk"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Update now"),
+        "a PC that does not take the request: {:?}",
+        f.drawn
+    );
+
+    let native: nightjar_policy::http::NativeCapabilities = serde_json::from_str(
+        r#"{"api_version":1,"host":{"name":"PC","version":"8","unique_id":"pc"},"features":["library","library.updates"],"permissions":{"list":true,"view":true,"launch":true,"host_control":false}}"#,
+    )
+    .unwrap();
+    let info = f.hosts.list[0].info.as_mut().unwrap();
+    info.capabilities = nightjar_policy::http::HostCapabilities::from_server_info_xml(
+        include_str!("../../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml"),
+    )
+    .unwrap()
+    .with_native(&native);
+    f.settle();
+    let place = |f: &Frames, words: &str| {
+        f.placed
+            .iter()
+            .find(|(t, ..)| t == words)
+            .map(|p| p.1.center())
+            .unwrap_or_else(|| panic!("{words} is shown: {:?}", f.drawn))
+    };
+    let at = place(&f, "Update now");
+    let commands = f.click_at(at, egui::PointerButton::Primary);
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::UpdateGame { host, app: 1000 } if *host == pc))
+    );
+    assert!(
+        !commands.iter().any(|c| matches!(c, Command::Launch { .. })),
+        "no stream starts"
+    );
+    // Away, the saved list's update is old news.
+    f.hosts.list[0].reach = Reach::Offline;
+    f.settle();
+    assert!(!shows(&f, "Update now"), "{:?}", f.drawn);
 }
 
 /// Android's game page: a game the PC lists as not installed has Play off and says why, and a
@@ -62,7 +130,7 @@ fn a_game_the_pc_has_not_installed_cannot_be_played_from_its_page() {
         app: 1000,
     });
     f.settle();
-    assert!(shows(&f, "Desk  \u{b7}  Not installed"), "{:?}", f.drawn);
+    assert!(shows(&f, "Not installed \u{b7} Desk"), "{:?}", f.drawn);
     assert!(
         shows(&f, "Den, not installed"),
         "Also on marks it: {:?}",
@@ -88,7 +156,7 @@ fn a_game_the_pc_has_not_installed_cannot_be_played_from_its_page() {
     // Installed, the same page plays it.
     Arc::make_mut(f.hosts.list[0].native.library.as_mut().unwrap()).games[0].installed = Some(true);
     f.settle();
-    assert!(!shows(&f, "Not installed on Desk"), "{:?}", f.drawn);
+    assert!(!shows(&f, "Not installed \u{b7} Desk"), "{:?}", f.drawn);
     assert!(shows(&f, closes), "{:?}", f.drawn);
     Arc::make_mut(f.hosts.list[0].native.library.as_mut().unwrap()).games[1].running = false;
     f.settle();
@@ -166,56 +234,34 @@ fn settings_has_no_back_but_its_sub_pages_do() {
     assert!(back_rect(&f).is_some(), "Back is there on a sub-page");
 }
 
-/// However far a long page scrolled, Back is one click away: it rises with the page, then holds in
-/// the bar where the brand gave way to it. It takes the click over the cover passing beneath.
+/// The way back stands under the bar and says where it leads; it goes away with the page, while the bar
+/// stays the same.
 #[test]
-fn back_holds_in_the_bar_when_the_page_scrolled_far() {
+fn the_way_back_names_the_page_above_and_scrolls_with_its_page() {
     let mut f = home_with_games(70);
     f.l.open(Screen::AllGames);
     f.settle();
-    let rest = back_rect(&f).expect("Back on All games");
-    assert_eq!(rest.top(), chrome::PAGE_TOP, "at rest it heads the page");
-    assert!(
-        shows(&f, "Nightjar"),
-        "the brand is there at rest: {:?}",
-        f.drawn
-    );
+    let rest = back_rect(&f).expect("the way back on All games");
+    assert_eq!(rest.top(), frame::bar_end(&f.ctx), "right under the bar");
+    let words = f
+        .placed
+        .iter()
+        .find(|(t, r, _)| t == "Games" && rest.contains(r.center()));
+    assert!(words.is_some(), "it says where it leads: {:?}", f.placed);
+    let bar = |f: &Frames| {
+        ["top-search-button", "top-pc", "top-power"].map(|id| {
+            f.ctx
+                .read_response(Id::unique(id))
+                .expect("in the bar")
+                .rect
+        })
+    };
+    let still = bar(&f);
     f.scroll_to_end();
-    let held = back_rect(&f).expect("Back after scrolling");
-    assert!(
-        (held.top() - chrome::BAR_TOP).abs() < 0.5 && held.left() == rest.left(),
-        "held in the bar: {held:?}"
-    );
-    assert!(!shows(&f, "Nightjar"), "the brand gave way: {:?}", f.drawn);
-    f.click_at(held.center(), egui::PointerButton::Primary);
-    assert_eq!(
-        f.l.screen,
-        Screen::Home,
-        "the click left the page and opened no game"
-    );
-    assert_eq!(
-        chrome::brand_alpha(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)), None),
-        1.0,
-        "Home keeps its brand"
-    );
-}
-
-/// The brand fades over the same stretch of scrolling each time, so Back never rides over its words.
-#[test]
-fn the_brand_is_gone_before_back_reaches_it() {
-    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
-    let alpha_at = |scrolled: f32| chrome::brand_alpha(screen, Some(chrome::PAGE_TOP - scrolled));
-    assert_eq!(alpha_at(0.0), 1.0);
-    assert_eq!(alpha_at(16.0), 1.0);
-    assert!(alpha_at(26.0) > 0.0 && alpha_at(26.0) < 1.0);
-    assert_eq!(alpha_at(36.0), 0.0);
-    // Back's top passes the mark's foot (59) at 29 scrolled: the brand is mostly gone by then.
-    assert!(alpha_at(29.0) < 0.4);
-    assert_eq!(
-        chrome::back_top(screen, chrome::PAGE_TOP - 500.0),
-        chrome::BAR_TOP
-    );
-    assert_eq!(chrome::back_top(screen, chrome::PAGE_TOP), chrome::PAGE_TOP);
+    assert!(back_rect(&f).is_none_or(|r| r.bottom() < 0.0));
+    assert_eq!(bar(&f), still);
+    f.press(Key::Escape);
+    assert_eq!(f.l.screen, Screen::Home);
 }
 
 /// Under a short list of PCs: the search goes on, and How to connect opens the pairing guide.
@@ -285,13 +331,6 @@ fn the_pairing_pin_is_large_and_bold_in_its_slots() {
         .filter(|(t, ..)| t.len() == 1 && "4071".contains(t.as_str()))
         .collect();
     assert_eq!(pin.len(), 4, "{texts:?}");
-    // Centred in the panel's column, as its title is.
-    let title = f
-        .placed
-        .iter()
-        .find(|(t, ..)| t == "Pair with Studio")
-        .map(|p| p.1.center().x)
-        .expect("the title");
     let digit = |d: &str| {
         f.placed
             .iter()
@@ -301,20 +340,20 @@ fn the_pairing_pin_is_large_and_bold_in_its_slots() {
     };
     let middle = (digit("4") + digit("1")) / 2.0;
     assert!(
-        (middle - title).abs() < 2.0,
-        "the PIN is centred under the title: {middle}, {title}"
+        (middle - f.size.x / 2.0).abs() < 2.0,
+        "the PIN is centred in the panel: {middle}"
     );
     assert!(
         pin.iter().all(|(_, font, color)| font.size >= 36.0
-            && *font == semibold(font.size)
+            && *font == bold(font.size)
             && *color == Color32::from(ON_SURFACE)),
         "{pin:?}"
     );
 }
 
-/// Home's card for a PC to pair says only that, whole: no "Games not loaded yet" cut short after it.
+/// The card of a PC to pair says only that, whole: no "Games not loaded yet" cut short after it.
 #[test]
-fn the_home_card_of_a_pc_to_pair_fits_its_state() {
+fn the_card_of_a_pc_to_pair_fits_its_state() {
     use rubylight_native_api::library::{Artwork, Game, Library};
     crate::theme::own_palette();
     let ctx = egui::Context::default();
@@ -350,6 +389,7 @@ fn the_home_card_of_a_pc_to_pair_fits_its_state() {
         last_played: None,
         playtime_minutes: None,
         collections: Vec::new(),
+        update: None,
     };
     f.hosts.list[0].native.library = Some(Arc::new(Library {
         revision: "r1".into(),
@@ -357,23 +397,21 @@ fn the_home_card_of_a_pc_to_pair_fits_its_state() {
     }));
     f.hosts.list[1].reach = Reach::Online;
     f.hosts.list[1].info = Some(answer(false, 0));
-    f.l.go(Screen::Home);
+    f.l.go(Screen::Hosts);
     f.settle();
     assert!(
-        shows(&f, "Not paired"),
-        "as the PCs page says: {:?}",
+        shows(&f, "Studio") && shows(&f, "Not paired"),
+        "{:?}",
         f.drawn
     );
     assert!(
-        !f.drawn
-            .iter()
-            .any(|t| t.contains("Games not") || t.ends_with('…')),
+        !f.drawn.iter().any(|t| t.contains("Games not")),
         "{:?}",
         f.drawn
     );
 }
 
-/// The first run is the stage, what is happening in one line, one action and the way to help; Home
+/// The first run is the scan, what is happening in one line, one action and the way to help; Home
 /// sends it there.
 #[test]
 fn the_first_run_is_one_line_and_add_pc_from_home_too() {
@@ -545,19 +583,21 @@ fn a_short_pc_list_with_no_search_offers_search_again() {
     assert!(commands.iter().any(|c| matches!(c, Command::SearchAgain)));
 }
 
-/// A found PC arrives as a card with Pair, the page's one amber action, beside its name; Pair takes
+/// A found PC arrives as a card with Pair, the page's one ruby action, under its name; Pair takes
 /// the focus, Add PC steps down, and more PCs than a first run has make the page a list.
 #[test]
 fn a_found_pc_rises_in_with_pair_and_add_pc_steps_down() {
     let mut f = first_run_frames(Vec::new());
     f.l.go(Screen::Hosts);
     f.settle();
-    let before = f
-        .placed
-        .iter()
-        .find(|(t, ..)| t == "Add PC")
-        .map(|p| p.1)
-        .expect("Add PC");
+    let add_ink = |f: &Frames| {
+        let mut inks = Vec::new();
+        for clipped in &f.shapes {
+            galley_inks(&clipped.shape, "Add PC", &mut inks);
+        }
+        inks
+    };
+    assert_eq!(add_ink(&f), [glass::on_play()], "Add PC is the ruby action");
     let mut found =
         Hosts::without_discovery(vec![record("Game Room", false, false)], Arc::new(|| {}));
     found.discovering = true;
@@ -566,7 +606,7 @@ fn a_found_pc_rises_in_with_pair_and_add_pc_steps_down() {
     let name = |f: &Frames| {
         f.placed
             .iter()
-            .find(|(t, r, _)| t == "Game Room" && r.top() > chrome::PAGE_TOP)
+            .find(|(t, r, _)| t == "Game Room" && r.top() > 72.0)
             .map(|p| p.1)
             .unwrap_or_else(|| panic!("{:?}", f.drawn))
     };
@@ -592,20 +632,18 @@ fn a_found_pc_rises_in_with_pair_and_add_pc_steps_down() {
         at(&f, "Add PC"),
     );
     assert!(
-        settled.right() <= pair.left() && pair.center().y > settled.top(),
-        "Pair in the card's row, after the name: {settled:?} {pair:?}"
+        settled.bottom() <= pair.top(),
+        "Pair under the name: {settled:?} {pair:?}"
     );
     assert!(
-        pair.bottom() <= line.top() && line.bottom() <= add.top(),
-        "{pair:?} {line:?} {add:?}"
+        add.bottom() <= line.top() && line.bottom() <= settled.top(),
+        "Add PC, then what the search does over what it found: {add:?} {line:?} {settled:?}"
     );
-    assert!(add.top() != before.top(), "Add PC stepped down");
-    assert_eq!(
-        f.placed.iter().filter(|(t, ..)| t == "PCs").count(),
-        1,
-        "the tab's alone, no page title: {:?}",
-        f.drawn
+    assert!(
+        !add_ink(&f).contains(&glass::on_play()),
+        "Add PC stepped down"
     );
+    assert!(shows(&f, "Connect to your PC"), "{:?}", f.drawn);
     let focused = f
         .ctx
         .memory(|m| m.focused())
@@ -666,7 +704,8 @@ fn the_first_run_links_how_to_connect_in_both_states() {
             f.settle();
             assert_eq!(shows(&f, "Pair"), found, "{:?}", f.drawn);
             let mut tabbed = false;
-            for _ in 0..8 {
+            // Past the bar's own seven at most.
+            for _ in 0..14 {
                 f.press(Key::Tab);
                 let focus = f
                     .ctx
@@ -676,12 +715,14 @@ fn the_first_run_links_how_to_connect_in_both_states() {
                     link(&f).filter(|at| focus.is_some_and(|r| r.rect.contains(at.center())));
                 if let Some(at) = on_link {
                     let under = add(&f);
-                    assert!(at.top() >= under.bottom(), "{at:?} under {under:?}");
                     assert!(
-                        (at.center().x - under.center().x).abs() < 16.0,
-                        "{at:?} over {under:?}"
+                        at.left() >= under.right() || at.top() >= under.bottom(),
+                        "{at:?} after {under:?}"
                     );
-                    assert!(at.bottom() <= size.y, "{at:?} in {size:?}");
+                    assert!(
+                        at.bottom() <= size.y && at.right() <= size.x,
+                        "{at:?} in {size:?}"
+                    );
                     assert!(
                         !opens(&f.press(Key::Enter)),
                         "instructions stay in Nightjar"
@@ -753,6 +794,77 @@ fn rows_keep_a_readable_width_on_a_wide_window() {
         span <= SETTINGS_W && span > SETTINGS_W - 60.0,
         "the row's control ends at {span}"
     );
+}
+
+/// Where the system has a place for one, a game's page makes a shortcut to exactly that game.
+#[test]
+fn a_games_page_makes_its_shortcut_only_where_there_is_a_place_for_one() {
+    let mut f = home_with_games(1);
+    let pc = f.hosts.list[0].id;
+    f.hosts.list[0].apps = Apps::Loaded(Arc::new(vec![nightjar_policy::http::App {
+        name: "Game 00".into(),
+        uuid: "install-0".into(),
+        ..game(1000)
+    }]));
+    f.l.go(Screen::Game {
+        host: pc,
+        app: 1000,
+    });
+    f.settle();
+    assert!(!shows(&f, "Create shortcut"), "{:?}", f.drawn);
+    f.l.game_shortcuts = true;
+    f.settle();
+    let row = f
+        .placed
+        .iter()
+        .rfind(|(text, ..)| text == "Create shortcut")
+        .map(|placed| placed.1)
+        .expect("the row is there");
+    let commands = f.click_at(row.center(), egui::PointerButton::Primary);
+    assert!(commands.iter().any(
+        |c| matches!(c, Command::CreateShortcut { host, app } if *host == pc && app.uuid == "install-0")
+    ));
+}
+
+/// Copy link is on the page and in the game's menu where links work, and names exactly that game.
+#[test]
+fn a_games_page_and_menu_copy_its_link_only_where_links_work() {
+    let mut f = home_with_games(1);
+    let pc = f.hosts.list[0].id;
+    f.l.go(Screen::Game {
+        host: pc,
+        app: 1000,
+    });
+    f.settle();
+    assert!(!shows(&f, "Copy link"), "{:?}", f.drawn);
+    f.l.play_links = true;
+    f.settle();
+    let place = |f: &Frames| {
+        f.placed
+            .iter()
+            .rfind(|(text, ..)| text == "Copy link")
+            .map(|placed| placed.1.center())
+            .expect("the row is there")
+    };
+    let copied = |commands: &[Command]| {
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::CopyPlayLink(game) if game.app_id == 1000))
+    };
+    let row = place(&f);
+    assert!(copied(&f.click_at(row, egui::PointerButton::Primary)));
+
+    f.l.dialog = Dialog::GameMenu {
+        host: pc,
+        game: GameTarget::Library {
+            app: 1000,
+            favourite: false,
+        },
+    };
+    f.settle();
+    let entry = place(&f);
+    assert!(copied(&f.click_at(entry, egui::PointerButton::Primary)));
+    assert!(f.no_dialog(), "the menu closes behind the choice");
 }
 
 /// The game page's quit on leave switch, now a row like every setting, still sends the choice.
@@ -1198,7 +1310,7 @@ fn a_switched_off_primary_button_is_grey_not_faded_amber() {
 #[test]
 fn a_long_pc_name_ends_in_an_ellipsis_inside_the_card_and_the_tooltip_shows_it_whole() {
     for zoomed in [false, true] {
-        let full = "The Very Long Name Of The Living Room Gaming PC Under The Television";
+        let full = "The Very Long Name Of The Living Room Gaming PC Under The Television Beside The Bookshelf And The Old Record Player";
         let mut f = Frames::new(record(full, true, true), Reach::Online);
         if zoomed {
             fit_150(&mut f);
@@ -1249,4 +1361,28 @@ fn a_short_pc_name_is_drawn_whole_with_no_tooltip() {
         !shown.iter().any(|(t, _)| t.starts_with("Den, ")),
         "no tooltip: {shown:?}"
     );
+}
+
+/// A phone's bar has no place for Help, so its page has a name and a way back, to where it was opened.
+#[test]
+fn a_phones_help_leads_back() {
+    let mut f = home_with_games(4);
+    f.size = vec2(393.0, 852.0);
+    f.l.go(Screen::Settings);
+    f.settle();
+    f.l.open(Screen::Help);
+    f.settle();
+    assert!(shows(&f, "Help"), "{:?}", f.drawn);
+    let back = f
+        .ctx
+        .read_response(Id::unique("back"))
+        .expect("the way back")
+        .rect;
+    f.click_at(back.center(), egui::PointerButton::Primary);
+    assert_eq!(f.l.screen, Screen::Settings);
+    // A wide window's bar marks Help and leads on from there.
+    f.size = vec2(1280.0, 800.0);
+    f.l.open(Screen::Help);
+    f.settle();
+    assert!(f.ctx.read_response(Id::unique("back")).is_none());
 }

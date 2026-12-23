@@ -1,10 +1,13 @@
 //! JNI bridge for `NightjarPolicyJni`: video pacing (`FramePacingPolicy`), vsync & fractional hold
-//! (`vsync`), Balanced slot planning (`RefreshSlots`), and display frame-rate policy
-//! (`DisplayFrameRatePolicy`).
+//! (`vsync`), Balanced slot planning (`RefreshSlots`), Balanced on an external screen
+//! (`ExternalHold`), a slower game's own rhythm (`SourceBeat`), and display frame-rate policy (`DisplayFrameRatePolicy`).
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JFloatArray, JIntArray, JLongArray};
 use jni::sys::{JNI_FALSE, jboolean, jdouble, jfloat, jint, jlong};
+use nightjar_policy::external_hold::ExternalHold;
+use nightjar_policy::slower_games::OwnRhythm;
+use nightjar_policy::source_beat::{BeatPicture, BeatScreen, Hold, SourceBeat};
 use nightjar_policy::video_pacing::{
     self, ArrHalfRateCheck, ContentRateVote, PanelMode, RefreshSlots,
 };
@@ -17,6 +20,8 @@ static HOLD_STAMP_SLAB: MutexSlab<HoldStampState> = MutexSlab::new();
 static REFRESH_SLOTS_SLAB: MutexSlab<RefreshSlots> = MutexSlab::new();
 static ARR_HALF_RATE_SLAB: MutexSlab<ArrHalfRateCheck> = MutexSlab::new();
 static CONTENT_RATE_VOTE_SLAB: MutexSlab<ContentRateVote> = MutexSlab::new();
+static EXTERNAL_HOLD_SLAB: MutexSlab<ExternalHold> = MutexSlab::new();
+static SOURCE_BEAT_SLAB: MutexSlab<(SourceBeat, OwnRhythm)> = MutexSlab::new();
 
 macro_rules! read_arr {
     ($env:expr, $arr:expr, $ty:ty, $zero:expr, $method:ident) => {{
@@ -44,7 +49,7 @@ fn write_longs(env: &mut JNIEnv, out: &JLongArray, values: &[i64]) -> jboolean {
     jbool(crate::bridge::write_longs(env, out, values))
 }
 
-// --- Slab Lifecycle (0=HoldStamp, 1=RefreshSlots, 2=ArrHalfRate, 3=ContentRateVote) ---
+// --- Slab Lifecycle (0=HoldStamp, 1=RefreshSlots, 2=ArrHalfRate, 3=ContentRateVote, 4=ExternalHold, 5=SourceBeat) ---
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_pacingSlabCreate(
@@ -56,7 +61,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_pacingS
         0 => HOLD_STAMP_SLAB.insert(HoldStampState::new()),
         1 => REFRESH_SLOTS_SLAB.insert(RefreshSlots::new()),
         2 => ARR_HALF_RATE_SLAB.insert(ArrHalfRateCheck::new()),
-        _ => CONTENT_RATE_VOTE_SLAB.insert(ContentRateVote::new()),
+        3 => CONTENT_RATE_VOTE_SLAB.insert(ContentRateVote::new()),
+        4 => EXTERNAL_HOLD_SLAB.insert(ExternalHold::new()),
+        _ => SOURCE_BEAT_SLAB.insert((SourceBeat::new(), OwnRhythm::new())),
     }
 }
 
@@ -71,7 +78,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_pacingS
         0 => _ = HOLD_STAMP_SLAB.remove(handle),
         1 => _ = REFRESH_SLOTS_SLAB.remove(handle),
         2 => _ = ARR_HALF_RATE_SLAB.remove(handle),
-        _ => _ = CONTENT_RATE_VOTE_SLAB.remove(handle),
+        3 => _ = CONTENT_RATE_VOTE_SLAB.remove(handle),
+        4 => _ = EXTERNAL_HOLD_SLAB.remove(handle),
+        _ => _ = SOURCE_BEAT_SLAB.remove(handle),
     }
 }
 
@@ -328,6 +337,131 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_refresh
             })
             .unwrap_or(false),
     )
+}
+
+// --- ExternalHold (#334) ---
+
+/// Writes the timestamp to release the frame with and how long it is held into `out`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_externalHoldRelease(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    pts_us: jlong,
+    now_ns: jlong,
+    interval_ns: jlong,
+    frame_ns: jlong,
+    out: JLongArray,
+) -> jboolean {
+    let Some(release) = EXTERNAL_HOLD_SLAB.with(handle, |hold| {
+        hold.release(pts_us, now_ns, interval_ns, frame_ns)
+    }) else {
+        return JNI_FALSE;
+    };
+    write_longs(&mut env, &out, &[release.target_ns, release.hold_ns])
+}
+
+/// 0: the frame `a` (its timestamp) was shown at `b`. 1: forget the screen. 2: how long before a refresh
+/// a frame has to be handed over, or -1 while unknown. Else: the frames held so far.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_externalHoldOp(
+    _: JNIEnv,
+    _: JClass,
+    op: jint,
+    handle: jlong,
+    a: jlong,
+    b: jlong,
+) -> jlong {
+    EXTERNAL_HOLD_SLAB
+        .with(handle, |hold| match op {
+            0 => {
+                hold.shown(a, b);
+                0
+            }
+            1 => {
+                hold.reset();
+                0
+            }
+            2 => hold.limit_ns().unwrap_or(-1),
+            _ => hold.held(),
+        })
+        .unwrap_or(0)
+}
+
+// --- SourceBeat ---
+
+/// Writes the refresh the picture goes to and how long it waits for it into `out`, and claims that refresh in
+/// the `RefreshSlots` behind `slots`. False where the pacing mode's own rule applies.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_sourceBeatPlan(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    slots: jlong,
+    source_ns: jlong,
+    ready_ns: jlong,
+    frame_ns: jlong,
+    vsync_ns: jlong,
+    interval_ns: jlong,
+    lead_ns: jlong,
+    gentle: jboolean,
+    out: JLongArray,
+) -> jboolean {
+    let taken_ns = REFRESH_SLOTS_SLAB
+        .with(slots, |s| s.taken_ns())
+        .unwrap_or(0);
+    let picture = BeatPicture {
+        source_ns,
+        ready_ns,
+        stream_interval_ns: frame_ns,
+    };
+    let screen = BeatScreen {
+        vsync_ns,
+        interval_ns,
+        lead_ns,
+        taken_ns,
+    };
+    let hold = if gentle == JNI_FALSE {
+        Hold::Firm
+    } else {
+        Hold::Gentle
+    };
+    let Some(plan) = SOURCE_BEAT_SLAB
+        .with(handle, |(beat, own)| {
+            let plan = beat.plan(picture, screen, hold);
+            own.picture(source_ns, frame_ns, plan.is_some());
+            plan
+        })
+        .flatten()
+    else {
+        return JNI_FALSE;
+    };
+    REFRESH_SLOTS_SLAB.with(slots, |s| s.claim(plan.vsync_ns, interval_ns));
+    write_longs(&mut env, &out, &[plan.vsync_ns, plan.hold_ns])
+}
+
+/// 0: forget the rhythm. 1: the pictures placed by it so far. 3: whether the app goes on keeping a slower
+/// game's rhythm (1) or leaves the game to the PC (0). Else: the pictures that waited a refresh.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_sourceBeatOp(
+    _: JNIEnv,
+    _: JClass,
+    op: jint,
+    handle: jlong,
+) -> jlong {
+    SOURCE_BEAT_SLAB
+        .with(handle, |(beat, own)| match op {
+            0 => {
+                beat.reset();
+                0
+            }
+            1 => beat.planned(),
+            3 => i64::from(own.keeps()),
+            _ => beat.held(),
+        })
+        .unwrap_or(0)
 }
 
 // --- DisplayFrameRatePolicy (#168) ---

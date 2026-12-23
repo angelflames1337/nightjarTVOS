@@ -134,6 +134,7 @@ public abstract class NightjarActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        com.limelight.binding.audio.MicrophoneHandBack.resumed(this);
         // Back on this screen: L1/R1 and L2/R2 may step again.
         shoulderStepping = false;
         resetTriggers();
@@ -198,7 +199,10 @@ public abstract class NightjarActivity extends AppCompatActivity {
     private int blockingOverlays;
 
     void setShellDestination(ShellBar.Destination destination) {
+        boolean first = shellDestination == null;
         shellDestination = destination;
+        // Games and Work switch on the page they are on: the pull that did it is still the same pull, also on its other channel.
+        if (!first) return;
         shoulderStepping = false;
         resetTriggers();
     }

@@ -68,10 +68,21 @@ pub(super) struct Frames {
     pub(super) shapes: Vec<egui::epaint::ClippedShape>,
     /// The display's scale (1 everywhere but in screenshots).
     pub(super) native_ppp: f32,
+    /// The monitor's and the window's size in points at 100 %, where a test names them.
+    pub(super) monitor: Option<egui::Vec2>,
+    pub(super) window: Option<egui::Vec2>,
     /// The last frame's AccessKit tree, once a test turned AccessKit on.
     pub(super) access: Option<egui::accesskit::TreeUpdate>,
     /// Keeps every texture for `shoot` (screenshots at any scale, 100 % too).
     pub(super) shots: bool,
+    /// Every frame from now on as a picture: `<path>-0000.png` and on, 20 to the second.
+    pub(super) film: Option<Film>,
+}
+
+pub(super) struct Film {
+    pub(super) path: std::path::PathBuf,
+    pub(super) canvas: crate::shot::Canvas,
+    pub(super) frames: usize,
 }
 
 impl Drop for Frames {
@@ -117,11 +128,12 @@ impl Frames {
             focused: true,
             ..Default::default()
         };
-        input
-            .viewports
-            .entry(egui::ViewportId::ROOT)
-            .or_default()
-            .native_pixels_per_point = Some(self.native_ppp);
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.native_pixels_per_point = Some(self.native_ppp);
+        viewport.monitor_size = self.monitor;
+        viewport.inner_rect = self
+            .window
+            .map(|size| Rect::from_min_size(Pos2::ZERO, size));
         let mut commands = Vec::new();
         let output = self.ctx.run_ui(input, |ui| {
             commands = self.l.ui(
@@ -151,6 +163,17 @@ impl Frames {
             collect_placed(&clipped.shape, clipped.clip_rect, &mut self.placed);
         }
         self.shapes = output.shapes;
+        if let Some(film) = &mut self.film {
+            let mut new = std::mem::take(&mut self.textures);
+            film.canvas.update_textures(&new);
+            new.clear();
+            let ppp = self.ctx.pixels_per_point();
+            let primitives = self.ctx.tessellate(self.shapes.clone(), ppp);
+            film.canvas.paint(&primitives, ppp);
+            let name = format!("{}-{:04}.png", film.path.display(), film.frames);
+            film.canvas.save(std::path::Path::new(&name));
+            film.frames += 1;
+        }
         commands
     }
 
@@ -169,8 +192,11 @@ impl Frames {
             textures: Default::default(),
             shapes: Vec::new(),
             native_ppp: 1.0,
+            monitor: None,
+            window: None,
             access: None,
             shots: false,
+            film: None,
         }
     }
 
@@ -698,7 +724,7 @@ pub(super) fn fades(f: &Frames) -> Vec<Rect> {
         if let egui::Shape::Mesh(mesh) = &clipped.shape {
             let colours: Vec<Color32> = mesh.vertices.iter().map(|v| v.color).collect();
             if mesh.vertices.len() == 4
-                && (colours.contains(&*SURFACE_HIGH) || colours.contains(&dialogs::MENU_FADE))
+                && (colours.contains(&*SURFACE_HIGH) || colours.contains(&dialogs::menu_fill()))
                 && colours.contains(&Color32::TRANSPARENT)
             {
                 found.push(Rect::from_points(

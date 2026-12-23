@@ -339,6 +339,57 @@ fn a_pc_reads_as_being_checked_right_after_a_punched_invite() {
 }
 
 #[test]
+fn an_invite_answered_from_outside_keeps_the_home_address_first() {
+    let away = [
+        (InternetPath::Ipv6, "[2001:db8::9]:48989"),
+        (InternetPath::MappedIpv4, "203.0.113.9:48989"),
+    ];
+    for (path, at) in away {
+        let mut redeemed = redeemed_as("HOST-1", PEM);
+        (redeemed.path, redeemed.address) = (path, at.parse().unwrap());
+        let address = redeemed.address.ip().to_string();
+        let mut known = paired_record("HOST-1");
+        known.server_certificate = Some(PEM.into());
+        let home = known.address.clone();
+        let mut hosts = Hosts::without_discovery(vec![known.clone()], Arc::new(|| {}));
+        for _ in 0..2 {
+            hosts.apply_invite(&redeemed).unwrap();
+            let host = &hosts.list[0];
+            assert_eq!(
+                (&host.record.address, host.record.http_port),
+                (&home, 48989)
+            );
+            assert_eq!(
+                poll_addresses(&host.record),
+                [home.clone(), address.clone()]
+            );
+            // The library is read before the next poll, from where the PC answered.
+            assert_eq!(host.connect_address(), address);
+        }
+
+        // Found by an earlier invite, and never at home.
+        known.address = "198.51.100.7".into();
+        known.set_remote_endpoint(known.address.clone(), 47989);
+        let mut hosts = Hosts::without_discovery(vec![known.clone()], Arc::new(|| {}));
+        hosts.apply_invite(&redeemed).unwrap();
+        assert_eq!(hosts.list[0].record.address, address);
+
+        // At home, the address it had there before is kept too.
+        redeemed.path = InternetPath::Lan;
+        redeemed.address = "192.0.2.44:48989".parse().unwrap();
+        known.remote_address = None;
+        known.address = home.clone();
+        let mut hosts = Hosts::without_discovery(vec![known], Arc::new(|| {}));
+        hosts.apply_invite(&redeemed).unwrap();
+        let record = &hosts.list[0].record;
+        assert_eq!(
+            (&*record.address, &record.other_addresses[..]),
+            ("192.0.2.44", &[home][..])
+        );
+    }
+}
+
+#[test]
 fn an_invite_renews_the_pc_it_proved_and_adds_one_not_listed() {
     let mut known = paired_record("HOST-1");
     known.server_certificate = Some(PEM.into());
@@ -1176,6 +1227,65 @@ fn missing_identity_or_host_on_pair_or_invite_emits_error_and_wakes() {
         })
     ));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
+}
+
+/// Another window took over Moonlight's key while this one was open: whichever way a PC is paired
+/// here, it gets to know the key the next start uses.
+#[test]
+fn every_way_to_pair_uses_the_key_that_is_saved() {
+    use nightjar_core::hosts::{IdentityFile, IdentityStore};
+    let dir = std::env::temp_dir().join(format!("nightjar-hosts-key-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let own = Arc::new(ClientIdentity::generate().unwrap());
+    let taken = ClientIdentity::generate().unwrap();
+    let store = IdentityStore::open(&dir);
+    store
+        .save_identity(&IdentityFile {
+            unique_id: taken.unique_id().into(),
+            certificate_pem: taken.certificate_pem().into(),
+            private_key_pem: taken.private_key_pem().into(),
+        })
+        .unwrap();
+    let link = PairingUri {
+        host: "192.0.2.9".into(),
+        port: DEFAULT_HTTP_PORT,
+        otp: "4821".into(),
+        passphrase: "hunter2".into(),
+        unique_id: "den".into(),
+        cert_sha256: [9; 32],
+        name: "Den".into(),
+    };
+    // It ran out long ago, so nobody is asked.
+    let invite = InviteUri {
+        expires: 1,
+        ..invite_link("Den")
+    };
+    // None of them names a PC of the list: the key is looked at first.
+    type Pair<'a> = &'a dyn Fn(&mut Hosts);
+    let ways: [(&str, Pair); 4] = [
+        ("PIN", &|hosts| hosts.pair(999, "1234".into(), None)),
+        ("one-time PIN", &|hosts| {
+            hosts.pair(999, "1234".into(), Some("hunter2".into()));
+        }),
+        ("link", &|hosts| hosts.pair_link(999, link.clone())),
+        ("invite", &|hosts| hosts.redeem_invite(invite.clone())),
+    ];
+    for (way, pair) in ways {
+        let mut hosts = Hosts::without_discovery(Vec::new(), Arc::new(|| {}));
+        hosts.set_identity(own.clone());
+        hosts.pair_with_key_of(store.clone());
+        pair(&mut hosts);
+        let used = hosts.identity().unwrap().certificate_pem();
+        assert_eq!(used, taken.certificate_pem(), "{way}");
+    }
+    // No saved key, or one that can't be read, leaves the one in use.
+    std::fs::write(dir.join("identity.json"), "{ damaged").unwrap();
+    let mut hosts = Hosts::without_discovery(Vec::new(), Arc::new(|| {}));
+    hosts.set_identity(own.clone());
+    hosts.pair_with_key_of(store);
+    hosts.pair(999, "1234".into(), None);
+    assert!(Arc::ptr_eq(hosts.identity().unwrap(), &own));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

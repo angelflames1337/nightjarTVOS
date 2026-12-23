@@ -450,6 +450,9 @@ impl Evidence {
             // Read before a launch, from serverinfo; the native feature says the same.
             Feature::LaunchCurtain if self.launch_curtain_offered => Availability::Supported,
             Feature::LaunchCurtain => self.serverinfo_version(self.launch_curtain_version),
+            Feature::HeadphoneSurround => {
+                self.native_feature(self.headphone_surround_offered, None)
+            }
             Feature::HubSync => self.native_feature(self.hub_sync_offered, None),
             // Proven by both serverinfo PartyAudioVersion 1 (the known version) and native `audio.party`.
             Feature::PartyAudio => {
@@ -478,6 +481,7 @@ impl Evidence {
                 rubylight_protocol::session_cipher::MASK_AEAD_AUDIO_MIC,
             ),
             Feature::AckedLtr => self.serverinfo_version(self.ltr_ack_version),
+            Feature::InputRepeat => self.serverinfo_version(self.input_repeat_version),
             Feature::HdrCalibration => self.serverinfo_version(self.hdr_calibration_version),
             Feature::GamepadOverride => self.serverinfo_version(self.gamepad_override_version),
             // Informational pre-pairing guidance copy: the explicit known serverinfo version
@@ -501,6 +505,11 @@ impl Evidence {
             Feature::MonitorSwitch => self.native_feature(self.monitor_switch_offered, None),
             Feature::DvrDownload => self.native_feature(self.dvr_download_offered, None),
             Feature::WorkstationAgent => self.native_feature(self.workstation_agent_offered, None),
+            Feature::GameUpdates => self.native_feature(self.game_updates_offered, None),
+            Feature::ScreenChange => self.serverinfo_version_known(
+                self.screen_change_version,
+                i32::from(rubylight_protocol::screen_change::SERVERINFO_VERSION),
+            ),
         }
     }
 

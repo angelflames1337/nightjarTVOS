@@ -30,6 +30,25 @@ public class WorkClipboardBridgeTest {
         int imageWriteCalls;
         int imageReadCalls;
         boolean imageWriteResult = true;
+        long stamp = 1L;
+        boolean focused = true;
+        int clears;
+
+        @Override
+        public void clearOwnedClipboard() {
+            clears++;
+        }
+
+        @Override
+        public long changeStamp() {
+            return focused && text != null ? stamp : 0L;
+        }
+
+        /** A copy made in another app: Android tells nobody about it. */
+        void copiedElsewhere(String next) {
+            text = next;
+            stamp++;
+        }
 
         @Override
         @Nullable
@@ -128,6 +147,104 @@ public class WorkClipboardBridgeTest {
     }
 
     @Test
+    public void everyCopyMadeInTheBackgroundReachesTheHostOnceOnTheWayBack() {
+        FakeClipboard clipboard = new FakeClipboard();
+        clipboard.text = "from before the session";
+        List<String> sent = new ArrayList<>();
+        WorkClipboardBridge bridge = new WorkClipboardBridge(clipboard, sent::add);
+        bridge.startSession();
+        bridge.updateGrants(true, true);
+        long now = 0;
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            bridge.detach();
+            clipboard.focused = false;
+            String copy = "copy " + i;
+            clipboard.copiedElsewhere(copy);
+            bridge.updateGrants(true, true);
+            bridge.catchUp(now);
+            assertEquals("nothing is readable without the focus", expected, sent);
+            clipboard.focused = true;
+            expected.add(copy);
+            for (int poll = 0; poll < 3; poll++) {
+                now += WorkClipboardBridge.CATCH_UP_INTERVAL_MS;
+                bridge.catchUp(now);
+            }
+            assertEquals(expected, sent);
+        }
+        // Coming back without a new copy sends nothing.
+        bridge.detach();
+        bridge.updateGrants(true, true);
+        bridge.catchUp(now + WorkClipboardBridge.CATCH_UP_INTERVAL_MS);
+        assertEquals(expected, sent);
+    }
+
+    @Test
+    public void copiesWithoutPermissionOrFromBeforeTheSessionNeverGoOut() {
+        FakeClipboard clipboard = new FakeClipboard();
+        clipboard.text = "old";
+        List<String> sent = new ArrayList<>();
+        WorkClipboardBridge bridge = new WorkClipboardBridge(clipboard, sent::add);
+        // Android doesn't tell yet what is there.
+        clipboard.focused = false;
+        bridge.startSession();
+        bridge.updateGrants(true, true);
+        bridge.detach();
+        clipboard.focused = true;
+        bridge.updateGrants(true, true);
+        bridge.catchUp(1_000L);
+        // The user turns sending off, copies something and turns it on again.
+        bridge.updateGrants(true, false);
+        clipboard.copiedElsewhere("private");
+        bridge.updateGrants(true, true);
+        bridge.catchUp(2_000L);
+        // The same between two sessions.
+        bridge.detach();
+        clipboard.copiedElsewhere("between sessions");
+        bridge.startSession();
+        bridge.updateGrants(true, true);
+        bridge.catchUp(3_000L);
+        assertEquals(Collections.<String>emptyList(), sent);
+    }
+
+    @Test
+    public void aCopyTheHostCannotTakeYetIsSentAgainButNotForever() {
+        FakeClipboard clipboard = new FakeClipboard();
+        List<String> tries = new ArrayList<>();
+        WorkClipboardBridge[] bridge = new WorkClipboardBridge[1];
+        boolean[] ready = {false};
+        bridge[0] = new WorkClipboardBridge(clipboard, text -> {
+            tries.add(text);
+            if (!ready[0]) bridge[0].localCopyNotSent();
+        });
+        bridge[0].updateGrants(true, true);
+        clipboard.stamp++;
+        clipboard.changeLocal("one");
+        bridge[0].catchUp(0L);
+        assertEquals(2, tries.size());
+        bridge[0].catchUp(1L);
+        assertEquals("the next try waits", 2, tries.size());
+        ready[0] = true;
+        bridge[0].catchUp(1_000L);
+        bridge[0].catchUp(2_000L);
+        assertEquals(3, tries.size());
+
+        ready[0] = false;
+        clipboard.stamp++;
+        clipboard.changeLocal("two");
+        for (int i = 0; i < 500; i++) bridge[0].catchUp(3_000L + i * 1_000L);
+        assertTrue("gives up: " + tries.size(), tries.size() < 60);
+
+        // Something newer from the host ends the tries.
+        clipboard.stamp++;
+        clipboard.changeLocal("three");
+        assertTrue(bridge[0].applyRemote(9, "from the host"));
+        int before = tries.size();
+        bridge[0].catchUp(1_000_000L);
+        assertEquals(before, tries.size());
+    }
+
+    @Test
     public void localCopyRequiresWriteGrantDeduplicatesAndSuppressesRemoteEcho() {
         FakeClipboard clipboard = new FakeClipboard();
         List<String> localSends = new ArrayList<>();
@@ -215,6 +332,49 @@ public class WorkClipboardBridgeTest {
         assertTrue(bridge.isListening());
         assertTrue(bridge.applyRemote(1, "fresh session"));
         assertEquals("fresh session", clipboard.text);
+    }
+
+    @Test
+    public void aPauseKeepsWhatCameFromTheHostUntilThePermissionOrTheSessionEnds() {
+        FakeClipboard clipboard = new FakeClipboard();
+        WorkClipboardBridge bridge = new WorkClipboardBridge(clipboard, null);
+        bridge.updateGrants(true, true);
+        assertTrue(bridge.applyRemote(1, "from the host"));
+        bridge.pause();
+        assertFalse(bridge.isListening());
+        assertFalse(bridge.applyRemote(2, "too late"));
+        bridge.updateGrants(true, true);
+        assertEquals(0, clipboard.clears);
+
+        bridge.pause();
+        bridge.updateGrants(false, true);
+        assertEquals("Read clipboard was withdrawn meanwhile", 1, clipboard.clears);
+        bridge.pause();
+        bridge.updateGrants(false, true);
+        assertEquals(1, clipboard.clears);
+        bridge.detach();
+        assertEquals(2, clipboard.clears);
+    }
+
+    @Test
+    public void turningTheExchangeOffHereKeepsWhatCameUntilThePcWithdrawsItOrWorkEnds() {
+        FakeClipboard clipboard = new FakeClipboard();
+        WorkClipboardBridge bridge = new WorkClipboardBridge(clipboard, null);
+        for (boolean write : new boolean[]{true, false}) {
+            clipboard.clears = 0;
+            bridge.sync(grants(true, true), true, write);
+            assertTrue(bridge.applyRemote(1, "from the host"));
+            bridge.sync(grants(true, true), false, write);
+            bridge.sync(grants(true, true), false, write);
+            assertFalse(bridge.applyRemote(2, "too late"));
+            assertEquals(0, clipboard.clears);
+            bridge.sync(grants(false, true), false, write);
+            assertEquals("Read clipboard was withdrawn", 1, clipboard.clears);
+            bridge.sync(grants(false, true), false, write);
+            assertEquals(1, clipboard.clears);
+            bridge.detach();
+            assertEquals(2, clipboard.clears);
+        }
     }
 
     @Test

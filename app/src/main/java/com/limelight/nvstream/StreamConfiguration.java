@@ -55,7 +55,11 @@ public class StreamConfiguration {
     private boolean hdrStaticOnly;
     private boolean frameWarp;
     private boolean motionCover;
+    private boolean spatialSound;
+    private String audioOutputDevice;
     private boolean rateChange;
+    // A foldable's screen that is not in use, {width, height} in the stream's orientation; null for none.
+    private int[] otherScreen;
     private HdrBrightness displayLuminance;
     private HdrCalibrationStore.Volume hdrCalibration;
     private int bitrate;
@@ -90,6 +94,7 @@ public class StreamConfiguration {
     private boolean resumeOnly;
     private boolean joinRunning;
     private boolean allowIdleSessionEnd = true;
+    private boolean automaticReconnect;
     private boolean neverReplace;
 
     public static class Builder {
@@ -126,6 +131,12 @@ public class StreamConfiguration {
         /** Joins whatever game the PC runs, also another device's: {@code /resume} starts nothing, and fails when no game runs. */
         public StreamConfiguration.Builder setJoinRunning(boolean joinRunning) {
             config.joinRunning = joinRunning;
+            return this;
+        }
+
+        /** Nobody pressed anything: a lost stream comes back by itself. */
+        public StreamConfiguration.Builder setAutomaticReconnect(boolean automaticReconnect) {
+            config.automaticReconnect = automaticReconnect;
             return this;
         }
 
@@ -190,6 +201,13 @@ public class StreamConfiguration {
             return this;
         }
 
+        /** Place this stream's sound around the player ({@code binding.audio.SpatialSound}), who listens on the preferred output. */
+        public StreamConfiguration.Builder setSpatialSound(boolean spatialSound, String audioOutputDevice) {
+            config.spatialSound = spatialSound;
+            config.audioOutputDevice = audioOutputDevice;
+            return this;
+        }
+
         /** Frame Warp and "Smooth over lost frames": what draws the picture moved, with a PC that offers it. */
         public StreamConfiguration.Builder setMovedPicture(boolean frameWarp, boolean motionCover) {
             config.frameWarp = frameWarp;
@@ -205,6 +223,15 @@ public class StreamConfiguration {
         /** Asks for mid-stream rate changes (0x553C), which only the Rust engine sends. */
         public StreamConfiguration.Builder setRateChange(boolean rateChange) {
             config.rateChange = rateChange;
+            return this;
+        }
+
+        /**
+         * A foldable's other screen, {width, height} in the stream's orientation, for a PC whose
+         * virtual display can take that size during the stream (0x555E); null asks for nothing.
+         */
+        public StreamConfiguration.Builder setOtherScreen(int[] size) {
+            config.otherScreen = size == null ? null : size.clone();
             return this;
         }
 
@@ -399,6 +426,14 @@ public class StreamConfiguration {
         return hdrStaticOnly;
     }
 
+    public boolean getSpatialSound() {
+        return spatialSound;
+    }
+
+    public String getAudioOutputDevice() {
+        return audioOutputDevice;
+    }
+
     public boolean getMotionCover() {
         return motionCover;
     }
@@ -414,6 +449,10 @@ public class StreamConfiguration {
 
     public boolean getRateChange() {
         return rateChange;
+    }
+
+    public int[] getOtherScreen() {
+        return otherScreen == null ? null : otherScreen.clone();
     }
 
     public HdrBrightness getDisplayLuminance() {
@@ -450,6 +489,10 @@ public class StreamConfiguration {
 
     public boolean isJoinRunning() {
         return joinRunning;
+    }
+
+    public boolean isAutomaticReconnect() {
+        return automaticReconnect;
     }
 
     public boolean isIdleSessionEndAllowed() {

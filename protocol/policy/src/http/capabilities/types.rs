@@ -162,6 +162,9 @@ pub enum Feature {
     AeadAudio,
     /// Client-acknowledged long-term reference frames (`LtrAckVersion >= 1`, `rlLtrAck=1`).
     AckedLtr,
+    /// Numbered input repeated in every direct datagram (`InputRepeatVersion >= 1`,
+    /// `rlInputRepeat=1`).
+    InputRepeat,
     /// Client-calibrated HDR display luminance volume (`HdrCalibrationVersion >= 1`,
     /// `rlHdrMinMillinits`, `rlHdrPeakNits`, `rlHdrMaxFallNits`).
     HdrCalibration,
@@ -200,10 +203,22 @@ pub enum Feature {
     /// over paired HTTPS. Known only after [`super::HostCapabilities::with_native`], and only
     /// with View, Launch, or Host control.
     WorkstationAgent,
+    /// A game's waiting or running update (`library.updates` in native features): the library
+    /// says it, and `POST /library/update` asks the store to start it. Known only after
+    /// [`super::HostCapabilities::with_native`], and only with Launch.
+    GameUpdates,
+    /// A foldable's other screen (`ScreenChangeVersion` 1, `rlScreenChange=1`, control message
+    /// 0x555E): the host's virtual display takes the size of the screen the device is used on.
+    /// Only Android asks for it.
+    ScreenChange,
+    /// The PC renders surround for headphones (native `audio.headphone_surround`) and takes the
+    /// launch's choice of it (`audioHeadphoneSurround`), which a host reads as long as it lists
+    /// the feature.
+    HeadphoneSurround,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 80] = [
+    pub const ALL: [Feature; 84] = [
         Feature::Permissions,
         Feature::OtpPairing,
         Feature::Clipboard,
@@ -274,6 +289,7 @@ impl Feature {
         Feature::ChaChaCipher,
         Feature::AeadAudio,
         Feature::AckedLtr,
+        Feature::InputRepeat,
         Feature::HdrCalibration,
         Feature::GamepadOverride,
         Feature::WorkstationWorkspaces,
@@ -284,6 +300,9 @@ impl Feature {
         Feature::MonitorSwitch,
         Feature::DvrDownload,
         Feature::WorkstationAgent,
+        Feature::GameUpdates,
+        Feature::ScreenChange,
+        Feature::HeadphoneSurround,
     ];
 }
 
@@ -468,6 +487,8 @@ pub struct Evidence {
     pub launch_curtain_version: i32,
     /// `session.launch_curtain` in native features.
     pub launch_curtain_offered: bool,
+    /// `audio.headphone_surround` in native features.
+    pub headphone_surround_offered: bool,
     /// `hub.sync` in native features.
     pub hub_sync_offered: bool,
     /// -1 without `PartyAudioVersion`: the host does not offer Couch Party Audio.
@@ -487,6 +508,8 @@ pub struct Evidence {
     pub session_ciphers: i32,
     /// -1 without `LtrAckVersion`: the host does not mark LTR frames for `0x0350` acks.
     pub ltr_ack_version: i32,
+    /// -1 without `InputRepeatVersion`: the host does not take numbered input (`0x5554`).
+    pub input_repeat_version: i32,
     /// -1 without `HdrCalibrationVersion`: the host does not accept `rlHdr*` calibration volume launch params.
     pub hdr_calibration_version: i32,
     /// -1 without `GamepadOverrideVersion`: the host does not accept the `rlGamepad` launch param.
@@ -510,4 +533,8 @@ pub struct Evidence {
     pub dvr_download_offered: bool,
     /// `workstation_agent` in native features, with View, Launch, or Host control.
     pub workstation_agent_offered: bool,
+    /// `library.updates` in native features, with Launch.
+    pub game_updates_offered: bool,
+    /// -1 without `ScreenChangeVersion`: the host's virtual display keeps the size it started with.
+    pub screen_change_version: i32,
 }

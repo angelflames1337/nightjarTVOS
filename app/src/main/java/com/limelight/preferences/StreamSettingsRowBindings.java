@@ -8,6 +8,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Vibrator;
 import android.preference.ListPreference;
 import android.preference.Preference;
@@ -23,6 +25,8 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.input.touch.TouchMode;
 import com.limelight.binding.video.PyroWaveDecoderRenderer;
+import com.limelight.outside.GamesOutside;
+import com.limelight.pin.PinGate;
 import com.limelight.ui.AppTheme;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.PicturePosition;
@@ -50,7 +54,7 @@ final class StreamSettingsRowBindings {
     }
 
     /** The saved PCs by name: the network tests are a PC's own, on its settings screen. Reads the database. */
-    private static List<com.limelight.nvstream.http.ComputerDetails> savedPcs(Context context) {
+    static List<com.limelight.nvstream.http.ComputerDetails> savedPcs(Context context) {
         List<com.limelight.nvstream.http.ComputerDetails> pcs;
         com.limelight.computers.ComputerDatabaseManager database =
                 new com.limelight.computers.ComputerDatabaseManager(context);
@@ -284,6 +288,15 @@ final class StreamSettingsRowBindings {
     static void showInfo(Activity activity, int title, int message) {
         UiHelper.showDialog(activity, new NavigationDialogBuilder(activity).setTitle(title)
                 .setMessage(message).setPositiveButton(android.R.string.ok, null).create());
+    }
+
+    /** A PIN lock switches games outside the app off, whatever was chosen: the row says so and keeps the choice. */
+    static void showGamesOutside(StreamSettingsFragment fragment) {
+        Preference row = fragment.findPreference(GamesOutside.PREF);
+        if (row == null) return;
+        boolean locked = PinGate.lockOn(fragment.getActivity());
+        row.setEnabled(!locked);
+        row.setSummary(locked ? fragment.getString(R.string.games_outside_locked) : null);
     }
 
     /**
@@ -561,6 +574,12 @@ final class StreamSettingsRowBindings {
             com.limelight.pin.PinLockSettingsActivity.open(fragment.getActivity());
             return true;
         });
+        fragment.findPreference(GamesOutside.PREF).setOnPreferenceChangeListener((preference, on) -> {
+            // The new value is stored once this returns.
+            new Handler(Looper.getMainLooper()).post(() -> GamesOutside.switched(activity));
+            return true;
+        });
+        showGamesOutside(fragment);
         Preference backupAndSync = fragment.findPreference("backup_and_sync");
         if (backupAndSync != null) {
             backupAndSync.setOnPreferenceClickListener(preference -> {
@@ -751,6 +770,10 @@ final class StreamSettingsRowBindings {
             fragment.startActivity(new Intent(fragment.getActivity(), KeyboardShortcutsActivity.class));
             return true;
         });
+        fragment.findPreference("radial_wheel_places").setOnPreferenceClickListener(preference -> {
+            fragment.startActivity(new Intent(fragment.getActivity(), RadialWheelActivity.class));
+            return true;
+        });
         fragment.findPreference("stream_hotkeys").setOnPreferenceClickListener(preference -> {
             fragment.startActivity(new Intent(fragment.getActivity(), StreamHotkeysActivity.class));
             return true;
@@ -810,6 +833,8 @@ final class StreamSettingsRowBindings {
         if (!activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_ACCELEROMETER) &&
                 !activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE)) {
             fragment.removeSetting("checkbox_gamepad_motion_fallback");
+            // Nor does a controller's own gyro arrive before Android 12.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) fragment.removeSetting("list_gyro_button");
         }
 
         // The microphone switch turns on only once microphone access is allowed.
@@ -820,6 +845,12 @@ final class StreamSettingsRowBindings {
             }
             fragment.requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, StreamSettingsFragment.MIC_PERMISSION_REQUEST);
             return false;
+        });
+
+        // Closes Nightjar; a stream that started since the row was drawn takes the row away instead.
+        fragment.findPreference(SettingRules.MIC_HAND_BACK).setOnPreferenceClickListener(row -> {
+            if (!com.limelight.binding.audio.MicrophoneHandBack.press(activity)) fragment.refreshState();
+            return true;
         });
 
         SwitchPreference dualSense = (SwitchPreference) fragment.findPreference("checkbox_usb_dualsense");

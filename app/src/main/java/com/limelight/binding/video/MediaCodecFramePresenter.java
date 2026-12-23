@@ -336,7 +336,7 @@ final class MediaCodecFramePresenter {
                 if (tracksReleaseDiagnostic()) {
                     recordObservedRelease(RELEASE_STATE_INACTIVE, "not lowest latency");
                 }
-                queueOutputForDisplay(outIndex, ptsUs);
+                if (!releaseInGameRhythm(outIndex, ptsUs)) queueOutputForDisplay(outIndex, ptsUs);
             }
         }
         // Confirm deferred MediaTek full-range fallback only after releasing/queuing the current
@@ -348,15 +348,25 @@ final class MediaCodecFramePresenter {
         return outIndex;
     }
 
+    /** What the last full look at the output format was for: a new decoder or upscaler gets one of its own. */
+    private MediaCodec checkedDecoder;
+    private GlesUpscaler checkedUpscaler;
+
     void onOutputFormatChanged() {
         onOutputFormatChanged(r.videoDecoder.getOutputFormat());
     }
 
     void onOutputFormatChanged(MediaFormat format) {
-        LimeLog.info("Output format changed");
+        MediaFormat last = r.outputFormat;
+        boolean sameOutput = checkedDecoder == r.videoDecoder && checkedUpscaler == r.upscaler;
         r.outputFormat = format;
-        LimeLog.info("New output format: " + r.outputFormat);
         MediaCodecHdrControl.checkOutputHdr10Plus(r, format);
+        // MediaTek's TV decoders announce each picture's HDR10+ data as a new format, up to 60 times a second.
+        if (sameOutput && MediaCodecHdrControl.onlyHdr10PlusDiffers(last, format)) return;
+        checkedDecoder = r.videoDecoder;
+        checkedUpscaler = r.upscaler;
+        LimeLog.info("Output format changed");
+        LimeLog.info("New output format: " + r.outputFormat);
         r.vulkanHelper.checkUpscalingOutputFormat();
         checkFullRangeOutputFormat(true, null);
         r.reconfigure.updateShownSize();
@@ -472,6 +482,7 @@ final class MediaCodecFramePresenter {
     /** The output at index just left the decoder: its timing, and the climb watch of erratum 23. */
     void noteDecoderOutput(int index, long ptsUs, long outputNs) {
         r.recovery.noteOutput(ptsUs);
+        r.reconfigure.noteOutput(ptsUs);
         r.vulkanHelper.recordFrameWarpPts(index, ptsUs);
         long decodeNs = r.frameLatencyStats.onDecoderOutput(index, ptsUs, outputNs);
         KeyframeSafetyNet safetyNet = r.keyframeSafetyNet;
@@ -547,6 +558,26 @@ final class MediaCodecFramePresenter {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Balanced on a screen faster than the stream: a picture of a steady slower game goes out at once with the time of
+     * its refresh ({@link MediaCodecVsyncPacer#beatDisplayNs}). False: it waits for the vsync callback.
+     */
+    private boolean releaseInGameRhythm(int index, long ptsUs) {
+        long releaseNs = r.nowNs();
+        long displayAtNs = r.vsyncPacer.beatDisplayNs(ptsUs, releaseNs);
+        if (displayAtNs == 0) return false;
+        dropOutputsQueuedForDisplay();
+        if (displayQueueDropDue(releaseNs)) {
+            dropForDisplayQueue(index, releaseNs);
+        } else {
+            countRenderRelease(index, releaseNs, r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs), displayAtNs);
+            releaseOutputFrame(index, displayAtNs);
+            r.noteFrameRendered();
+        }
+        r.frameLatencyStats.onArtemisDecodeCounted(ptsUs);
+        return true;
     }
 
     int releaseNewestOutput(int outIndex, long ptsUs, BufferInfo info, long outputDrainStartNs) {
@@ -797,6 +828,9 @@ final class MediaCodecFramePresenter {
                 // reporting 60 Hz UI mode, nightjar#231): release immediately instead of quantizing to 60 Hz.
                 displayAtNs = releaseNs;
                 handoffAtNs = releaseNs;
+            } else if (!displayQueueDrop && !fastVsyncActive &&
+                    (displayAtNs = r.vsyncPacer.beatDisplayNs(lastPtsUs, releaseNs)) != 0) {
+                handoffAtNs = r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                     r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                 displayAtNs = r.vsyncPacer.smoothDisplayNs(releaseNs);
@@ -805,8 +839,8 @@ final class MediaCodecFramePresenter {
                 displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.planRefreshSlot(releaseNs);
                 handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             } else {
-                displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.latencyDisplayNs(releaseNs, caughtUp);
-                handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
+                displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.directDisplayNs(lastPtsUs, releaseNs, caughtUp);
+                handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.directHandoffNs(releaseNs, displayAtNs);
             }
             if (displayQueueDrop) {
                 dropForDisplayQueue(lastIndex, releaseNs);
@@ -1009,7 +1043,7 @@ final class MediaCodecFramePresenter {
             // The epoch-0 branch above is reached before this, so that fallback is never shifted.
             long shiftedNs = AvSyncOffset.shiftedPresentationNs(presentationTimeNs);
             r.videoDecoder.releaseOutputBuffer(index, current == null ? shiftedNs :
-                    current.drawsFrameWarp() ? current.releaseFrame(shiftedNs, r.vulkanHelper.frameWarpPtsUs(index)) :
+                    current.needsPts() ? current.releaseFrame(shiftedNs, r.vulkanHelper.frameWarpPtsUs(index)) :
                             current.releaseFrame(shiftedNs));
         }
     }

@@ -320,11 +320,12 @@ fn a_muted_stream_opens_no_audio_output() {
     // This device's output refuses Dolby before it opens anything, so a muted renderer that
     // takes it is not that output.
     assert_eq!(
-        audio_renderer(shared.clone(), 0, false, String::new()).init(&audio_setup(CODEC_AC3)),
+        audio_renderer(shared.clone(), 0, false, String::new(), false)
+            .init(&audio_setup(CODEC_AC3)),
         Err(-1)
     );
     for codec in [CODEC_OPUS, CODEC_PCM, CODEC_AC3] {
-        let mut muted = audio_renderer(shared.clone(), 0, true, String::new());
+        let mut muted = audio_renderer(shared.clone(), 0, true, String::new(), false);
         assert_eq!(muted.init(&audio_setup(codec)), Ok(()), "codec {codec}");
         muted.start();
         muted.play(Some(&[0; 8]));
@@ -400,6 +401,27 @@ fn a_late_termination_of_a_failed_attempt_does_not_end_the_retry() {
         notices(&shared).as_slice(),
         [Notice::Terminated(6)]
     ));
+}
+
+#[test]
+fn the_end_of_a_stream_carries_what_the_pc_answered_and_a_lost_connection_does_not() {
+    const REMOVED: &str = "The player removed you from the game";
+    let failed = 0x8000_4005_u32 as i32;
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let reason = || lock(&shared.host_reason).clone();
+    let end = |code| {
+        let events = Events::answered(shared.clone(), REMOVED);
+        events.connection_terminated(code);
+    };
+    end(failed);
+    assert_eq!(reason().as_deref(), Some(REMOVED));
+    end(-1);
+    assert_eq!(reason(), None);
+    // An earlier attempt's answer does not describe the stream that follows it.
+    let earlier = Events::answered(shared.clone(), REMOVED);
+    shared.next_attempt();
+    earlier.connection_terminated(failed);
+    assert_eq!(reason(), None);
 }
 
 #[test]
@@ -580,6 +602,17 @@ fn a_hold_spike_with_host_times_keeps_every_picture_and_the_pool_has_a_surface_f
         media::pool_extra(pool_waiting(false, 2, 240)),
         media::EXTRA_HW_FRAMES
     );
+}
+
+#[test]
+fn the_largest_texture_ring_holds_every_picture_up_to_1000_fps() {
+    for fps in [60, 240, 360, 480, 540, 1000] {
+        let held = pool_waiting(true, 8, fps) + media::HELD_BEYOND_WAITING;
+        assert!(
+            held < media::MAX_RING_TEXTURES,
+            "{fps} FPS: {held} held and one to decode into"
+        );
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 [Nightjar docs](index.md) › [Launcher integrations](FRONTENDS.md)
 
-`nightjar json <request>` lets a launcher, a plugin or a script use the PCs, games and settings Nightjar already has. It opens no window. It needs Nightjar 8.0.2 or later for Windows, Linux or macOS.
+`nightjar json <request>` lets a launcher, a plugin or a script use the PCs, games and settings Nightjar already has. It opens no window. Nightjar's own [Decky plugin](../decky/README.md) is built on it. It needs Nightjar 8.0.2 or later for Windows, Linux or macOS.
 
 | Request | Answers with |
 | --- | --- |
@@ -25,7 +25,7 @@ In the Flatpak, write `flatpak run io.github.ramazankara.nightjar json hosts`.
 One JSON object on one line of standard output. Messages for people go to standard error.
 
 ```json
-{"interface":1,"nightjar":"8.0.2","ok":false,"error":{"code":"no_such_host","message":"no saved PC is named attic or has that UUID"}}
+{"interface":1,"nightjar":"8.1.0","ok":false,"error":{"code":"no_such_host","message":"no saved PC is named attic or has that UUID"}}
 ```
 
 - The exit code is 0 when `ok` is true, 1 when it is false, and 64 for a command line Nightjar doesn't know. Versions before 8.0.2 answer every `json` request with 64.

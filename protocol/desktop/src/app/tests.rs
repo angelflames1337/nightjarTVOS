@@ -197,13 +197,73 @@ fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
                 display_hdr
             ));
         }
-        assert!(windows_needs_linear(
-            &config::Settings {
-                hdr: true,
-                ..default.clone()
-            },
-            display_hdr
-        ));
+    }
+    // An HDR stream follows the window's HDR, whatever it asks for beside it. The display's state is
+    // the one from Nightjar's start: HDR switched on since must give scRGB, or every HDR stream
+    // would be refused until Nightjar restarts, and HDR switched off since must not.
+    for (sdr_10bit, upscaling) in [
+        (false, config::Upscaling::Bilinear),
+        (true, config::Upscaling::Bilinear),
+        (false, config::Upscaling::Ai),
+    ] {
+        let hdr = config::Settings {
+            hdr: true,
+            sdr_10bit,
+            upscaling,
+            ..default.clone()
+        };
+        for window_hdr in [false, true] {
+            for display_hdr in [false, true] {
+                assert_eq!(
+                    win_renderer::windows_needs_linear_with(&hdr, window_hdr, display_hdr, false),
+                    window_hdr,
+                    "10-bit SDR {sdr_10bit}, {upscaling:?}, display {display_hdr}"
+                );
+            }
+        }
+    }
+    // AI enhancement, 10-bit SDR and the calibration page go by the display as it is now.
+    for (case, window_hdr, monitor_hdr, scrgb) in [
+        (
+            "HDR off, or switched off since the start",
+            false,
+            false,
+            false,
+        ),
+        ("HDR on, or switched on since the start", true, true, true),
+        (
+            "moved from an HDR display to an SDR one",
+            true,
+            false,
+            false,
+        ),
+        (
+            "moved from an SDR display to an HDR one",
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let display_hdr = win_renderer::windows_display_hdr(window_hdr, || monitor_hdr);
+        assert_eq!(display_hdr, scrgb, "calibration: {case}");
+        for hybrid in [false, true] {
+            let sdr10_scrgb =
+                win_renderer::windows_sdr10_uses_scrgb(display_hdr, hybrid && !display_hdr, None);
+            for asked in [&ai, &sdr10] {
+                assert_eq!(
+                    win_renderer::windows_needs_linear_with(
+                        asked,
+                        window_hdr,
+                        display_hdr,
+                        sdr10_scrgb
+                    ),
+                    scrgb,
+                    "{:?}, 10-bit SDR {}: {case}",
+                    asked.upscaling,
+                    asked.sdr_10bit
+                );
+            }
+        }
     }
     // 10-bit SDR stays on 8-bit BGRA (dithered) when Windows HDR is off, and uses scRGB only on
     // HDR-active displays without hybrid Optimus mismatch.
@@ -223,7 +283,7 @@ fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
         Some("0")
     ));
     assert!(!win_renderer::windows_needs_linear_with(
-        &sdr10, true, false
+        &sdr10, true, true, false
     ));
     assert_eq!(
         win_renderer::WINDOWS_SDR10_SCRGB_ENV,
@@ -938,7 +998,7 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
         uploaded
     };
 
-    // Draw launcher once to populate logo + ambient stage textures, and load a game cover.
+    // Draw launcher once to populate logo + stage textures, and load a game cover.
     let initial = draw_launcher(&gui, &hosts, &mut launcher);
     assert!(
         !initial.is_empty(),
@@ -965,7 +1025,7 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
     assert_eq!(gui_overlay, kms_renderer);
     assert!(overlay.curtain_art.is_none());
     reset_launcher_textures(&mut hosts, &mut launcher, &gui.ctx);
-    assert!(!hosts.list[0].art.contains_key(&7) && hosts.list[0].ambient.is_empty());
+    assert!(!hosts.list[0].art.contains_key(&7));
 
     // Simulate cover/launcher textures drawn while on the overlay, then leaving via `overlay_back_to_main`.
     hosts.insert_test_cover(7, &gui.ctx);
@@ -977,7 +1037,7 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
         &mut launcher
     ));
     assert!(gui_overlay.is_null());
-    assert!(!hosts.list[0].art.contains_key(&7) && hosts.list[0].ambient.is_empty());
+    assert!(!hosts.list[0].art.contains_key(&7));
     assert!(
         hosts.has_cover_version(7),
         "cover version stays so launcher reloads from cache"
@@ -1006,7 +1066,7 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
     ));
     assert!(gui_overlay.is_null());
     reset_launcher_textures(&mut hosts, &mut launcher, &gui.ctx);
-    assert!(!hosts.list[0].art.contains_key(&7) && hosts.list[0].ambient.is_empty());
+    assert!(!hosts.list[0].art.contains_key(&7));
     let after_midstream_switch = draw_launcher(&gui, &hosts, &mut launcher);
     assert!(
         after_midstream_switch

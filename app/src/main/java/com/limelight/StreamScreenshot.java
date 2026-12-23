@@ -29,7 +29,6 @@ import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
-import java.util.concurrent.Executor;
 
 /** Captures a clean stream video frame into {@code Pictures/Nightjar} as a PNG. */
 public final class StreamScreenshot {
@@ -40,6 +39,8 @@ public final class StreamScreenshot {
 
     /** Result callback delivered on the caller's UI handler. */
     public interface Callback {
+        /** The picture is copied and the screen may change again. The file is written after this. */
+        default void onCaptured() { }
         void onSaved(String filename);
         void onFailed(String reason);
     }
@@ -137,6 +138,7 @@ public final class StreamScreenshot {
                 deliverFailure(mainHandler, callback, "TextureView returned no bitmap");
                 return;
             }
+            deliverCaptured(mainHandler, callback);
             new Thread(() -> saveAndDeliver(appContext, bitmap, filename, mainHandler, null, callback),
                     "StreamScreenshotSave").start();
             return;
@@ -172,6 +174,7 @@ public final class StreamScreenshot {
                     deliverFailure(resultHandler, callback, "PixelCopy error " + copyResult);
                     return;
                 }
+                deliverCaptured(resultHandler, callback);
                 saveAndDeliver(context, bitmap, filename, resultHandler, cleanup, callback);
             }, copyHandler);
         } catch (IllegalArgumentException | IllegalStateException e) {
@@ -310,6 +313,12 @@ public final class StreamScreenshot {
         }
     }
 
+    private static void deliverCaptured(Handler handler, Callback callback) {
+        if (callback == null) return;
+        if (handler != null) handler.post(callback::onCaptured);
+        else callback.onCaptured();
+    }
+
     private static void deliverSuccess(Handler handler, Callback callback, String filename) {
         if (callback == null) return;
         if (handler != null) handler.post(() -> callback.onSaved(filename));
@@ -320,11 +329,5 @@ public final class StreamScreenshot {
         if (callback == null) return;
         if (handler != null) handler.post(() -> callback.onFailed(reason));
         else callback.onFailed(reason);
-    }
-
-    /** Convenience executor-backed entry point used by tests for TextureView / bitmap saving. */
-    static void saveBitmapAsync(Context context, Bitmap bitmap, String filename,
-                                Executor executor, Handler resultHandler, Callback callback) {
-        executor.execute(() -> saveAndDeliver(context, bitmap, filename, resultHandler, null, callback));
     }
 }

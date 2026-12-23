@@ -96,6 +96,10 @@ pub struct ControlSession {
     started: bool,
     stopped: bool,
     terminated: Option<i32>,
+    /// The host is just back from a long silence.
+    after_silence: bool,
+    /// The host gave this device up in one ([`ControlSession::gave_up`]).
+    gave_up: bool,
     transmit: VecDeque<Outgoing>,
     events: Vec<ControlEvent>,
 
@@ -130,6 +134,8 @@ pub struct ControlSession {
     motion_cover_on: bool,
     /// Speaker PCM (0x5602) for the controllers the input queue bound, when the ANNOUNCE asked.
     ps_speaker: Option<super::ps_speaker::Receiver>,
+    /// The newest direct-input datagram the host confirmed since the driver last asked.
+    input_confirmed: Option<u32>,
 }
 
 impl ControlSession {
@@ -150,6 +156,8 @@ impl ControlSession {
             started: false,
             stopped: false,
             terminated: None,
+            after_silence: false,
+            gave_up: false,
             transmit: VecDeque::new(),
             events: Vec::new(),
             idr_requested: false,
@@ -177,6 +185,7 @@ impl ControlSession {
             frame_warp_on: false,
             motion_cover_on: false,
             ps_speaker: None,
+            input_confirmed: None,
         }
     }
 
@@ -216,6 +225,19 @@ impl ControlSession {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped || self.terminated.is_some()
+    }
+
+    /// Whether the host is just back from a silence in which it may have given this device up.
+    /// Its [`HOST_FAILED`](events::termination::HOST_FAILED) then counts as a lost connection,
+    /// which reconnects by itself. Every other reason keeps its meaning.
+    pub(super) fn set_after_silence(&mut self, after_silence: bool) {
+        self.after_silence = after_silence;
+    }
+
+    /// Whether the stream ended with [`HOST_FAILED`](events::termination::HOST_FAILED) after such a
+    /// silence. The host may know another reason than the silence.
+    pub(super) fn gave_up(&self) -> bool {
+        self.gave_up
     }
 
     /// The termination code, once the stream has ended.
@@ -324,9 +346,10 @@ impl ControlSession {
         }))
     }
 
-    /// Queues an encoded input packet (see [`crate::input`]).
-    pub fn send_input(
+    /// Queues an input packet as `message_type`: `INPUT_DATA`, or `INPUT_REPEAT` with its number.
+    pub(crate) fn send_input_as(
         &mut self,
+        message_type: u16,
         packet: &[u8],
         channel: u8,
         delivery: Delivery,
@@ -334,7 +357,7 @@ impl ControlSession {
         if self.is_stopped() {
             return Err(SendError::Stopped);
         }
-        if self.push(ptype::INPUT_DATA, packet, channel, delivery) {
+        if self.push(message_type, packet, channel, delivery) {
             Ok(())
         } else {
             Err(SendError::Invalid)
@@ -454,7 +477,11 @@ impl ControlSession {
                     ReferenceFrameControl::Invalidate { first, last } => {
                         range = Some(match range {
                             Some((start, end)) => (
-                                if is_before32(first, start) { first } else { start },
+                                if is_before32(first, start) {
+                                    first
+                                } else {
+                                    start
+                                },
                                 if is_before32(end, last) { last } else { end },
                             ),
                             None => (first, last),
@@ -488,6 +515,11 @@ impl ControlSession {
             (Some(ping), Some(report)) => Some(ping.min(report)),
             (ping, report) => ping.or(report),
         }
+    }
+
+    /// The newest direct-input datagram the host confirmed since the last call.
+    pub(crate) fn take_input_confirmed(&mut self) -> Option<u32> {
+        self.input_confirmed.take()
     }
 
     /// The next datagram to send.
@@ -548,7 +580,12 @@ impl ControlSession {
             }
             ptype::TERMINATION => {
                 if let Some(error) = events::termination_error(p, self.last_seen_frame != 0) {
-                    self.terminate(error);
+                    self.gave_up = self.after_silence && error == events::termination::HOST_FAILED;
+                    self.terminate(if self.gave_up {
+                        events::termination::DISCONNECTED
+                    } else {
+                        error
+                    });
                 }
                 None
             }
@@ -599,9 +636,9 @@ impl ControlSession {
                         ControlEvent::CursorState(state) => state.seq,
                         _ => return false,
                     };
-                    let newer = self.cursor_position_seq.is_none_or(|prev| {
-                        seq.wrapping_sub(prev).wrapping_sub(1) < u32::MAX / 2
-                    });
+                    let newer = self
+                        .cursor_position_seq
+                        .is_none_or(|prev| seq.wrapping_sub(prev).wrapping_sub(1) < u32::MAX / 2);
                     if newer {
                         self.cursor_position_seq = Some(seq);
                     }
@@ -650,6 +687,17 @@ impl ControlSession {
                 if extensions && self.caps.supports_control_message(ptype::PARTY_AUDIO) =>
             {
                 events::party_audio(p)
+            }
+            ptype::INPUT_REPEAT if self.caps.repeats_input() => {
+                if let Ok(seq) = rubylight_protocol::input_repeat::decode_confirmed(p) {
+                    self.input_confirmed = self.input_confirmed.max(Some(seq));
+                }
+                None
+            }
+            ptype::SCREEN_CHANGE
+                if extensions && self.caps.supports_control_message(ptype::SCREEN_CHANGE) =>
+            {
+                events::screen_change(p)
             }
             _ => None,
         };

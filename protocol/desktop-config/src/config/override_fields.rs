@@ -11,7 +11,7 @@ macro_rules! settings_fields {
         ;
         $(retired $retired_key:literal => $retired_field:ident),* $(,)?
     ) => {
-        pub(super) fn apply_field(
+        pub(crate) fn apply_field(
             out: &mut Settings,
             key: &str,
             value: &serde_json::Value,
@@ -45,7 +45,7 @@ macro_rules! settings_fields {
             Ok(())
         }
 
-        pub(super) fn capture_field(settings: &Settings, key: &str) -> serde_json::Value {
+        pub(crate) fn capture_field(settings: &Settings, key: &str) -> serde_json::Value {
             match key {
                 $(stringify!($field) => {
                     serde_json::to_value(&settings.$field).expect("setting serialize")
@@ -246,12 +246,14 @@ settings_fields!(
     plain gamepad_quit_combo,
     plain gamepad_menu_combo,
     plain stream_menu_buttons,
+    plain radial_wheel_slots,
     plain analog_scrolling,
     plain mouse_emulation_sensitivity,
     plain deadzone,
     plain stick_outer_deadzone,
     plain trigger_deadzone,
     plain rumble_feel,
+    plain gyro_button,
     plain decoder,
     plain pyrowave_decoder,
     plain renderer,
@@ -308,6 +310,7 @@ settings_fields!(
     bool prefer_yuv444,
     bool sdr_10bit,
     bool native_decoders,
+    bool spatial_sound,
     bool play_audio_on_host,
     bool mute_audio,
     bool mute_on_focus_loss,
@@ -345,6 +348,7 @@ settings_fields!(
     bool mic_auto_gain,
     bool cursor_shapes,
     bool hide_connection_warnings,
+    bool stream_tips,
     bool client_roaming,
     bool roaming_metered,
     bool jumbo_frames,
@@ -354,6 +358,9 @@ settings_fields!(
     bool usb_forwarding,
     bool clipboard_sync,
     bool keyboard_follows_text_fields,
+    bool pc_keyboard_function_keys,
+    bool pc_keyboard_number_row,
+    bool pc_keyboard_navigation_keys,
     bool dual_screen,
     bool auto_reconnect,
     bool virtual_display,
@@ -365,10 +372,12 @@ settings_fields!(
     bool input_only_any_host,
     bool settings_more_open,
     bool setup_card_seen,
+    bool moonlight_offer_seen,
     bool control_center_opened,
     bool balanced_pacing_notice,
     bool high_contrast,
     bool home_artwork,
+    bool games_outside,
     bool duo_rail_right,
     bool show_debug_settings,
     bool check_updates,
@@ -385,6 +394,7 @@ settings_fields!(
     bool osc_haptics,
     bool safe_area_fit,
     bool flip_screen,
+    bool external_display,
     bool device_haptics_fallback,
     bool audio_haptics,
     bool hdr_max_brightness,
@@ -392,6 +402,7 @@ settings_fields!(
     bool mic_allow_bluetooth,
     bool ui_sounds,
     bool mcp_computer_use_enabled,
+    bool mcp_troubleshooting_enabled,
     bool mcp_require_session_approval,
     bool mcp_spectator_virtual_display,
     ;

@@ -789,6 +789,7 @@ public class AddComputerManually extends NightjarActivity {
 
         this.hostText = content.findViewById(R.id.hostTextView);
         this.hostInput = content.findViewById(R.id.host_input);
+        com.limelight.ui.FieldLook.apply(hostInput);
         // This field also accepts pairing and invite links. Only restore the address saved below.
         hostText.setSaveEnabled(false);
         hostText.addTextChangedListener(new TextWatcher() {
@@ -828,7 +829,7 @@ public class AddComputerManually extends NightjarActivity {
         });
 
         View scan = content.findViewById(R.id.scanQrButton);
-        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+        if (QrScanActivity.hasCamera(this)) {
             scan.setVisibility(View.VISIBLE);
             content.findViewById(R.id.scanQrHint).setVisibility(View.VISIBLE);
             scan.setOnClickListener(view -> scanQr());
@@ -842,7 +843,7 @@ public class AddComputerManually extends NightjarActivity {
         if (savedInstanceState != null) goOn(savedInstanceState);
         // Once: coming back from the camera, the address field is the way on.
         if (savedInstanceState == null && getIntent().getBooleanExtra(EXTRA_SCAN, false)
-                && getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+                && QrScanActivity.hasCamera(this)) {
             scanQr();
         }
     }

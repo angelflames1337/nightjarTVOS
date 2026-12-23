@@ -487,7 +487,10 @@ impl Streaming {
 
     /// What the cursor request (`0x5540`) depends on now.
     pub(super) fn cursor_ask(&self, window: *mut SDL_Window) -> mouse_mode::CursorAsk {
-        let sdl_cursor_shows = if crate::kms::active() {
+        // iOS draws its pointer on the device, never on the monitor that has the picture.
+        let sdl_cursor_shows = if self.mobile.on_monitor {
+            false
+        } else if crate::kms::active() {
             // SAFETY: a live window; its renderer, if any, lives as long.
             let renderer = unsafe { SDL_GetRenderer(window) };
             renderer.is_null()
@@ -576,7 +579,8 @@ impl Streaming {
     /// stream's own display link accepts 60 a second, SDL's 80.
     #[cfg(target_os = "ios")]
     pub fn needs_full_rate(&self) -> bool {
-        self.facts.fps > 60
+        // A monitor's pictures follow its own display link.
+        self.facts.fps > 60 && !self.on_monitor()
     }
 
     /// Whether the stream's own display link runs, which asks iOS for the full refresh rate.
@@ -1424,6 +1428,7 @@ impl Streaming {
             }
             pads.stop_rumble();
             self.refresh_host_audio();
+            self.look_at_output();
         } else {
             self.flush_party_audio();
             self.session_page_open = false;
@@ -1491,7 +1496,7 @@ impl Streaming {
         )
     }
 
-    /// Ctrl+Alt+Shift+H, or Shortcuts & help in the stream controls: the shortcut sheet opens over
+    /// Ctrl+Alt+Shift+H, or Help in the stream controls: the shortcut sheet opens over
     /// the stream (from the controls when they or the Session page are open), and the chord again
     /// closes it and the controls. It draws only while shown, like the controls.
     pub fn toggle_shortcut_sheet(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
@@ -1553,6 +1558,17 @@ impl Streaming {
                 ));
             }
             Err(error) => self.show_toast(trf(MSG_SHORTCUT_NOT_SENT, &[&error])),
+        }
+    }
+
+    /// The saved shortcut of a controller combo, unless it was deleted since the button was pressed.
+    pub(super) fn send_pad_shortcut(
+        &mut self,
+        pads: &Gamepads,
+        combo: nightjar_policy::controller::pad_shortcut::Combo,
+    ) {
+        if let Some(shortcut) = pads.shortcut_of(combo) {
+            self.send_shortcut(&shortcut);
         }
     }
 
@@ -1629,6 +1645,11 @@ impl Streaming {
     /// [`LaunchPlan::http_port`] of this stream's PC.
     pub fn http_port(&self) -> u16 {
         self.plan.http_port()
+    }
+
+    /// Why the PC ended this stream, when the session asked it after a silence.
+    pub fn host_reason(&self) -> Option<String> {
+        lock(&self.shared.host_reason).clone()
     }
 
     /// The app this stream started or joined.

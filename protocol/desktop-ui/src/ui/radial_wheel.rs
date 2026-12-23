@@ -12,14 +12,17 @@ use std::sync::LazyLock;
 
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
-    Color32, Context, Id, Order, Pos2, Rect, Sense, Shape, Stroke, UiBuilder, Vec2, pos2, vec2,
+    Color32, Context, Id, Order, Pos2, Rect, Sense, Shape, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use nightjar_policy::input_glyphs::{self, Glyph, Hint, Source, Style};
 use nightjar_policy::radial_wheel::{
-    DISCONNECT_COUNTDOWN_MS, Phase, RadialWheelState, SECTOR_COUNT, Sector, sector_from_vector,
+    DISCONNECT_COUNTDOWN_MS, Phase, Place, RadialWheelState, SECTOR_COUNT, Sector,
+    place_from_vector,
 };
+use nightjar_policy::wheel_slots::Seat;
 
-use super::control_center_cards::line;
+use super::control_center_cards::{line, lines};
+use super::design_tokens as tokens;
 use super::safe_area;
 use crate::glyphs::{self, Icon};
 use crate::input_source::InputSource;
@@ -30,22 +33,22 @@ use crate::theme::{bold, high_contrast, obsidian_ruby as ob, regular, semibold};
 const SECTOR_SWEEP_DEG: f32 = 360.0 / (SECTOR_COUNT as f32);
 /// Angular gap between adjacent wedges in degrees.
 const SECTOR_GAP_DEG: f32 = 2.6;
+/// The settings' wheel: its largest side, the room around it, and the width of the focus ring.
+const EDITOR_SIZE: f32 = 380.0;
+const EDITOR_MARGIN: f32 = 6.0;
+const EDITOR_FOCUS: f32 = 3.0;
 /// Tessellation subdivisions along each wedge's inner and outer arcs.
 const WEDGE_ARC_STEPS: usize = 16;
-/// Tessellation subdivisions along the selected sector's outer accent arc.
-const ACCENT_ARC_STEPS: usize = 18;
 
-/// Precomputed unit-circle directions for one radial sector (eliminates ~430 `sincosf` calls/frame).
+/// Precomputed unit-circle directions for one place (eliminates ~430 `sincosf` calls/frame).
 struct SectorUnitGeom {
     arc: [Vec2; WEDGE_ARC_STEPS + 1],
-    accent: [Vec2; ACCENT_ARC_STEPS + 1],
     mid: Vec2,
 }
 
 static WHEEL_UNIT_GEOM: LazyLock<[SectorUnitGeom; SECTOR_COUNT]> = LazyLock::new(|| {
     std::array::from_fn(|idx| {
-        let sector = Sector::ALL[idx];
-        let center_deg = -90.0 + sector.angle_deg();
+        let center_deg = -90.0 + Place::ALL[idx].angle_deg();
         let start_deg = center_deg - SECTOR_SWEEP_DEG * 0.5 + SECTOR_GAP_DEG * 0.5;
         let end_deg = center_deg + SECTOR_SWEEP_DEG * 0.5 - SECTOR_GAP_DEG * 0.5;
         let start_rad = start_deg.to_radians();
@@ -55,17 +58,9 @@ static WHEEL_UNIT_GEOM: LazyLock<[SectorUnitGeom; SECTOR_COUNT]> = LazyLock::new
             let (s, c) = (start_rad + (end_rad - start_rad) * t).sin_cos();
             vec2(c, s)
         });
-        let accent_start = (start_deg + 2.0).to_radians();
-        let accent_sweep = (end_deg - start_deg - 4.0).to_radians();
-        let accent = std::array::from_fn(|i| {
-            let t = i as f32 / ACCENT_ARC_STEPS as f32;
-            let (s, c) = (accent_start + accent_sweep * t).sin_cos();
-            vec2(c, s)
-        });
         let (ms, mc) = center_deg.to_radians().sin_cos();
         SectorUnitGeom {
             arc,
-            accent,
             mid: vec2(mc, ms),
         }
     })
@@ -82,12 +77,79 @@ pub struct WheelToggles {
     pub mic_muted: bool,
 }
 
+/// What one place of the wheel shows on this frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown<'a> {
+    pub label: &'a str,
+    /// None: nothing sits here.
+    pub icon: Option<Icon>,
+    pub active: bool,
+    pub available: bool,
+    /// What the countdown says for a way out; None for all that runs at once.
+    pub leaving: Option<&'a str>,
+    /// The lines the label may take. The wheel's own actions keep to one, as they always did.
+    pub rows: usize,
+}
+
+/// How `seat` shows. `offered`: whether the stream has this Control Center tile now.
+pub fn shown<'a>(
+    seat: Seat<'a>,
+    toggles: WheelToggles,
+    offered: impl Fn(&str) -> bool,
+) -> Shown<'a> {
+    let chord = |label, available| Shown {
+        label,
+        icon: Some(Icon::Keyboard),
+        active: false,
+        available,
+        leaving: None,
+        rows: 2,
+    };
+    match seat {
+        Seat::Action(sector) => Shown {
+            label: sector_label(sector, toggles),
+            icon: Some(sector_icon(sector)),
+            active: sector_active(sector, toggles),
+            available: sector_available(sector, toggles),
+            leaving: sector.requires_countdown().then(|| tr(en("Disconnecting"))),
+            rows: 1,
+        },
+        Seat::Tile(id) => {
+            let label = tile_label(id);
+            Shown {
+                label,
+                icon: Some(crate::stream_menu::icon(id)),
+                active: false,
+                available: offered(id),
+                leaving: (id == "quit_game").then_some(label),
+                rows: 2,
+            }
+        }
+        Seat::BuiltIn { id, keys } => chord(crate::stream_menu::built_in_label(id), keys.is_some()),
+        Seat::Shortcut(shortcut) => chord(&shortcut.name, true),
+        Seat::Empty => Shown {
+            label: tr(en("Nothing")),
+            icon: None,
+            active: false,
+            available: false,
+            leaving: None,
+            rows: 1,
+        },
+    }
+}
+
+/// A Control Center tile's short name, whether or not this device's Control Center has the tile.
+pub fn tile_label(id: &'static str) -> &'static str {
+    nightjar_policy::stream_menu::label(id).map_or(id, |label| tr(label.en))
+}
+
 /// Snapshot handed to [`draw`] for one frame of the radial quick wheel overlay.
 #[derive(Clone, Copy, Debug)]
-pub struct View {
+pub struct View<'a> {
     pub state: RadialWheelState,
     pub now_ms: u64,
-    pub toggles: WheelToggles,
+    /// What sits in each place, clockwise from the top ([`shown`]).
+    pub places: [Shown<'a>; SECTOR_COUNT],
     pub input: InputSource,
     /// Style of the controller holding Start (if known), used for Start/Back glyph names.
     pub pad_style: Option<Style>,
@@ -98,12 +160,12 @@ pub struct View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
-    Hover(Option<Sector>),
-    Select(Sector),
+    Hover(Option<Place>),
+    Select(Place),
     Cancel,
 }
 
-/// Zero-blur palette for the radial wheel (Night Smoked Obsidian vs High Contrast AAA).
+/// The wheel's colours, at night (it stands over a stream) and in high contrast.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Palette {
     scrim: Color32,
@@ -115,8 +177,6 @@ struct Palette {
     wedge_rim: Color32,
     wedge_unavailable_rim: Color32,
     wedge_rim_width: f32,
-    accent_arc: Color32,
-    accent_arc_width: f32,
     label_ink: Color32,
     icon_ink: Color32,
     unavailable_ink: Color32,
@@ -134,43 +194,32 @@ struct Palette {
     countdown_width: f32,
 }
 
-const fn pm_channel(c: u8, a: u8) -> u8 {
-    ((c as u16 * a as u16 + 127) / 255) as u8
-}
-
-const fn pm_rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    Color32::from_rgba_premultiplied(pm_channel(r, a), pm_channel(g, a), pm_channel(b, a), a)
-}
-
+/// The wheel over a stream: the HUD's fill, one ruby for the sector that is picked, no blur.
 fn palette(hc: bool) -> Palette {
     if hc {
         Palette {
-            scrim: pm_rgba(0x00, 0x00, 0x00, 0xCC),
-            wedge_fill: Color32::BLACK,
-            wedge_unavailable_fill: Color32::from_rgb(0x14, 0x14, 0x18),
-            // HC_RUBY_FILL (#9E0D32) with #FFFFFF ink = 8.21:1 (>= 7:1 AAA).
+            scrim: tokens::COLOR_SCRIM,
+            wedge_fill: ob::HC_CANVAS,
+            wedge_unavailable_fill: ob::HC_CANVAS,
             wedge_selected_fill: ob::HC_RUBY_FILL,
-            wedge_selected_unavailable_fill: Color32::from_rgb(0x28, 0x28, 0x30),
-            // Deep crimson (#8C1D18) with #FFFFFF ink = 9.11:1 (>= 7:1 AAA).
-            wedge_danger_fill: Color32::from_rgb(0x8C, 0x1D, 0x18),
-            wedge_rim: Color32::WHITE,
-            wedge_unavailable_rim: Color32::from_rgb(0xA6, 0xA6, 0xB2),
+            wedge_selected_unavailable_fill: ob::HC_CANVAS,
+            wedge_danger_fill: ob::HC_ERROR,
+            wedge_rim: ob::HC_ON_SURFACE,
+            wedge_unavailable_rim: ob::HC_RIM,
             wedge_rim_width: 2.0,
-            accent_arc: Color32::WHITE,
-            accent_arc_width: 3.5,
-            label_ink: Color32::WHITE,
-            icon_ink: Color32::WHITE,
-            unavailable_ink: Color32::from_rgb(0xB8, 0xB8, 0xC4),
-            selected_ink: Color32::WHITE,
-            danger_ink: Color32::WHITE,
+            label_ink: ob::HC_ON_SURFACE,
+            icon_ink: ob::HC_ON_SURFACE,
+            unavailable_ink: ob::HC_RIM,
+            selected_ink: ob::HC_RUBY_ON_FILL,
+            danger_ink: ob::HC_RUBY_ON_FILL,
             active_dot: ob::HC_RUBY_TEXT,
-            hub_fill: Color32::BLACK,
-            hub_rim_neutral: Color32::WHITE,
+            hub_fill: ob::HC_CANVAS,
+            hub_rim_neutral: ob::HC_ON_SURFACE,
             hub_rim_selected: ob::HC_RIM,
             hub_rim_width: 2.5,
-            hub_title_ink: Color32::WHITE,
+            hub_title_ink: ob::HC_ON_SURFACE,
             hub_sub_ink: ob::HC_RUBY_TEXT,
-            countdown_track: pm_rgba(0xFF, 0xFF, 0xFF, 0x66),
+            countdown_track: tokens::TINT_SEG_ON_FILL,
             countdown_arc: ob::HC_RUBY_TEXT,
             countdown_width: 4.5,
         }
@@ -178,31 +227,27 @@ fn palette(hc: bool) -> Palette {
         Palette {
             scrim: ob::DRAWER_SCRIM,
             wedge_fill: ob::SURFACE_HUD_FILL,
-            wedge_unavailable_fill: pm_rgba(0x0E, 0x10, 0x16, 0xB8),
-            // Opaque Rubylight Ruby (#CE1E49) at 92% alpha with crisp white ink.
-            wedge_selected_fill: pm_rgba(0xCE, 0x1E, 0x49, 0xEB),
-            wedge_selected_unavailable_fill: pm_rgba(0x26, 0x29, 0x36, 0xE6),
-            // Rich danger crimson (#B51936) at 92% alpha with crisp white ink.
-            wedge_danger_fill: pm_rgba(0xB5, 0x19, 0x36, 0xEB),
+            wedge_unavailable_fill: ob::SURFACE_HUD_FILL,
+            wedge_selected_fill: ob::RUBY_FILL,
+            wedge_selected_unavailable_fill: ob::DRAWER_CARD_FILL,
+            wedge_danger_fill: tokens::COLOR_DANGER_SOFT_FILL,
             wedge_rim: ob::SURFACE_HUD_RIM,
-            wedge_unavailable_rim: pm_rgba(0xFF, 0xFF, 0xFF, 0x24),
-            wedge_rim_width: 1.25,
-            accent_arc: ob::RUBY_TEXT,
-            accent_arc_width: 3.0,
+            wedge_unavailable_rim: ob::SURFACE_HUD_RIM,
+            wedge_rim_width: 1.0,
             label_ink: ob::SURFACE_HUD_LABEL,
             icon_ink: ob::DRAWER_LABEL_SECONDARY,
-            unavailable_ink: Color32::from_rgb(0x7C, 0x82, 0x94),
+            unavailable_ink: ob::NIGHT_OUTLINE,
             selected_ink: ob::RUBY_ON_FILL,
-            danger_ink: ob::RUBY_ON_FILL,
+            danger_ink: tokens::COLOR_DANGER_TEXT,
             active_dot: ob::RUBY_TEXT,
-            hub_fill: pm_rgba(0x0E, 0x10, 0x16, 0xF0),
-            hub_rim_neutral: ob::RUBY_TEXT,
+            hub_fill: ob::DRAWER_PANEL_FILL,
+            hub_rim_neutral: ob::SURFACE_HUD_RIM,
             hub_rim_selected: ob::SURFACE_HUD_RIM,
-            hub_rim_width: 1.8,
+            hub_rim_width: 1.0,
             hub_title_ink: ob::SURFACE_HUD_LABEL,
-            hub_sub_ink: ob::RUBY_TEXT,
-            countdown_track: pm_rgba(0xFF, 0x75, 0x96, 0x44),
-            countdown_arc: Color32::from_rgb(0xFF, 0x4F, 0x73),
+            hub_sub_ink: ob::DRAWER_LABEL_SECONDARY,
+            countdown_track: tokens::TINT_TRACK_FILL,
+            countdown_arc: ob::RUBY_TEXT,
             countdown_width: 4.5,
         }
     }
@@ -231,16 +276,16 @@ impl Geometry {
         }
     }
 
-    /// Hit-tests `pos` against the wheel: `Some(Some(sector))` inside a wedge, `Some(None)` on
+    /// Hit-tests `pos` against the wheel: `Some(Some(place))` inside a wedge, `Some(None)` on
     /// the center cancel hub, or `None` outside the wheel ring.
-    pub fn hit_test(self, pos: Pos2) -> Option<Option<Sector>> {
+    pub fn hit_test(self, pos: Pos2) -> Option<Option<Place>> {
         let delta = pos - self.center;
         let dist = delta.length();
         if dist <= self.hub_r {
             return Some(None);
         }
         if dist >= self.inner_r * 0.96 && dist <= self.outer_r * 1.12 {
-            return Some(Some(sector_from_vector(delta.x, delta.y)));
+            return Some(Some(place_from_vector(delta.x, delta.y)));
         }
         None
     }
@@ -411,9 +456,212 @@ fn arc_polyline(
     Shape::line(pts, stroke)
 }
 
+/// Paints the 8 places of the wheel, clockwise from the top, with `selected` highlighted.
+fn paint_places(
+    ui: &Ui,
+    geom: Geometry,
+    pal: &Palette,
+    places: &[Shown<'_>; SECTOR_COUNT],
+    selected: Option<Place>,
+) {
+    let painter = ui.painter();
+    // Paint all 8 annular sectors clockwise from North (-90 deg) with a single batched fill mesh.
+    let unit_geom = &*WHEEL_UNIT_GEOM;
+    let icon_size = (geom.outer_r * 0.115).clamp(16.0, 22.0);
+    let label_font_size = (geom.outer_r * 0.068).clamp(11.0, 14.0);
+    let label_max_w = (geom.outer_r - geom.inner_r) * 1.05;
+    let content_r = (geom.inner_r + geom.outer_r) * 0.53;
+
+    let mut wedges_mesh = Mesh::default();
+    wedges_mesh
+        .vertices
+        .reserve(SECTOR_COUNT * (WEDGE_ARC_STEPS + 1) * 2);
+    wedges_mesh
+        .indices
+        .reserve(SECTOR_COUNT * WEDGE_ARC_STEPS * 6);
+    for (idx, place) in Place::ALL.into_iter().enumerate() {
+        let shown = &places[idx];
+        let is_selected = selected == Some(place);
+        let is_danger = shown.leaving.is_some();
+        let is_available = shown.available;
+        let fill = if !is_available {
+            if is_selected {
+                pal.wedge_selected_unavailable_fill
+            } else {
+                pal.wedge_unavailable_fill
+            }
+        } else if is_selected {
+            if is_danger {
+                pal.wedge_danger_fill
+            } else {
+                pal.wedge_selected_fill
+            }
+        } else {
+            pal.wedge_fill
+        };
+        push_annular_wedge(
+            &mut wedges_mesh,
+            geom.center,
+            geom.inner_r,
+            geom.outer_r,
+            &unit_geom[idx].arc,
+            fill,
+        );
+    }
+    painter.add(Shape::mesh(wedges_mesh));
+
+    for (idx, place) in Place::ALL.into_iter().enumerate() {
+        let shown = &places[idx];
+        let ug = &unit_geom[idx];
+        let is_selected = selected == Some(place);
+        let is_danger = shown.leaving.is_some();
+        let is_available = shown.available;
+        let rim_color = if is_available {
+            pal.wedge_rim
+        } else {
+            pal.wedge_unavailable_rim
+        };
+
+        painter.add(annular_wedge_outline(
+            geom.center,
+            geom.inner_r,
+            geom.outer_r,
+            &ug.arc,
+            Stroke::new(pal.wedge_rim_width, rim_color),
+        ));
+
+        let Some(icon) = shown.icon else {
+            continue;
+        };
+        // Position icon + crisp label centered inside the wedge.
+        let anchor = geom.center + ug.mid * content_r;
+        let ink = if !is_available {
+            pal.unavailable_ink
+        } else if is_selected {
+            if is_danger {
+                pal.danger_ink
+            } else {
+                pal.selected_ink
+            }
+        } else {
+            pal.label_ink
+        };
+        let icon_ink = if !is_available {
+            pal.unavailable_ink
+        } else if is_selected {
+            ink
+        } else {
+            pal.icon_ink
+        };
+        let label_font = if is_selected {
+            semibold(label_font_size)
+        } else {
+            regular(label_font_size)
+        };
+        let galley = if shown.rows > 1 {
+            // A shortcut's own name may be long: two lines, then an ellipsis.
+            lines(ui, shown.label, label_font, ink, label_max_w, shown.rows)
+        } else {
+            line(ui, shown.label, label_font, ink, label_max_w)
+        };
+        let gap = 4.0;
+        let total_h = icon_size + gap + galley.size().y;
+        let top_y = anchor.y - total_h * 0.5;
+        let icon_rect = Rect::from_center_size(
+            pos2(anchor.x, top_y + icon_size * 0.5),
+            vec2(icon_size, icon_size),
+        );
+        glyphs::icon(painter, icon_rect, icon, icon_ink);
+        painter.galley(
+            pos2(anchor.x - galley.size().x * 0.5, top_y + icon_size + gap),
+            galley,
+            ink,
+        );
+
+        // Subtle active dot when a toggle sector (Mouse, Keyboard, Stats, Mic muted) is active.
+        if shown.active {
+            let dot_color = if is_selected { ink } else { pal.active_dot };
+            painter.circle_filled(
+                pos2(icon_rect.right() + 4.0, icon_rect.top() + 3.0),
+                3.0,
+                dot_color,
+            );
+        }
+    }
+}
+
+/// The wheel in the settings: `places` with a control of its own on each, so a controller, a
+/// remote, a finger and a screen reader all reach them. `chosen` is the place being edited and
+/// `names` says where each one is. Returns each place's response.
+pub fn editor(
+    ui: &mut Ui,
+    places: &[Shown<'_>; SECTOR_COUNT],
+    names: &[&str; SECTOR_COUNT],
+    chosen: Place,
+) -> [egui::Response; SECTOR_COUNT] {
+    let side = ui.available_width().min(EDITOR_SIZE);
+    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    let outer_r = side * 0.5 - EDITOR_MARGIN;
+    let inner_r = outer_r * 0.44;
+    let geom = Geometry {
+        center: rect.center(),
+        outer_r,
+        inner_r,
+        hub_r: inner_r * 0.86,
+    };
+    let mid_r = (inner_r + outer_r) * 0.53;
+    let responses = Place::ALL.map(|place| {
+        let index = place.index();
+        let hit = Rect::from_center_size(
+            geom.center + WHEEL_UNIT_GEOM[index].mid * mid_r,
+            Vec2::splat(outer_r * 0.46),
+        );
+        let response = ui.interact(hit, Id::unique(("wheel-place", index)), Sense::click());
+        let spoken = format!("{}, {}", names[index], places[index].label);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
+        response
+    });
+    let pal = palette(high_contrast());
+    let focused = Place::ALL
+        .into_iter()
+        .find(|place| responses[place.index()].has_focus());
+    // Night behind it as over a stream, on a light page too.
+    let night = geom.outer_r + EDITOR_MARGIN / 2.0;
+    ui.painter()
+        .circle_filled(geom.center, night, ob::NIGHT_CANVAS);
+    paint_places(ui, geom, &pal, places, Some(focused.unwrap_or(chosen)));
+    let painter = ui.painter();
+    painter.circle_filled(geom.center, geom.hub_r, pal.hub_fill);
+    painter.circle_stroke(
+        geom.center,
+        geom.hub_r,
+        Stroke::new(pal.hub_rim_width, pal.hub_rim_selected),
+    );
+    if let Some(place) = focused {
+        painter.add(annular_wedge_outline(
+            geom.center,
+            geom.inner_r,
+            geom.outer_r,
+            &WHEEL_UNIT_GEOM[place.index()].arc,
+            Stroke::new(EDITOR_FOCUS, pal.selected_ink),
+        ));
+    }
+    let shown = focused.unwrap_or(chosen).index();
+    let title = lines(
+        ui,
+        names[shown],
+        semibold((geom.hub_r * 0.23).clamp(13.0, 17.0)),
+        pal.hub_title_ink,
+        geom.hub_r * 1.62,
+        2,
+    );
+    painter.galley(geom.center - title.size() * 0.5, title, pal.hub_title_ink);
+    responses
+}
+
 /// Draws the Hold-Start 8-sector Radial Quick Wheel (or its 2-second Disconnect countdown ring)
 /// over the live stream with zero blur and returns any pointer/touch interaction.
-pub fn draw(ctx: &Context, view: &View) -> Action {
+pub fn draw(ctx: &Context, view: &View<'_>) -> Action {
     if !view.state.is_overlay_visible() {
         return Action::None;
     }
@@ -422,7 +670,8 @@ pub fn draw(ctx: &Context, view: &View) -> Action {
     let geom = Geometry::fit(usable);
     let pal = palette(high_contrast());
     let countdown = view.state.phase() == Phase::DisconnectCountdown;
-    let selected = view.state.selected_sector();
+    let selected = view.state.selected_place();
+    let chosen = selected.map(|place| view.places[place.index()]);
     let mut action = Action::None;
 
     egui::Area::new(Id::unique("radial-quick-wheel"))
@@ -461,7 +710,7 @@ pub fn draw(ctx: &Context, view: &View) -> Action {
                     action = Action::Cancel;
                 } else if let Some(pos) = resp.interact_pointer_pos() {
                     action = match geom.hit_test(pos) {
-                        Some(Some(sector)) => Action::Select(sector),
+                        Some(Some(place)) => Action::Select(place),
                         Some(None) | None => Action::Cancel,
                     };
                 } else {
@@ -472,132 +721,7 @@ pub fn draw(ctx: &Context, view: &View) -> Action {
             let painter = ui.painter();
             painter.rect_filled(screen, 0, pal.scrim);
 
-            // Paint all 8 annular sectors clockwise from North (-90 deg) with a single batched fill mesh.
-            let unit_geom = &*WHEEL_UNIT_GEOM;
-            let icon_size = (geom.outer_r * 0.115).clamp(16.0, 22.0);
-            let label_font_size = (geom.outer_r * 0.068).clamp(11.0, 14.0);
-            let label_max_w = (geom.outer_r - geom.inner_r) * 1.05;
-            let content_r = (geom.inner_r + geom.outer_r) * 0.53;
-
-            let mut wedges_mesh = Mesh::default();
-            wedges_mesh
-                .vertices
-                .reserve(SECTOR_COUNT * (WEDGE_ARC_STEPS + 1) * 2);
-            wedges_mesh
-                .indices
-                .reserve(SECTOR_COUNT * WEDGE_ARC_STEPS * 6);
-            for (idx, sector) in Sector::ALL.into_iter().enumerate() {
-                let is_selected = selected == Some(sector);
-                let is_danger = sector == Sector::Disconnect;
-                let is_available = sector_available(sector, view.toggles);
-                let fill = if !is_available {
-                    if is_selected {
-                        pal.wedge_selected_unavailable_fill
-                    } else {
-                        pal.wedge_unavailable_fill
-                    }
-                } else if is_selected {
-                    if is_danger {
-                        pal.wedge_danger_fill
-                    } else {
-                        pal.wedge_selected_fill
-                    }
-                } else {
-                    pal.wedge_fill
-                };
-                push_annular_wedge(
-                    &mut wedges_mesh,
-                    geom.center,
-                    geom.inner_r,
-                    geom.outer_r,
-                    &unit_geom[idx].arc,
-                    fill,
-                );
-            }
-            painter.add(Shape::mesh(wedges_mesh));
-
-            for (idx, sector) in Sector::ALL.into_iter().enumerate() {
-                let ug = &unit_geom[idx];
-                let is_selected = selected == Some(sector);
-                let is_danger = sector == Sector::Disconnect;
-                let is_available = sector_available(sector, view.toggles);
-                let rim_color = if is_available {
-                    pal.wedge_rim
-                } else {
-                    pal.wedge_unavailable_rim
-                };
-
-                painter.add(annular_wedge_outline(
-                    geom.center,
-                    geom.inner_r,
-                    geom.outer_r,
-                    &ug.arc,
-                    Stroke::new(pal.wedge_rim_width, rim_color),
-                ));
-
-                if is_selected && is_available {
-                    let accent_r = geom.outer_r - pal.accent_arc_width * 0.5;
-                    let mut pts = Vec::with_capacity(ACCENT_ARC_STEPS + 1);
-                    for &dir in &ug.accent {
-                        pts.push(geom.center + dir * accent_r);
-                    }
-                    painter.add(Shape::line(
-                        pts,
-                        Stroke::new(pal.accent_arc_width, pal.accent_arc),
-                    ));
-                }
-
-                // Position icon + crisp 1-line label centered inside the wedge.
-                let anchor = geom.center + ug.mid * content_r;
-                let ink = if !is_available {
-                    pal.unavailable_ink
-                } else if is_selected {
-                    if is_danger {
-                        pal.danger_ink
-                    } else {
-                        pal.selected_ink
-                    }
-                } else {
-                    pal.label_ink
-                };
-                let icon_ink = if !is_available {
-                    pal.unavailable_ink
-                } else if is_selected {
-                    ink
-                } else {
-                    pal.icon_ink
-                };
-                let label_text = sector_label(sector, view.toggles);
-                let label_font = if is_selected {
-                    semibold(label_font_size)
-                } else {
-                    regular(label_font_size)
-                };
-                let galley = line(ui, label_text, label_font, ink, label_max_w);
-                let gap = 4.0;
-                let total_h = icon_size + gap + galley.size().y;
-                let top_y = anchor.y - total_h * 0.5;
-                let icon_rect = Rect::from_center_size(
-                    pos2(anchor.x, top_y + icon_size * 0.5),
-                    vec2(icon_size, icon_size),
-                );
-                glyphs::icon(painter, icon_rect, sector_icon(sector), icon_ink);
-                painter.galley(
-                    pos2(anchor.x - galley.size().x * 0.5, top_y + icon_size + gap),
-                    galley,
-                    ink,
-                );
-
-                // Subtle active dot when a toggle sector (Mouse, Keyboard, Stats, Mic muted) is active.
-                if sector_active(sector, view.toggles) {
-                    let dot_color = if is_selected { ink } else { pal.active_dot };
-                    painter.circle_filled(
-                        pos2(icon_rect.right() + 4.0, icon_rect.top() + 3.0),
-                        3.0,
-                        dot_color,
-                    );
-                }
-            }
+            paint_places(ui, geom, &pal, &view.places, selected);
 
             // Center hub (cancel target or 2-second Disconnect countdown ring).
             painter.circle_filled(geom.center, geom.hub_r, pal.hub_fill);
@@ -636,7 +760,9 @@ pub fn draw(ctx: &Context, view: &View) -> Action {
                 );
                 let heading_g = line(
                     ui,
-                    tr(en("Disconnecting")),
+                    chosen
+                        .and_then(|shown| shown.leaving)
+                        .unwrap_or_else(|| tr(en("Disconnecting"))),
                     semibold(sub_size),
                     pal.hub_title_ink,
                     hub_text_w,
@@ -687,14 +813,10 @@ pub fn draw(ctx: &Context, view: &View) -> Action {
                     geom.hub_r,
                     Stroke::new(pal.hub_rim_width, rim_color),
                 );
-                let title_text = match selected {
-                    Some(sector) => sector_label(sector, view.toggles),
-                    None => tr("Cancel"),
-                };
-                let sub_text = match selected {
-                    Some(sector) if !sector_available(sector, view.toggles) => {
-                        tr("Unavailable").to_owned()
-                    }
+                let title_text = chosen.map_or_else(|| tr("Cancel"), |shown| shown.label);
+                let sub_text = match chosen {
+                    Some(shown) if shown.icon.is_none() => String::new(),
+                    Some(shown) if !shown.available => tr("Unavailable").to_owned(),
                     Some(_) => {
                         let start = start_button_label(view.input, view.pad_style);
                         trf(en("Release {}"), &[&start])
@@ -732,7 +854,6 @@ pub fn draw(ctx: &Context, view: &View) -> Action {
             }
 
             // Accessible widget description for screen readers (formatted lazily only when queried).
-            let toggles = view.toggles;
             let state_copy = view.state;
             let now_ms = view.now_ms;
             resp.widget_info(move || {
@@ -744,9 +865,11 @@ pub fn draw(ctx: &Context, view: &View) -> Action {
                             .min(DISCONNECT_COUNTDOWN_MS) as f32
                             / 1000.0
                     );
-                    format!("{}, {secs}", tr(en("Disconnecting")))
-                } else if let Some(sector) = selected {
-                    sector_label(sector, toggles).to_owned()
+                    let leaving = chosen.and_then(|shown| shown.leaving);
+                    let leaving = leaving.unwrap_or_else(|| tr(en("Disconnecting")));
+                    format!("{leaving}, {secs}")
+                } else if let Some(shown) = chosen {
+                    shown.label.to_owned()
                 } else {
                     tr("Cancel").to_owned()
                 };
@@ -762,7 +885,11 @@ pub fn draw(ctx: &Context, view: &View) -> Action {
 mod tests {
     use super::*;
     use crate::glyphs::Style as UiStyle;
-    use crate::ui::design_tokens as tokens;
+
+    /// The wheel of someone who never changed it.
+    fn usual(toggles: WheelToggles) -> [Shown<'static>; SECTOR_COUNT] {
+        Sector::ALL.map(|sector| shown(Seat::Action(sector), toggles, |_| true))
+    }
 
     fn rel_luminance(c: Color32) -> f64 {
         let to_lin = |u: u8| {
@@ -894,10 +1021,10 @@ mod tests {
         let g = Geometry::fit(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)));
         assert_eq!(g.hit_test(g.center), Some(None));
         let mid_r = (g.inner_r + g.outer_r) * 0.5;
-        for sector in Sector::ALL {
-            let rad = (-90.0 + sector.angle_deg()).to_radians();
+        for place in Place::ALL {
+            let rad = (-90.0 + place.angle_deg()).to_radians();
             let pt = g.center + vec2(rad.cos(), rad.sin()) * mid_r;
-            assert_eq!(g.hit_test(pt), Some(Some(sector)), "{sector:?}");
+            assert_eq!(g.hit_test(pt), Some(Some(place)), "{place:?}");
         }
         assert_eq!(g.hit_test(pos2(4.0, 4.0)), None);
     }
@@ -925,9 +1052,9 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let g = Geometry::fit(screen);
         let mid_r = (g.inner_r + g.outer_r) * 0.5;
-        let south_rad = (-90.0 + Sector::Screenshot.angle_deg()).to_radians();
+        let south_rad = (-90.0 + Sector::Screenshot.place().angle_deg()).to_radians();
         let screenshot_pt = g.center + vec2(south_rad.cos(), south_rad.sin()) * mid_r;
-        let east_rad = (-90.0 + Sector::VirtualKeyboard.angle_deg()).to_radians();
+        let east_rad = (-90.0 + Sector::VirtualKeyboard.place().angle_deg()).to_radians();
         let kb_pt = g.center + vec2(east_rad.cos(), east_rad.sin()) * mid_r;
 
         // Place pointer over Screenshot before the wheel opens.
@@ -944,15 +1071,15 @@ mod tests {
         let mut state = RadialWheelState::new();
         state.on_start_down(true, 1, false, 0);
         state.poll(true, 500);
-        state.set_selected_sector(Some(Sector::SaveClip));
+        state.set_selected_place(Some(Sector::SaveClip.place()));
 
         let view = View {
             state,
             now_ms: 500,
-            toggles: WheelToggles {
+            places: usual(WheelToggles {
                 dvr_available: false,
                 ..WheelToggles::default()
-            },
+            }),
             input: InputSource::Pad(UiStyle::Xbox),
             pad_style: Some(Style::Xbox),
             swap_face_buttons: false,
@@ -1012,7 +1139,51 @@ mod tests {
             },
         );
         move_out.textures_delta.clear();
-        assert_eq!(action, Action::Hover(Some(Sector::VirtualKeyboard)));
+        assert_eq!(action, Action::Hover(Some(Sector::VirtualKeyboard.place())));
+    }
+
+    /// The usual eight look as before: the same words, icons and dots, on one line each.
+    #[test]
+    fn the_usual_places_show_the_wheels_own_actions() {
+        crate::theme::own_palette();
+        let toggles = WheelToggles {
+            stats_overlay_visible: true,
+            mic_available: true,
+            mic_muted: true,
+            ..WheelToggles::default()
+        };
+        for (sector, shown) in Sector::ALL.into_iter().zip(usual(toggles)) {
+            assert_eq!(shown.label, sector_label(sector, toggles));
+            assert_eq!(shown.icon, Some(sector_icon(sector)));
+            assert_eq!(shown.active, sector_active(sector, toggles));
+            assert_eq!(shown.available, sector_available(sector, toggles));
+            assert_eq!(shown.leaving.is_some(), sector == Sector::Disconnect);
+            assert_eq!(shown.rows, 1);
+        }
+    }
+
+    #[test]
+    fn tiles_and_chords_dim_when_the_stream_lacks_them() {
+        use nightjar_policy::http::HostPlatform;
+        use nightjar_policy::wheel_slots::{Slot, Wheel, tiles};
+        crate::theme::own_palette();
+        for tile in tiles() {
+            let shown = |offered| shown(Seat::Tile(tile.id), WheelToggles::default(), |_| offered);
+            assert!(shown(true).available && !shown(false).available);
+            assert!(!shown(true).label.is_empty() && shown(true).icon.is_some());
+            assert_eq!(shown(true).leaving.is_some(), tile.id == "quit_game");
+        }
+        let wheel = Wheel::windows();
+        for (platform, there) in [(HostPlatform::Windows, true), (HostPlatform::Linux, false)] {
+            let seat = wheel.seat(Place::ALL[3], &[], platform);
+            let shown = shown(seat, WheelToggles::default(), |_| true);
+            assert_eq!((shown.label, shown.available), ("Task Manager", there));
+        }
+        let mut wheel = Wheel::default();
+        assert!(wheel.set(Place::ALL[1], Slot::Empty).is_ok());
+        let seat = wheel.seat(Place::ALL[1], &[], HostPlatform::Windows);
+        let empty = shown(seat, WheelToggles::default(), |_| true);
+        assert!(empty.icon.is_none() && !empty.available);
     }
 
     /// Visual review screenshots of the 8-sector Desktop Radial Quick Wheel:
@@ -1060,59 +1231,52 @@ mod tests {
             wheel.on_start_down(true, 1, false, 0);
             wheel.on_hold_expired(1);
             if countdown {
-                wheel.start_disconnect_countdown(1_000);
+                wheel.start_disconnect_countdown(Sector::Disconnect.place(), 1_000);
             } else {
-                wheel.set_selected_sector(Some(Sector::Screenshot));
+                wheel.set_selected_place(Some(Sector::Screenshot.place()));
             }
             let view = View {
                 state: wheel,
                 now_ms: 1_650,
-                toggles: WheelToggles {
+                places: usual(WheelToggles {
                     controller_mouse_active: false,
                     virtual_keyboard_visible: false,
                     stats_overlay_visible: true,
                     dvr_available: true,
                     mic_available: true,
                     mic_muted: true,
-                },
+                }),
                 input: InputSource::Pad(style),
                 pad_style: Some(style.0),
                 swap_face_buttons: false,
             };
 
             let size = vec2(1280.0, 720.0);
+            const SCALE: f32 = 1.5;
+            let still = crate::ui::demo::video_still(&ctx);
             let mut textures = egui::TexturesDelta::default();
             let mut shapes = Vec::new();
             for _ in 0..3 {
-                let raw = egui::RawInput {
+                let mut raw = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                     ..Default::default()
                 };
+                raw.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(SCALE);
                 let output = ctx.run_ui(raw, |ui| {
-                    // Subtle game-like dark slate gradient backdrop so HUD contrast is clear.
-                    let rect = ui.ctx().content_rect();
-                    ui.painter()
-                        .rect_filled(rect, 0, Color32::from_rgb(0x1D, 0x24, 0x33));
-                    ui.painter().circle_filled(
-                        pos2(rect.center().x - 240.0, rect.center().y - 120.0),
-                        220.0,
-                        Color32::from_rgb(0x35, 0x45, 0x60),
-                    );
-                    ui.painter().circle_filled(
-                        pos2(rect.center().x + 260.0, rect.center().y + 110.0),
-                        190.0,
-                        Color32::from_rgb(0x4A, 0x28, 0x3A),
-                    );
+                    crate::ui::demo::paint_still(ui.ctx(), ui.painter(), &still);
                     let _ = draw(ui.ctx(), &view);
                 });
                 textures.append(output.textures_delta);
                 shapes = output.shapes;
             }
-            let primitives = ctx.tessellate(shapes, 1.0);
-            let mut canvas = crate::shot::Canvas::new(1280, 720);
+            let primitives = ctx.tessellate(shapes, SCALE);
+            let mut canvas = crate::shot::Canvas::new(1920, 1080);
             canvas.update_textures(&textures);
             textures.clear();
-            canvas.paint(&primitives, 1.0);
+            canvas.paint(&primitives, SCALE);
             canvas.save(&dir.join(file));
         }
         crate::theme::own_palette();

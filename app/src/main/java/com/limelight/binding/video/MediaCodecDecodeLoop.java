@@ -401,7 +401,9 @@ final class MediaCodecDecodeLoop {
      */
     int beforeDecodeUnit(int decodeUnitLength, int frameNumber, int frameType,
                          char frameHostProcessingLatency, long receiveTimeUs,
-                         long receiveTimeNs, long presentationTimeUs) {
+                         long receiveTimeNs, long presentationTimeUs, long enqueueTimeUs) {
+        // An IDR's parameter sets come first, each far too small to count.
+        r.telemetry.onCompletePicture(decodeUnitLength, receiveTimeUs, enqueueTimeUs);
         // A frame's first unit (an IDR's VPS or SPS, or its picture): the frame may be the first at
         // a size the UI asked for.
         boolean restartForSize = frameNumber != r.lastFrameNumber && r.reconfigure.applyStreamChanges();
@@ -601,7 +603,7 @@ final class MediaCodecDecodeLoop {
                               char frameHostProcessingLatency, long receiveTimeNs, long enqueueTimeNs,
                               long presentationTimeUs) {
         // Before queuing: the decoder may hand the frame back before queueInputBuffer returns.
-        if (r.hostFrameTimes || r.session.trackContentRate) r.hostFrameClock.onQueued(timestampUs, presentationTimeUs);
+        r.hostFrameClock.onQueued(timestampUs, presentationTimeUs);
         if (!queueNextInputBuffer(timestampUs, currentCodecFlags, frameNumber, receiveTimeNs, enqueueTimeNs,
                 frameHostProcessingLatency, presentationTimeUs)) {
             return MoonBridge.DR_NEED_IDR;
