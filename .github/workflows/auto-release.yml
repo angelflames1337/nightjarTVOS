@@ -9,6 +9,7 @@ env:
   GH_TOKEN: ${{ secrets.PAT }}
   GH_REPO: ${{ github.repository }}
   NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+  NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
 
 jobs:
   release:
@@ -72,6 +73,8 @@ jobs:
             # Accepts a full URL (own server) or just a topic name (ntfy.sh)
             URL=$NTFY_TOPIC
             [[ $URL == http* ]] || URL="https://ntfy.sh/$URL"
-            curl -fsS -d "tvOS $TAG is ready: https://github.com/$GH_REPO/releases/tag/$TAG" \
+            AUTH=()
+            if [ -n "$NTFY_TOKEN" ]; then AUTH=(-H "Authorization: Bearer $NTFY_TOKEN"); fi
+            curl -fsS "${AUTH[@]}" -d "tvOS $TAG is ready: https://github.com/$GH_REPO/releases/tag/$TAG" \
               "$URL" || echo "::warning::ntfy alert failed"
           fi
