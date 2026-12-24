@@ -8,6 +8,7 @@ env:
   UPSTREAM: RamazanKara/nightjar
   GH_TOKEN: ${{ secrets.PAT }}
   GH_REPO: ${{ github.repository }}
+  NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
 
 jobs:
   release:
@@ -29,8 +30,21 @@ jobs:
 
           gh api "repos/$GH_REPO/merge-upstream" -f branch=main
 
-          git fetch "https://github.com/$UPSTREAM" "refs/tags/$SRC"
-          git push origin "FETCH_HEAD^{commit}:refs/tags/$TAG"
+          # Tag the original release plus one commit that keeps only the tvOS job
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            git fetch "https://github.com/$UPSTREAM" "refs/tags/$SRC"
+            git checkout -q FETCH_HEAD
+            F=.github/workflows/ios.yml
+            awk '/^jobs:/{j=1;print;next}
+                 j && /^  [A-Za-z0-9_-]+:/{keep=/^  tvos:/}
+                 !j || keep' "$F" > "$RUNNER_TEMP/ios.yml"
+            grep -q '^  tvos:' "$RUNNER_TEMP/ios.yml" || { echo "No tvos job in $F"; exit 1; }
+            cp "$RUNNER_TEMP/ios.yml" "$F"
+            git -c user.name=github-actions \
+                -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+                commit -qam "Build tvOS only"
+            git push origin "HEAD:refs/tags/$TAG"
+          fi
 
           find_run() {
             gh run list -w ios.yml -b "$TAG" -e workflow_dispatch \
@@ -53,3 +67,8 @@ jobs:
 
           gh release create "$TAG" out/*.ipa --verify-tag \
             --title "$TAG" --notes "tvOS build of $UPSTREAM $SRC"
+
+          if [ -n "$NTFY_TOPIC" ]; then
+            curl -sS -d "tvOS $TAG is ready: https://github.com/$GH_REPO/releases/tag/$TAG" \
+              "https://ntfy.sh/$NTFY_TOPIC" || true
+          fi
