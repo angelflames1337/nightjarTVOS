@@ -69,6 +69,9 @@ jobs:
             --title "$TAG" --notes "tvOS build of $UPSTREAM $SRC"
 
           if [ -n "$NTFY_TOPIC" ]; then
-            curl -sS -d "tvOS $TAG is ready: https://github.com/$GH_REPO/releases/tag/$TAG" \
-              "https://ntfy.sh/$NTFY_TOPIC" || true
+            # Accepts a full URL (own server) or just a topic name (ntfy.sh)
+            URL=$NTFY_TOPIC
+            [[ $URL == http* ]] || URL="https://ntfy.sh/$URL"
+            curl -fsS -d "tvOS $TAG is ready: https://github.com/$GH_REPO/releases/tag/$TAG" \
+              "$URL" || echo "::warning::ntfy alert failed"
           fi
