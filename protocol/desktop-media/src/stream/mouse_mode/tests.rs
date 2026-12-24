@@ -1,5 +1,5 @@
 //! Tests for the mouse mode's pure parts: the cursor request, the window and PC mapping both ways
-//! (letterboxed, on a 2x display), the echo of a warp, a lock taken before the PC's first state,
+//! (letterboxed, on a 2x display), what a stick may move, a lock taken before the PC's first state,
 //! the carried lock, the motion queued at the switch to relative input and the Mouse line.
 
 use super::*;
@@ -309,22 +309,15 @@ fn a_clip_maps_to_a_window_rect_inside_the_picture() {
 }
 
 #[test]
-fn only_the_motion_right_after_a_warp_can_be_its_own() {
-    let mut auto = AutoMouse::new((1920, 1080), None);
-    assert!(!auto.take_warp_echo((10.0, 10.0)), "no warp");
-    auto.warp_echo = Some((100.0, 200.0));
-    assert!(auto.take_warp_echo((100.4, 199.0)));
-    assert!(!auto.take_warp_echo((100.0, 200.0)), "taken once");
-    auto.warp_echo = Some((100.0, 200.0));
-    assert!(
-        !auto.take_warp_echo((140.0, 200.0)),
-        "the player moved first"
-    );
-    assert_eq!(
-        auto.warp_echo, None,
-        "and the warp's motion is no longer looked for"
-    );
-    assert!(is_warp_echo((0.0, 0.0), (1.5, -1.5)) && !is_warp_echo((0.0, 0.0), (1.6, 0.0)));
+fn a_stick_puts_the_pointer_on_every_pixel_of_the_display() {
+    let map = letterboxed_hidpi();
+    let step = |norm| map.stick_point((norm, 32768)).0;
+    let points: std::collections::BTreeSet<_> =
+        (0..=65535).map(|norm| (step(norm) * 2.0) as i32).collect();
+    assert_eq!(points.len(), 3840, "every pixel at 200 %");
+    assert_eq!(map.stick_point((0, 0)), (0.0, 60.0));
+    assert_eq!(map.stick_point((65535, 65535)), (1919.5, 1139.5));
+    assert_eq!(map.nearest(5.0, 10.0).1, 0, "from the bar into the picture");
 }
 
 #[test]
@@ -387,6 +380,27 @@ fn states_wait_for_the_pass_in_order_and_bounded() {
             clip: Some([1, 2, 3, 4])
         }
     );
+}
+
+/// Statistics is short: that the mode follows the PC's cursor is the usual, a lock or a mode that
+/// cannot switch is worth a line.
+#[test]
+fn statistics_names_the_mouse_mode_only_when_it_is_news() {
+    let decision = |mode, source| Decision {
+        mode,
+        source,
+        next_update_ms: None,
+    };
+    assert!(!MouseLine::Automatic(Decision::FALLBACK).notable());
+    for mode in [Mode::Absolute, Mode::Relative] {
+        assert!(!MouseLine::Automatic(decision(mode, Source::Automatic)).notable());
+        assert!(MouseLine::Automatic(decision(mode, Source::Locked)).notable());
+    }
+    for why in [Blocked::Pc, Blocked::LocalCursorOff, Blocked::DirectScanout] {
+        for absolute in [true, false] {
+            assert!(MouseLine::Plain { absolute, why }.notable());
+        }
+    }
 }
 
 #[test]

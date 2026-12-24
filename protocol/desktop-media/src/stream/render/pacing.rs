@@ -168,6 +168,36 @@ impl Streaming {
         );
     }
 
+    /// Takes the window out of tearing once the compositor threw a clear share of the tearing pictures
+    /// away (`present::TearingWatch`), for as long as a stream lives in it (`sdl::leave_tearing`):
+    /// going back to find out would lose pictures again. The log says what came of it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn leave_tearing(&mut self, renderer: *mut SDL_Renderer) {
+        let Some(loss) = self.glass.take_tearing_loss() else {
+            return;
+        };
+        // Only a tearing present is refused like that, and gamescope has its own rules.
+        if !crate::sdl::tears(renderer) || crate::handheld::gamescope() {
+            return;
+        }
+        let left = crate::sdl::leave_tearing(renderer, || self.sync_vrr(renderer, true));
+        // The watch goes on, so the next finding tries again; one line says that it had to.
+        if !left && std::mem::replace(&mut self.glass.still_tears_said, true) {
+            return;
+        }
+        eprintln!(
+            "nightjar: presentation: the compositor never showed {} of {} pictures presented with tearing, {} (present mode {})",
+            loss.lost,
+            loss.pictures,
+            if left {
+                "so the stream goes on without tearing"
+            } else {
+                "and the renderer could not leave tearing"
+            },
+            crate::sdl::present_mode_name(crate::sdl::present_mode(renderer))
+        );
+    }
+
     /// Reads a shown picture's present, issued at `issued_us` and back at `returned_us` with
     /// `replaced` pacer drops and monotonic `total_replaced` (`Shared::counters.replaced`), for
     /// gamescope's FIFO queue holding the stream back (`present::FifoWatch`, Nightjar #181). Once

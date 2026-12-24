@@ -63,7 +63,7 @@ graphics driver repeats the last frame by itself.
 
 With Variable refresh rate **On**, a frame that arrives while the screen is drawing waits for it
 to finish, at most one refresh, and is then shown whole. With **Fastest** it is shown at once,
-with tearing. How the wait is done depends on the system:
+with tearing. The steady delay is the same with both. How the wait is done depends on the system:
 
 - **Windows:** before each frame Nightjar reads where the screen is in its drawing, and holds a
   frame until the drawing has finished. A frame that follows another closely is also held until
@@ -91,7 +91,15 @@ with tearing. How the wait is done depends on the system:
   you see.
 - **Linux on a Wayland desktop:** the compositor shows whole frames. Fastest presents with tearing
   where the compositor allows it. Up to Nightjar 5.3.0, V-Sync off decided that; its switch is
-  hidden while Variable refresh rate is on.
+  hidden while Variable refresh rate is on. Where the desktop draws the window into its own picture,
+  KDE's compositor can throw frames away that ask for tearing: on one 120 Hz HDR screen a third of
+  them never reached it. Nightjar reads what the compositor reports for each frame. Once it has thrown
+  frames away ten times within 200, with nothing newer to take their place, the stream goes on without
+  tearing, in whole frames, until it ends. In split screen that holds for both streams, as they share
+  the window. At 60 fps it takes about half a second when a third is lost, about three seconds when one in
+  twenty is, and minutes when it is two or three in a hundred. The log then says `the compositor never
+  showed … pictures presented with tearing`. Where the window goes straight to the screen, tearing
+  stays.
 - **Linux under gamescope or X11:** frames are presented at once with both choices. gamescope
   shows them whole unless Steam's **Allow tearing** is on.
 - **Android and macOS:** the system shows whole frames with both choices.
@@ -137,6 +145,42 @@ Windows was built and measured, and is not on: see [Limits](#limits).
 On the desktop, the overlay's **Pacing** line reads **VRR, PC frame times**, with the average hold,
 and how many frames came later than the delay. On Android the decoder line of a PyroWave stream ends in **PC frame times**.
 
+## Was it the game or the way to the screen?
+
+On Windows and on a Wayland desktop, Nightjar compares when the screen showed each frame with the PC's
+timestamps and writes one line to its log when a stream ends, `evenness:`. A problem report made
+during a stream has the same line, with the figures so far. It holds two things:
+
+- **How far the screen was off the PC's timing** from frame to frame: the median, the 95th and 99th
+  percentile, and the share that was off by more than half a refresh. The timestamp is the moment the
+  game presented the frame, so this is all that came after the game: the PC's capture, encoding and
+  sending, the network, the decoder, the delay and the desktop with its screen.
+- **How long the game took from frame to frame,** by the same timestamps and with the same
+  percentiles. On a VRR screen that states its range, it also gives the share of these intervals that
+  was longer than the screen can wait. The graphics driver repeats a frame there, however evenly the
+  frames arrive.
+
+Large figures in the first and small ones in the second mean that the game ran evenly and something
+after it did not: the PC's own work on the frames, the network or this device. The line does not say
+which. The other way round, the game itself was uneven. A frame the screen never showed is in neither:
+the `presentation:` line counts those as discarded. An interval of the game's over 100 ms, such as a
+loading screen, is counted as a pause. When the window moves to another screen the figures start over,
+and the line begins with `since the window came to this screen`.
+
+A Wayland desktop reports the time of each frame itself. Windows does not, so the line names what it
+goes by:
+
+- **The scan line,** on a VRR screen that Nightjar has seen follow its frames: the first time the screen
+  started drawing after a frame was handed over. The line also counts the frames for which it never
+  started before the next one came. A torn frame was seen earlier than that, in the part of the screen
+  still being drawn when it came. So **Fastest**, which lets frames tear, looks less even in these
+  figures than it was.
+- **DXGI's statistics,** with V-Sync at about the screen's own frame rate, where Nightjar reads them
+  anyway: the refresh Windows counted for the frame.
+- **The present calls** in every other case, for example while another window has the focus. The line then
+  begins with "Windows did not tell when the screen showed the pictures": the figures say how evenly
+  Nightjar handed the frames over, not how evenly they appeared.
+
 ## Measured
 
 A test animation at an uneven, game-like frame rate, streamed at 1080p and 120 fps, keeps far more
@@ -147,8 +191,7 @@ method, the tables and the replays are in [Measurements: Real VRR](measurements.
 ## Limits
 
 - **It adds delay:** a millisecond or two on a clean link and a few milliseconds over Wi-Fi
-  ([measured](measurements.md#real-vrr)). That is the price of the steady rhythm; choose **Fastest** if you would rather have each
-  frame the moment it is decoded.
+  ([measured](measurements.md#real-vrr)). That is the price of the steady rhythm.
 - **Over Wi-Fi some frames stay off the rhythm.** A frame later than the delay is shown when it is
   ready, and one more than 6 ms later than the typical frame raises the delay no further: some
   frame gaps stay more than 1 ms off their timestamps.

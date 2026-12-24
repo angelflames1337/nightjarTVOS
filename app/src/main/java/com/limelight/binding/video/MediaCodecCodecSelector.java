@@ -67,6 +67,9 @@ final class MediaCodecCodecSelector {
     private Boolean cachedPyroWaveSupported;
     private PreferenceConfiguration.FormatOption cachedPyroWaveFormat;
 
+    /** The line of {@link MediaCodecCapabilities#describePartialFrames} for this stream's decoders. */
+    String partialFrames = "";
+
     MediaCodecCodecSelector(MediaCodecDecoderRenderer renderer) {
         this.r = renderer;
     }
@@ -174,6 +177,8 @@ final class MediaCodecCodecSelector {
         // Use the larger of the two slices per frame preferences
         optimalSlicesPerFrame = (byte) Math.max(avcOptimalSlicesPerFrame, hevcOptimalSlicesPerFrame);
         LimeLog.info("Requesting " + optimalSlicesPerFrame + " slices per frame");
+        partialFrames = MediaCodecCapabilities.describePartialFrames(r.avcDecoder, r.hevcDecoder, r.av1Decoder);
+        LimeLog.info(partialFrames);
 
         // A 10-bit SDR stream may run on other decoders, so the same values are worked out for
         // them and getCapabilities(format) reports those of the decoder that will run the format.
@@ -269,9 +274,7 @@ final class MediaCodecCodecSelector {
 
     // Automatic: leave out codecs this phone measurably decodes slower than another (DecoderBenchmark).
     private void skipMeasuredSlowerCodecs(PreferenceConfiguration prefs, boolean requestedHdr) {
-        long[] us = {DecoderBenchmark.result(r.context, r.avcDecoder, "video/avc"),
-                DecoderBenchmark.result(r.context, r.hevcDecoder, "video/hevc"),
-                DecoderBenchmark.result(r.context, r.av1Decoder, "video/av01")};
+        long[] us = DecoderBenchmark.times(r.context, r.avcDecoder, r.hevcDecoder, r.av1Decoder);
         boolean[] skip = DecoderBenchmark.slower(us, requestedHdr);
         // 4:4:4 and over-4K streams need HEVC whatever its speed.
         boolean needsHevc = prefs.enableYuv444 || prefs.width > 4096 || prefs.height > 4096;

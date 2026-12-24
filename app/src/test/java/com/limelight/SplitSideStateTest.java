@@ -168,6 +168,7 @@ public class SplitSideStateTest {
     }
 
     @Test public void aSideThatReconnectsAsTheOtherEndsTakesTheWholeScreen() throws Exception {
+        side.getIntent().putExtra(Game.EXTRA_SYSTEM_KEYS, false);
         Intent retry = retry();
         drop();
         tell(SplitScreenService.MSG_ALONE, new Bundle());
@@ -176,12 +177,122 @@ public class SplitSideStateTest {
         assertTrue(side.getIntent().getBooleanExtra(SplitScreen.EXTRA_ALONE, false));
         assertFalse("its share", side.getIntent().hasExtra(GameRecovery.EXTRA_RECOVERY_MANUAL_BITRATE));
         assertFalse("its half", side.getIntent().hasExtra(GameRecovery.EXTRA_RECOVERY_QUALITY_STEP));
+        assertEquals("a reconnect keeps the system keys' choice", Boolean.FALSE, side.systemKeysToggled());
         PreferenceConfiguration config = new PreferenceConfiguration();
         config.fps = 60;
         SplitScreen.configureSide(config, side.getIntent());
         assertEquals(1920, config.width);
         assertEquals(40_000, config.bitrate);
         assertTrue("every controller is its own then", new SplitSide(side).ownsPad(OTHER_PAD));
+    }
+
+    /** The side left when the other ended offers "Split screen" again: it starts as a stream of its own, which opens the setup. */
+    @Test public void theSideLeftAloneOffersSplitScreenAgain() throws Exception {
+        GameMenuActions menu = new GameMenuActions(side);
+        assertTrue("in a split screen", menu.splitScreenOffered(false));
+        side.getIntent().putExtra(SplitScreen.EXTRA_ALONE, true).putExtra(Game.EXTRA_PC_UUID, "this-pc");
+        side.split = new SplitSide(side);
+        // Left from a reconnect of the side: a stream of its own begins without it.
+        side.getIntent().putExtra(GameRecovery.EXTRA_RECOVERY_QUALITY_STEP, new int[] {640, 720, 60});
+        // The side came back from a trip to Home long ago: its minute to reconnect is over.
+        side.getIntent().putExtra(Game.EXTRA_TRIP_RESUME_STARTED, 1L).putExtra("RecoveryAttempts", 1);
+        side.getIntent().putExtra(Game.EXTRA_SYSTEM_KEYS, false);
+        com.limelight.computers.ComputerDatabaseManager database =
+                new com.limelight.computers.ComputerDatabaseManager(RuntimeEnvironment.getApplication());
+        com.limelight.nvstream.http.ComputerDetails pc = new com.limelight.nvstream.http.ComputerDetails();
+        pc.uuid = "other-pc";
+        pc.name = "Other PC";
+        pc.serverCert = com.limelight.nativeapi.NativeApiFixtures.certificate();
+        database.updateComputer(pc);
+        database.close();
+        Thread reader = menu.readOtherPcs();
+        assertNotNull("the side left alone learns of the other PCs", reader);
+        reader.join(10_000);
+        ShadowLooper.idleMainLooper();
+        assertTrue(menu.splitScreenOffered(true));
+        assertFalse("a device that can't split", menu.splitScreenOffered(false));
+
+        side.conn.setMicrophoneMuted(true);
+        menu.showSplitScreen();
+        Intent own = shadowOf(side).getNextStartedActivity();
+        assertNotNull(own);
+        assertEquals(Game.class.getName(), own.getComponent().getClassName());
+        assertEquals("this-pc", own.getStringExtra(Game.EXTRA_PC_UUID));
+        assertTrue("the game keeps running", own.getBooleanExtra(Game.EXTRA_JOIN_RUNNING, false));
+        assertTrue(own.getBooleanExtra(SplitScreen.EXTRA_OPEN_SETUP, false));
+        assertFalse(own.hasExtra(SplitScreen.EXTRA_SIDE));
+        assertFalse(own.hasExtra(SplitScreen.EXTRA_ALONE));
+        assertFalse(own.hasExtra(SplitScreen.EXTRA_BITRATE));
+        assertFalse(own.hasExtra(GameRecovery.EXTRA_RECOVERY_QUALITY_STEP));
+        assertFalse("no trip resume", own.hasExtra(Game.EXTRA_TRIP_RESUME_STARTED));
+        assertFalse(own.hasExtra("RecoveryAttempts"));
+        assertFalse("a stream of its own follows the setting", own.hasExtra(Game.EXTRA_SYSTEM_KEYS));
+        assertTrue("muted stays muted", own.getBooleanExtra(Game.EXTRA_MICROPHONE_MUTED, false));
+        assertTrue(side.isFinishing());
+    }
+
+    /**
+     * Every extra the stream screen and its recovery put on a start is one that a stream of its own keeps, or one that
+     * belongs to the start before. A new one fails here until it is named in one of the two.
+     */
+    @Test public void everyExtraOfAStartIsKeptOrLeftBehind() throws Exception {
+        List<String> kept = Arrays.asList(Game.EXTRA_HOST, Game.EXTRA_PORT, Game.EXTRA_HTTPS_PORT, Game.EXTRA_APP_NAME,
+                Game.EXTRA_APP_ID, Game.EXTRA_APP_UUID, Game.EXTRA_APP_STABLE_ID, Game.EXTRA_APP_ART_KEY, Game.EXTRA_APP_HDR,
+                Game.EXTRA_MONITOR_RESUME, Game.EXTRA_SMALL_STREAM_INPUT_ONLY, Game.EXTRA_UNIQUEID, Game.EXTRA_PC_UUID,
+                Game.EXTRA_PC_NAME, Game.EXTRA_SERVER_ID, Game.EXTRA_SERVER_CERT, Game.EXTRA_JOIN_RUNNING,
+                // What the player set, and what this device was found unable to do.
+                Game.EXTRA_MICROPHONE_MUTED, Game.EXTRA_MOUSE_MODE_LOCK, Game.EXTRA_MAGNIFIER_OPEN, Game.EXTRA_PACKED_OFF,
+                "rubylight.passthroughNotice");
+        List<String> left = Arrays.asList(Game.EXTRA_REPLACED_APP_NAME, Game.EXTRA_STREAM_NETWORK,
+                Game.EXTRA_RECOVERY_MEDIA_FAILURE, Game.EXTRA_TRIP_RESUME_STARTED, "rubylight.tripBudget",
+                "rubylight.outputResumeOnly", "RecoveryAttempts", "RecoveryStarted", "RecoveryVideoShown", "Reconnect",
+                GameRecovery.EXTRA_RECOVERY_RELAUNCH, GameRecovery.EXTRA_RECOVERY_MANUAL_BITRATE,
+                GameRecovery.EXTRA_RECOVERY_AUTO_BITRATE, GameRecovery.EXTRA_RECOVERY_QUALITY_STEP,
+                GameRecovery.EXTRA_RECOVERY_PACKET_SIZE, GameRecovery.EXTRA_RECOVERY_PACKET_NETWORK,
+                Game.EXTRA_SYSTEM_KEYS);
+        java.util.Map<String, String> extras = new java.util.TreeMap<>();
+        for (Class<?> owner : new Class<?>[] {Game.class, GameRecovery.class}) {
+            for (java.lang.reflect.Field field : owner.getDeclaredFields()) {
+                if (!field.getName().startsWith("EXTRA_") || field.getType() != String.class) continue;
+                field.setAccessible(true);
+                extras.put((String) field.get(null), field.getName());
+            }
+        }
+        Intent before = new Intent();
+        for (String key : extras.keySet()) before.putExtra(key, "of the start before");
+        Intent own = SplitScreen.ownStream(before);
+        for (java.util.Map.Entry<String, String> extra : extras.entrySet()) {
+            assertTrue(extra.getValue() + ": name it as kept or as left behind",
+                    kept.contains(extra.getKey()) != left.contains(extra.getKey()));
+            assertEquals(extra.getValue(), kept.contains(extra.getKey()), own.hasExtra(extra.getKey()));
+        }
+    }
+
+    /** The side's own stream is the same stream coming back: it asks for no PIN, as a reconnect by itself does not. */
+    @Test public void theStreamOfItsOwnAsksNoPinAsAReconnectDoesNot() throws Exception {
+        com.limelight.pin.PinGate.resetForTests();
+        com.limelight.pin.PinStore store = new com.limelight.pin.PinStore(RuntimeEnvironment.getApplication());
+        store.setPin("2468".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        store.setMode(com.limelight.pin.PinStore.Mode.STREAMS);
+        try {
+            side.getIntent().putExtra(SplitScreen.EXTRA_ALONE, true).putExtra(Game.EXTRA_PC_UUID, "this-pc");
+            side.split = new SplitSide(side);
+            assertTrue("a new start on this PC would ask", com.limelight.pin.PinGate.streamLocked(side, "this-pc"));
+            new GameMenuActions(side).showSplitScreen();
+            assertEquals(Game.class.getName(), shadowOf(side).getNextStartedActivity().getComponent().getClassName());
+        } finally {
+            store.setMode(com.limelight.pin.PinStore.Mode.OFF);
+            com.limelight.pin.PinGate.resetForTests();
+            com.limelight.pin.PinStore.clearForTests(RuntimeEnvironment.getApplication());
+        }
+    }
+
+    /** A stream that ends for split screen says so to the sides that start in its place. */
+    @Test public void leavingForSplitScreenKeepsTheMicrophoneMuted() {
+        side.conn.setMicrophoneMuted(true);
+        new GameMenuActions(side).leaveForSplitScreen();
+        assertTrue(side.getIntent().getBooleanExtra(Game.EXTRA_MICROPHONE_MUTED, false));
+        assertTrue(side.isFinishing());
     }
 
     @Test public void aReconnectGoesOnWithTheShareTheLayoutAndThePlayersOfNow() throws Exception {

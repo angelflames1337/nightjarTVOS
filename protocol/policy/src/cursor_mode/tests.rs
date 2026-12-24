@@ -397,7 +397,7 @@ fn long_clocks() {
 
 // ---- Nightjar: echoes ----
 
-const TOL: (u16, u16) = (100, 100);
+pub(super) const TOL: (u16, u16) = (100, 100);
 
 #[test]
 fn echoes_in_flight_are_not_moves() {
@@ -504,7 +504,7 @@ fn normalized_positions_map_to_stream_pixels() {
 
 const PICTURE: (u32, u32) = (1920, 1080);
 
-fn visible(x: u16, y: u16) -> HostState {
+pub(super) fn visible(x: u16, y: u16) -> HostState {
     HostState {
         visible: true,
         composited: false,
@@ -522,7 +522,7 @@ fn hidden() -> HostState {
 }
 
 /// Automatic mode that has seen a visible cursor at the centre, with the local cursor there.
-fn automatic() -> AutomaticMouse {
+pub(super) fn automatic() -> AutomaticMouse {
     let mut m = AutomaticMouse::new(PICTURE);
     assert_eq!(
         m.decision(),

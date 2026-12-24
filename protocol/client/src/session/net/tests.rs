@@ -75,6 +75,7 @@ fn media_sockets_are_bound_with_their_priority() {
             (Ipv4Addr::LOCALHOST, 0).into(),
             0,
             qos,
+            StreamLocation::Local,
             network_priority,
             |_| {},
         )
@@ -94,7 +95,24 @@ fn media_sockets_are_bound_with_their_priority() {
 #[test]
 fn media_sockets_are_marked_and_keep_their_priority() {
     use crate::priority::tests::{read_option, read_priority};
-    let bind = |qos| bind_udp((Ipv4Addr::LOCALHOST, 0).into(), 0, qos, false, |_| {}).unwrap();
+    let bind = |qos, location| {
+        bind_udp(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            0,
+            qos,
+            location,
+            false,
+            |_| {},
+        )
+        .unwrap()
+    };
+    // Outside the own network no media packet is marked; the local queue hint stays.
+    for (qos, priority) in [(Qos::Audio, 6), (Qos::Video, 5)] {
+        let socket = bind(qos, StreamLocation::Remote);
+        assert_eq!(read_option(&socket, libc::IPPROTO_IP, libc::IP_TOS), 0);
+        assert_eq!(read_priority(&socket), priority);
+    }
+    let bind = |qos| bind(qos, StreamLocation::Local);
     let audio = bind(Qos::Audio);
     assert_eq!(read_option(&audio, libc::IPPROTO_IP, libc::IP_TOS), 0xB8);
     assert_eq!(read_priority(&audio), 6);
@@ -361,7 +379,15 @@ fn the_local_address_toward_ipv6_loopback_is_ipv6() {
     };
     let local = local_address_toward(probe.local_addr().unwrap()).unwrap();
     assert_eq!(local, "[::1]:0".parse().unwrap());
-    bind_udp(local, 0, Qos::BestEffort, false, |_| {}).unwrap();
+    bind_udp(
+        local,
+        0,
+        Qos::BestEffort,
+        StreamLocation::Local,
+        false,
+        |_| {},
+    )
+    .unwrap();
 }
 
 /// nightjar#38: a link-local host only works with its scope, through the connect to it
@@ -380,7 +406,15 @@ fn a_link_local_host_keeps_its_scope() {
         panic!("{toward} is not IPv6");
     };
     assert_eq!(v6.scope_id(), local.scope_id());
-    let socket = bind_udp(toward, 0, Qos::BestEffort, false, |_| {}).unwrap();
+    let socket = bind_udp(
+        toward,
+        0,
+        Qos::BestEffort,
+        StreamLocation::Local,
+        false,
+        |_| {},
+    )
+    .unwrap();
     socket
         .send_to(b"hello", host.local_addr().unwrap())
         .unwrap();
@@ -411,6 +445,7 @@ fn the_granted_receive_buffer_is_read_back() {
             (Ipv4Addr::LOCALHOST, 0).into(),
             size,
             Qos::BestEffort,
+            StreamLocation::Local,
             false,
             |m: &str| panic!("{m}"),
         )
@@ -475,6 +510,7 @@ fn receive_times_out_without_data() {
         (Ipv4Addr::LOCALHOST, 0).into(),
         1 << 20,
         Qos::BestEffort,
+        StreamLocation::Local,
         false,
         |_| {},
     )
@@ -490,7 +526,15 @@ fn receive_times_out_without_data() {
 
 /// A loopback media socket with a receive buffer that holds every test datagram.
 fn media_socket() -> UdpSocket {
-    bind_udp((Ipv4Addr::LOCALHOST, 0).into(), 1 << 20, Qos::Video, false, |_| {}).unwrap()
+    bind_udp(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        1 << 20,
+        Qos::Video,
+        StreamLocation::Local,
+        false,
+        |_| {},
+    )
+    .unwrap()
 }
 
 /// `count` datagrams of `size` bytes, the last one `last` bytes, each starting with its
@@ -607,6 +651,49 @@ fn no_answer_is_none_and_only_the_first_addresses_are_tried() {
     let mut first: Vec<IpAddr> = addresses[..PROBED_ADDRESSES].iter().map(SocketAddr::ip).collect();
     first.sort();
     assert_eq!(tried, first);
+}
+
+/// Mobile data can lose every attempt of one round. A name that was not found stays so, and an
+/// alternate port may open late whatever the first error was.
+#[test]
+fn a_round_without_an_answer_is_followed_by_one_more() {
+    let address: SocketAddr = "192.0.2.7:0".parse().unwrap();
+    let no_answer = || io::Error::new(io::ErrorKind::ConnectionRefused, NoAnswer);
+    let unknown = || io::Error::new(io::ErrorKind::NotFound, "no address for host");
+    // As the system could say it of a name server.
+    let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
+    let run = |may_open_later, first: io::Error, second: io::Result<SocketAddr>| {
+        let mut rounds = vec![second, Err(first)];
+        let mut paused = 0;
+        let found = resolve_in_two_rounds(
+            may_open_later,
+            || rounds.pop().expect("a third round"),
+            || {
+                paused += 1;
+                Ok(())
+            },
+        );
+        (found.map_err(|e| e.kind()), 2 - rounds.len(), paused)
+    };
+    assert_eq!(run(false, no_answer(), Ok(address)), (Ok(address), 2, 1));
+    let kind = io::ErrorKind::ConnectionRefused;
+    assert_eq!(run(false, no_answer(), Err(no_answer())), (Err(kind), 2, 1));
+    assert_eq!(run(false, refused(), Ok(address)), (Err(kind), 1, 0));
+    let kind = io::ErrorKind::NotFound;
+    assert_eq!(run(false, unknown(), Ok(address)), (Err(kind), 1, 0));
+    assert_eq!(run(true, unknown(), Ok(address)), (Ok(address), 2, 1));
+
+    let mut rounds = 0;
+    let stopped = resolve_in_two_rounds(
+        false,
+        || {
+            rounds += 1;
+            Err(no_answer())
+        },
+        || Err(io::ErrorKind::Interrupted.into()),
+    );
+    assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(rounds, 1);
 }
 
 /// Over real sockets: the address with a listener is found though another never answers.

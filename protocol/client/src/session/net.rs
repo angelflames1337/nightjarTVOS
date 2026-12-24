@@ -26,6 +26,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 pub use batch::{BatchReceiver, RECEIVE_BATCH};
 
 use crate::priority::{self, Qos};
+use crate::sdp::StreamLocation;
 
 /// How long a media receive waits before checking for shutdown and timeouts.
 pub const UDP_RECV_POLL_TIMEOUT: Duration = Duration::from_millis(100);
@@ -62,12 +63,38 @@ pub fn resolve(host: &str, test_ports: &[u16]) -> io::Result<SocketAddr> {
         PREFERENCE_WAIT,
         |candidate, timeout| TcpStream::connect_timeout(&candidate, timeout).is_ok(),
     )
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            "no working address for host",
-        )
-    })
+    .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, NoAnswer))
+}
+
+/// None of a name's addresses took a connection on a test port, as [`resolve`] says it: the name
+/// itself was found.
+#[derive(Debug)]
+struct NoAnswer;
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no working address for host")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// Runs `resolve` ([`resolve`]) and, when none of the addresses answered, once more after `pause`:
+/// a network that drops packets, such as mobile data, can lose every attempt of one round. A name
+/// that cannot be looked up fails at once, except where the host `may_open_later` the only port
+/// tested.
+pub(super) fn resolve_in_two_rounds(
+    may_open_later: bool,
+    mut resolve: impl FnMut() -> io::Result<SocketAddr>,
+    pause: impl FnOnce() -> io::Result<()>,
+) -> io::Result<SocketAddr> {
+    match resolve() {
+        Err(e) if may_open_later || e.get_ref().is_some_and(|e| e.is::<NoAnswer>()) => {
+            pause()?;
+            resolve()
+        }
+        first => first,
+    }
 }
 
 /// Tests every port of the first [`PROBED_ADDRESSES`] addresses at once, each pair with
@@ -373,17 +400,20 @@ fn granted_receive_buffer(socket: &Socket) -> io::Result<usize> {
 /// A UDP socket bound to `local` (with its IPv6 scope) on an ephemeral port, with the
 /// receive buffer stepped down from `buffer_size` until the OS accepts it (0 keeps the
 /// default). `qos` sets the queue priority as moonlight-common-c's `setSocketQos` does
-/// (`network_priority` is "prioritize stream traffic"). A kernel that refuses it is not an
+/// (`network_priority` is "prioritize stream traffic"), and `location` whether its packets are
+/// marked on the wire ([`priority::marks_media`]). A kernel that refuses it is not an
 /// error, the same as there, but `warn` hears about it, and about a receive buffer smaller than
 /// asked ([`ReceiveBuffer::short`]).
 pub fn bind_udp(
     local: SocketAddr,
     buffer_size: usize,
     qos: Qos,
+    location: StreamLocation,
     network_priority: bool,
     warn: impl Fn(&str),
 ) -> io::Result<UdpSocket> {
-    let (socket, buffer) = bind_udp_sized(local, buffer_size, qos, network_priority, &warn)?;
+    let (socket, buffer) =
+        bind_udp_sized(local, buffer_size, qos, location, network_priority, &warn)?;
     if let Some(buffer) = buffer.filter(ReceiveBuffer::short) {
         warn(&buffer.describe(&format!("{qos:?}")));
     }
@@ -461,6 +491,7 @@ pub fn bind_udp_sized(
     local: SocketAddr,
     buffer_size: usize,
     qos: Qos,
+    location: StreamLocation,
     network_priority: bool,
     warn: impl Fn(&str),
 ) -> io::Result<(UdpSocket, Option<ReceiveBuffer>)> {
@@ -472,7 +503,9 @@ pub fn bind_udp_sized(
     )?;
     socket.bind(&address.into())?;
     // Before the priority: on Linux, IP_TOS resets SO_PRIORITY.
-    if let Err(e) = priority::mark_media_socket(&socket, qos, address.is_ipv6()) {
+    if priority::marks_media(location)
+        && let Err(e) = priority::mark_media_socket(&socket, qos, address.is_ipv6())
+    {
         // Once per process: a network or OS that refuses it refuses it for every socket.
         if !TOS_REFUSED.swap(true, Ordering::Relaxed) {
             warn(&format!(

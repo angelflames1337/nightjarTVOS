@@ -449,6 +449,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     // The mouse mode the player locked with the mouse mode hotkeys (AutomaticMouse.locked), which lasts for the stream
     // and its automatic reconnects.
     static final String EXTRA_MOUSE_MODE_LOCK = "rubylight.mouseModeLock";
+    // Where the system keys go since the hotkey was used; an automatic reconnect starts from this intent.
+    static final String EXTRA_SYSTEM_KEYS = "rubylight.systemKeys";
     // The magnifier is open, which lasts for the stream and its automatic reconnects.
     static final String EXTRA_MAGNIFIER_OPEN = "rubylight.magnifierOpen";
     // When the user returned from that trip: marks the resume and starts its own deadline.
@@ -492,6 +494,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
                 & ~(Intent.FLAG_ACTIVITY_CLEAR_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
         // One connection to a PC at a time: a stream ends Microphone only, whose close it then waits for.
         com.limelight.mic.MicOnlyService.stop(this);
+        xboxRumbleQuestion.streamStarts();
         streamConnection.onCreate(savedInstanceState);
         if (!streamConnection.streamFailed) {
             lifecycle.registerScreenStateReceiver();
@@ -539,6 +542,16 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     void reapplySystemKeys() { lifecycle.reapplySystemKeys(); }
+
+    Boolean systemKeysToggled() {
+        android.content.Intent intent = getIntent();
+        return intent != null && intent.hasExtra(EXTRA_SYSTEM_KEYS)
+                ? intent.getBooleanExtra(EXTRA_SYSTEM_KEYS, false) : null;
+    }
+
+    boolean sendsSystemKeys() {
+        return prefConfig != null && prefConfig.sendsSystemKeys(inWindow(), systemKeysToggled());
+    }
 
     @Override
     public void onUserLeaveHint() {
@@ -777,7 +790,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
     @Override public boolean handleTextInput(CharSequence text) { return keyboardInput.handleTextInput(text); }
     @Override public void toggleKeyboard() { keyboardInput.toggleKeyboard(); }
-    @Override public void onControllerMouseMove() { touchInput.noteOtherPointer(); }
+    @Override public void onControllerMouseMove(int dx, int dy) { touchInput.onControllerMouseMove(dx, dy); }
+    @Override public int controllerMouseLines() { return touchInput.controllerMouseLines(); }
     @Override public boolean onGenericMotionEvent(MotionEvent event) { return touchInput.handleMotionEvent(null, event) || super.onGenericMotionEvent(event); }
     @Override public boolean onGenericMotion(View view, MotionEvent event) { return touchInput.handleMotionEvent(view, event); }
     @SuppressLint("ClickableViewAccessibility")
@@ -1041,6 +1055,11 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void onPerfSnapshot(final com.limelight.binding.video.PerformanceHudConfig.Snapshot snapshot) {
         overlays.onPerfSnapshot(snapshot);
+    }
+
+    @Override
+    public boolean isDebugOverlay() {
+        return overlays.isDebugOverlay();
     }
 
     @Override

@@ -187,6 +187,23 @@ public class SourceBeatWiringTest {
         }
     }
 
+    /** Pictures out of the decoder 3 ms before the last moment for a refresh, one of them written only 4 ms later. */
+    @Test public void aPictureStillBeingWrittenWaitsForTheRefreshItReaches() {
+        long[] refresh = new long[2];
+        for (int written = 0; written < 2; written++) {
+            MediaCodecDecoderRenderer renderer = renderer(FRAME_PACING_BALANCED, REFRESH);
+            renderer.writtenTimes.start(written * 4_000_000L, null, renderer.vsyncPacer);
+            for (int i = 0; i < PICTURES; i++) {
+                long readyNs = START - 3_000_000L + i * 2 * REFRESH;
+                showTimeline(renderer, readyNs);
+                renderer.hostFrameClock.onQueued(i, 5_000_000L + i * 2 * REFRESH / 1000);
+                refresh[written] = renderer.vsyncPacer.beatDisplayNs(i, readyNs);
+            }
+            assertNotEquals(0, refresh[written]);
+        }
+        assertEquals(REFRESH, refresh[1] - refresh[0], 2);
+    }
+
     @Test public void withoutItTheSamePicturesStayForOneAndThreeRefreshes() {
         long intervalNs = 1_000_000_000L / 60;
         RefreshSlots slots = new RefreshSlots();

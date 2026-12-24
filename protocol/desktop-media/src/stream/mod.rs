@@ -19,6 +19,7 @@ pub mod finger_taps;
 mod gateway;
 mod hlg;
 pub mod host_abr;
+pub mod late_input;
 mod mic_dsp;
 mod microphone;
 mod mouse_mode;
@@ -30,6 +31,7 @@ pub mod present;
 mod quality;
 mod rate_change;
 pub(crate) mod recovery;
+mod stick_mouse;
 mod system_keys;
 pub mod tips;
 mod tone_map;
@@ -151,6 +153,11 @@ pub mod kms_overlay;
 #[cfg(target_os = "linux")]
 pub mod kms_scanout;
 pub mod steamos_vrr;
+// Goes by Wayland's feedback, or by what Windows tells (`screen_times`); tested everywhere.
+#[cfg(any(target_os = "linux", windows, test))]
+mod evenness;
+#[cfg(any(windows, test))]
+mod screen_times;
 // The timing CSV names its flags everywhere; the feedback itself is Wayland's.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod wl_presentation;
@@ -455,6 +462,9 @@ pub struct Streaming {
     uploaded_epoch: u64,
     /// Finds pictures that missed their refresh, for `skipped`.
     miss_watch: present::MissWatch,
+    /// When the pictures came on the screen, for the `evenness:` line.
+    #[cfg(windows)]
+    screen_times: screen_times::ScreenTimes,
     /// Finds gamescope's FIFO queue holding a V-Sync stream's pictures back (Nightjar #181).
     #[cfg(target_os = "linux")]
     gamescope_fifo: present::FifoWatch,
@@ -518,6 +528,10 @@ pub struct Streaming {
     pub overlay_opacity: u32,
     /// The opacity as last kept in the settings; see `take_overlay_opacity_change`.
     overlay_opacity_kept: u32,
+    /// The overlay's size in percent, 0 for Automatic; the Control Center's list changes it.
+    pub overlay_size: u32,
+    /// The size as last kept in the settings; see `take_overlay_size_change`.
+    overlay_size_kept: u32,
     /// The overlay as last kept in the settings; see `take_overlay_change`.
     overlay_kept: (bool, OverlayMode, OverlayCorner),
     /// The stream menu's other settings as last kept; see `keep_menu_changes`.
@@ -606,6 +620,8 @@ pub struct Streaming {
     guide_menu: bool,
     /// A Guide press waits on the loop's tick, so the loop wakes often.
     guide_waiting: bool,
+    /// Tells input that waited from a clock that drifts, for the log.
+    lateness: late_input::Lateness,
     /// The PC's night mode and headphone surround switches in the stream controls.
     pub host_audio: menu_extras::HostAudio,
     /// The output this device plays on now, for Spatial sound.
@@ -700,6 +716,13 @@ pub struct Streaming {
     captured: bool,
     /// Whether the window was full screen at the last pass (`follow_fullscreen`).
     fullscreen: bool,
+    /// Where the system keys go since the hotkey or Control Center row was used; None follows
+    /// "Send system keys".
+    system_keys_toggled: Option<bool>,
+    /// An Alt or Win that was the last key sent down, and when (`system_keys::lone_after_press`).
+    lone_modifier: Option<(u16, u64)>,
+    /// When the window last got the keyboard, in SDL's nanoseconds.
+    focus_gained_at: u64,
     /// Absolute input (Desktop pointer); in automatic mouse mode, its decision as applied.
     absolute: bool,
     /// Automatic mouse mode, with its setting on and a PC that reports its cursor's state
@@ -723,6 +746,10 @@ pub struct Streaming {
     /// What reached the glass: wp_presentation feedback of each picture (Wayland).
     #[cfg(target_os = "linux")]
     glass: wl_presentation::Glass,
+    /// The window stays without tearing while a stream that lives in it found that it must
+    /// (`sdl::leave_tearing`).
+    #[cfg(target_os = "linux")]
+    _in_window: crate::sdl::InWindow,
     /// The last picture that did, for the timing CSV's next row.
     #[cfg(target_os = "linux")]
     glass_row: crate::timing_csv::Glass,
@@ -1084,6 +1111,11 @@ impl Streaming {
         self.sync_ime(window);
     }
 
+    /// What the player used last, see [`text_field::TextField::used`].
+    pub fn note_hand(&mut self, by_hand: bool, key: bool) {
+        self.text_field.used(by_hand, key);
+    }
+
     /// Whether the host currently reports a focused text field that the user has not dismissed.
     pub fn text_field_focused(&self) -> bool {
         self.text_field.is_focused()
@@ -1346,6 +1378,8 @@ impl Streaming {
         self.phase.reset();
         phase::reset_display_timing();
         self.skipped.restart();
+        #[cfg(windows)]
+        self.screen_times.new_display();
         #[cfg(target_os = "linux")]
         {
             self.kms_last_flip_us = None;

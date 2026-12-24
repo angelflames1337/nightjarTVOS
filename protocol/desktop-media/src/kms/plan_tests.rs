@@ -958,6 +958,44 @@ fn the_edid_says_hdr10_in_its_hdr_static_metadata_block() {
     assert!(!edid_supports_pq(&colorimetry), "another extended block");
     assert!(!edid_supports_pq(&[0u8; 128]), "no extension");
     assert!(!edid_supports_pq(&[]));
+    // A block that says it is longer than what is left of the extension ends with it.
+    let mut cut = edid(&[&[0x5f; 100]]);
+    cut[130] = 127;
+    cut[132 + 96] = 0xff;
+    assert!(!edid_supports_pq(&cut));
+}
+
+#[test]
+fn the_edid_says_how_low_vrr_goes() {
+    // A TV's HDMI Forum block: 48 to 288 Hz (the rest is its link and its game mode).
+    let forum: &[u8] = &[0x6a, 0xd8, 0x5d, 0xc4, 1, 0x78, 0x80, 0x6f, 2, 0x70, 0x20];
+    // The same as an extended block.
+    let extended: &[u8] = &[0xeb, 0x79, 0, 0, 1, 0x78, 0x80, 0x6f, 2, 0x68, 0x20, 0];
+    // AMD's block: 40 to 240 Hz.
+    let amd: &[u8] = &[0x68, 0x1a, 0, 0, 3, 3, 40, 240, 0];
+    let video: &[u8] = &[0x43, 0x10, 0x04, 0x03];
+    assert_eq!(edid_vrr_floor_hz(&edid(&[video, forum]), true), Some(48));
+    assert_eq!(edid_vrr_floor_hz(&edid(&[extended]), true), Some(40));
+    assert_eq!(edid_vrr_floor_hz(&edid(&[amd, forum]), true), Some(48));
+    assert_eq!(edid_vrr_floor_hz(&edid(&[video, amd]), true), Some(40));
+    // HDMI 2.1 without VRR, and a block too short to say.
+    let fixed: &[u8] = &[0x6a, 0xd8, 0x5d, 0xc4, 1, 0x78, 0x80, 0x6f, 2, 0, 0];
+    assert_eq!(edid_vrr_floor_hz(&edid(&[fixed]), true), None);
+    assert_eq!(edid_vrr_floor_hz(&edid(&[fixed, amd]), true), Some(40));
+    assert_eq!(
+        edid_vrr_floor_hz(&edid(&[&[0x66, 0xd8, 0x5d, 0xc4, 1, 0x78, 0x80]]), true),
+        None
+    );
+    // The range limits, which over HDMI are no VRR range.
+    let mut monitor = edid(&[video]);
+    monitor[72..72 + 18].copy_from_slice(&[
+        0, 0, 0, 0xfd, 0, 48, 165, 30, 250, 70, 1, 10, 32, 32, 32, 32, 32, 32,
+    ]);
+    assert_eq!(edid_vrr_floor_hz(&monitor, false), Some(48));
+    assert_eq!(edid_vrr_floor_hz(&monitor, true), None);
+    assert_eq!(edid_vrr_floor_hz(&edid(&[forum]), false), None);
+    assert_eq!(edid_vrr_floor_hz(&[], false), None);
+    assert_eq!(edid_vrr_floor_hz(&[], true), None);
 }
 
 #[test]

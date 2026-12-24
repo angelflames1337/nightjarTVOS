@@ -118,6 +118,10 @@ pub fn prefers_immediate(vrr: bool, wayland: bool, gamescope: bool) -> bool {
 mod gamescope_fifo;
 pub use gamescope_fifo::*;
 
+#[path = "tearing_watch.rs"]
+mod tearing_watch;
+pub use tearing_watch::*;
+
 /// The longest a picture waits in the in-order frame pacings before a newer due one replaces it:
 /// one frame of the stream, at most 250 ms (Android's `FramePacingPolicy.shouldDrainOutput`).
 pub fn frame_us(fps: u32) -> u64 {

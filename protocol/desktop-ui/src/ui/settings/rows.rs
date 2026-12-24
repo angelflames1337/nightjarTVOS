@@ -238,7 +238,8 @@ pub(in crate::ui) fn value_text_for(
         }
         "overlay" | "overlay_mode" => tr("Off").to_owned(),
         "overlay_position" => tr(s.overlay_position.label()).to_owned(),
-        "overlay_opacity" => format!("{}%", s.overlay_opacity),
+        "overlay_size" => overlay_size_name(s.overlay_size),
+        "overlay_panel_opacity" => format!("{}%", s.overlay_panel_opacity),
         "second_screen_width" | "second_screen_height" if s.second_screen_width == 0 => {
             tr("Second screen’s own size").to_owned()
         }
@@ -376,7 +377,8 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
         &[
             "checkbox_enable_perf_overlay",
             "performance_overlay_position",
-            "performance_overlay_opacity",
+            "performance_overlay_size",
+            "performance_overlay_panel_opacity",
             "network_tests",
         ],
     ),
@@ -480,6 +482,8 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
         "checkbox_gamepad_touchpad_as_mouse",
     ),
     ("control_center_scale", "list_control_center_scale"),
+    ("controller_shortcuts_help", "controller_shortcuts_help"),
+    ("controller_combos", "controller_shortcut_combos"),
     ("guide_hold_ms", "list_guide_menu_hold"),
     ("back_opens_menu", "back_button"),
     ("stream_menu_buttons", "list_stream_menu_button_y"),
@@ -516,7 +520,8 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     // Streaming
     ("overlay", "checkbox_enable_perf_overlay"),
     ("overlay_position", "performance_overlay_position"),
-    ("overlay_opacity", "performance_overlay_opacity"),
+    ("overlay_size", "performance_overlay_size"),
+    ("overlay_panel_opacity", "performance_overlay_panel_opacity"),
     ("auto_reconnect", "checkbox_auto_reconnect"),
     ("connection_test", "network_tests"),
     ("client_roaming", "checkbox_client_roaming"),
@@ -576,13 +581,15 @@ pub(in crate::ui) const DESKTOP_MAIN: [&str; 4] = [
 
 /// The action rows: they open a page or run a test and store nothing, so no setting key names them.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::ui) const ACTION_ROWS: [&str; 28] = [
+pub(in crate::ui) const ACTION_ROWS: [&str; 30] = [
     "mobile_bitrate",
     "hdr_calibration",
     "color_lut",
     "restart_nightjar",
     "controller_buttons",
     "controller_test",
+    "controller_shortcuts_help",
+    "controller_combos",
     "keyboard_shortcuts",
     "stream_hotkeys",
     "connection_test",

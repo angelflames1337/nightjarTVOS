@@ -270,6 +270,143 @@ public class MediaCodecBalancedQueueTest {
         }
     }
 
+    /**
+     * A hotspot delivers two pictures at once every 33 ms (60 fps on 120 Hz, no phase lock): after twelve such bunches
+     * within two seconds both are shown, a frame apart.
+     */
+    @Test public void aLineThatDeliversInBunchesGetsASecondPlace() throws Exception {
+        try (Fixture fixture = new Fixture(2, new IntRing())) {
+            fixture.renderer.bunchesEnabled = true;
+            fixture.bunches(20);
+            // Of each pair the first is even. The twelfth bunch is seen when its second picture comes.
+            List<Integer> dropped = new ArrayList<>(), rendered = new ArrayList<>();
+            for (int bunch = 0; bunch < 20; bunch++) {
+                if (bunch < 12) dropped.add(100 + 2 * bunch);
+                else rendered.add(100 + 2 * bunch);
+                rendered.add(101 + 2 * bunch);
+            }
+            assertEquals(dropped, fixture.state.dropped);
+            assertEquals(rendered, fixture.state.rendered);
+            assertEquals("replaced 12", fixture.state.stats.describeDrops(12));
+            assertEquals(8L, fixture.renderer.bunches.waited());
+            assertEquals(1L, fixture.renderer.bunches.opened());
+            assertFalse("Codec release held the handoff monitor", fixture.state.codecCallHeldQueueLock);
+        }
+    }
+
+    @Test public void aDecoderWithFewOutputsAndTheDebugSwitchKeepTheSinglePlace() throws Exception {
+        for (boolean enabled : new boolean[] {true, false}) {
+            try (Fixture fixture = new Fixture(enabled ? 1 : 2, new IntRing())) {
+                fixture.renderer.bunchesEnabled = enabled;
+                fixture.bunches(20);
+                assertEquals("replaced 20", fixture.state.stats.describeDrops(20));
+                assertEquals(20, fixture.state.rendered.size());
+                assertEquals("the report still says what the line did", 1L, fixture.renderer.bunches.opened());
+            }
+        }
+    }
+
+    /** Another way of pacing takes over and throws away what waited: the next picture has waited behind nothing. */
+    @Test public void aPictureThrownAwayAtAPaceSwitchLeavesNoTrace() throws Exception {
+        try (Fixture fixture = new Fixture(2, new IntRing())) {
+            fixture.renderer.bunchesEnabled = true;
+            long now = fixture.bunches(13);
+            fixture.output(10, now + 1_000_000L);
+            fixture.output(11, now + 2_000_000L);
+            fixture.renderer.testClockNs = now + 3_000_000L;
+            fixture.renderer.doFrame(now + 3_000_000L);
+            assertEquals(Collections.singletonList(11), fixture.queue.toList());
+            long waited = fixture.renderer.bunches.waited();
+            fixture.renderer.framePresenter.dropOutputsQueuedForDisplay();
+            fixture.output(12, now + 30_000_000L);
+            fixture.renderer.testClockNs = now + 33_000_000L;
+            fixture.renderer.doFrame(now + 33_000_000L);
+            assertEquals(12, (int) fixture.state.rendered.get(fixture.state.rendered.size() - 1));
+            assertEquals(waited, fixture.renderer.bunches.waited());
+        }
+    }
+
+    @Test public void bothOutputsGoBackToTheDecoderWhenItRefusesTheFirst() throws Exception {
+        try (Fixture fixture = new Fixture(2, new IntRing())) {
+            fixture.renderer.bunchesEnabled = true;
+            long now = fixture.bunches(13);
+            fixture.output(50, now + 1_000_000L);
+            fixture.output(51, now + 2_000_000L);
+            fixture.state.dropped.clear();
+            fixture.state.refused = 50;
+            assertThrows(IllegalStateException.class, () -> fixture.output(52, now + 250_000_000L));
+            assertEquals(Arrays.asList(50, 51), fixture.state.dropped);
+            assertEquals(Collections.singletonList(52), fixture.queue.toList());
+        }
+    }
+
+    @Test public void onlyTheNewestGoesOnWhereTwoWaitAllTheTime() throws Exception {
+        try (Fixture fixture = new Fixture(2, new IntRing())) {
+            fixture.renderer.bunchesEnabled = true;
+            long now = fixture.bunches(13);
+            fixture.state.dropped.clear();
+            fixture.state.rendered.clear();
+            // Two at once, and from then on one for each the display takes: the queue never runs empty.
+            fixture.output(10, now += 33_000_000L);
+            for (int i = 11; i < 40; i++) {
+                fixture.output(i, now + 1_000_000L);
+                fixture.renderer.testClockNs = now + 2_000_000L;
+                fixture.renderer.doFrame(now + 2_000_000L);
+                now += 2 * FRAME_NS;
+            }
+            assertEquals("the one that waited goes, once", 1, fixture.state.dropped.size());
+            assertEquals("and the newest one is shown at once", 39,
+                    (int) fixture.state.rendered.get(fixture.state.rendered.size() - 1));
+            assertTrue(fixture.queue.isEmpty());
+
+            // Without a vsync both can still be there when the next picture comes.
+            fixture.state.dropped.clear();
+            fixture.output(50, now);
+            fixture.output(51, now + 1_000_000L);
+            assertTrue(fixture.state.dropped.isEmpty());
+            fixture.output(52, now + 250_000_000L);
+            assertEquals(Arrays.asList(50, 51), fixture.state.dropped);
+            assertEquals(Collections.singletonList(52), fixture.queue.toList());
+        }
+    }
+
+    /**
+     * At 60 fps on 120 Hz a picture's turn is every other vsync, and a late one moves them. Two seconds of bunches leave the
+     * turns where every picture of the even line after them waits 9 ms: once it counts as even, they start anew.
+     */
+    @Test public void theTurnsStartAnewOnceTheLineIsEvenAgain() throws Exception {
+        int atOnceAt = firstPictureShownAtOnceAfterBunches(2, true);
+        assertTrue("ten seconds after the last bunch, not " + atOnceAt + " pictures", atOnceAt > 580 && atOnceAt < 620);
+        assertEquals("a decoder with few outputs stays as it was", -1, firstPictureShownAtOnceAfterBunches(1, true));
+        assertEquals("so does the debug switch", -1, firstPictureShownAtOnceAfterBunches(2, false));
+    }
+
+    /** Twenty bunches, then 700 pictures of an even line. -1: every one of them waited for its later turn. */
+    private static int firstPictureShownAtOnceAfterBunches(int capacity, boolean enabled) throws Exception {
+        try (Fixture fixture = new Fixture(capacity, new IntRing())) {
+            fixture.renderer.bunchesEnabled = enabled;
+            long base = fixture.bunches(20) + 3_000_000L;
+            fixture.output(50, base - 1_000_000L);
+            fixture.renderer.testClockNs = base;
+            fixture.renderer.doFrame(base);
+            int atOnceAt = -1;
+            for (int i = 0; i < 700; i++) {
+                long vsync = base + (2 * i + 1) * FRAME_NS;
+                int index = 60 + i % 8;
+                fixture.output(index, vsync - 1_000_000L);
+                fixture.renderer.testClockNs = vsync;
+                fixture.renderer.doFrame(vsync);
+                boolean atOnce = fixture.queue.isEmpty();
+                if (atOnce && atOnceAt < 0) atOnceAt = i;
+                assertEquals("picture " + i, atOnceAt >= 0, atOnce);
+                fixture.renderer.testClockNs = vsync + FRAME_NS;
+                fixture.renderer.doFrame(vsync + FRAME_NS);
+                assertTrue("picture " + i, fixture.queue.isEmpty());
+            }
+            return atOnceAt;
+        }
+    }
+
     @Test public void balancedSixtyOnOneTwentyMissedVsyncDoesNotDoubleJudder() throws Exception {
         try (Fixture fixture = new Fixture(1, new IntRing())) {
             long iv120 = 8_333_333L;
@@ -339,7 +476,7 @@ public class MediaCodecBalancedQueueTest {
         final List<Integer> rendered = new ArrayList<>();
         final List<Long> releaseTimestamps = new ArrayList<>();
         int[] outputs = {NEW};
-        int nextOutput;
+        int nextOutput, refused = -1;
         boolean anchorVsyncOnFirstOutput, codecCallHeldQueueLock;
     }
 
@@ -378,6 +515,30 @@ public class MediaCodecBalancedQueueTest {
             state.stats.onDecoderInput(index, index, now, now, now, (char) 0);
             state.stats.onDecoderOutput(index, index, now);
             queue.add(index);
+        }
+
+        /** The decoder puts out a picture at nowNs, and Balanced queues it for the vsync. */
+        void output(int index, long nowNs) {
+            renderer.testClockNs = nowNs;
+            state.stats.onDecoderInput(index, index, nowNs, nowNs, nowNs, (char) 0);
+            state.stats.onDecoderOutput(index, index, nowNs);
+            renderer.framePresenter.queueOutputForDisplay(index, index);
+        }
+
+        /** So many bunches of two pictures every 33 ms from 100 on, with the vsyncs in between. Returns the last vsync. */
+        long bunches(int count) {
+            state.allowDiscard.countDown();
+            for (int vsync = 0; ; vsync++) {
+                long at = firstVsync + vsync * FRAME_NS;
+                if (vsync % 4 == 0) {
+                    int bunch = vsync / 4;
+                    if (bunch == count) return at;
+                    output(100 + 2 * bunch, at + 1_000_000L);
+                    output(101 + 2 * bunch, at + 2_000_000L);
+                }
+                renderer.testClockNs = at + 3_000_000L;
+                renderer.doFrame(at + 3_000_000L);
+            }
         }
 
         /** The vsync callback once per stream frame (two refreshes at 60 fps on 120 Hz). */
@@ -453,6 +614,7 @@ public class MediaCodecBalancedQueueTest {
             state.codecCallHeldQueueLock |= Thread.holdsLock(state.queue);
             state.discardEntered.countDown();
             await(state.allowDiscard);
+            if (index == state.refused) throw new IllegalStateException("refused");
         }
 
         @Implementation public void releaseOutputBuffer(int index, long timestampNs) {

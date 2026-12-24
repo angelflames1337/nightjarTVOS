@@ -5,6 +5,7 @@ import android.annotation.TargetApi;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
@@ -211,7 +212,30 @@ final class GameLifecycle {
         return true;
     }
 
+    /** The configuration the stream's window was last set up for. */
+    private Configuration followed;
+
+    /** The stream's window is set up for the current configuration. */
+    void followConfiguration() {
+        followed = new Configuration(game.getResources().getConfiguration());
+    }
+
+    /** Whether {@code now} differs from the configuration followed last in nothing but a physical keyboard. */
+    private boolean onlyKeyboardChanged(Configuration now) {
+        Configuration before = followed;
+        followed = new Configuration(now);
+        int changed = before == null ? 0 : before.diff(now);
+        return changed != 0 && (changed & ~(ActivityInfo.CONFIG_KEYBOARD | ActivityInfo.CONFIG_KEYBOARD_HIDDEN
+                | ActivityInfo.CONFIG_NAVIGATION)) == 0;
+    }
+
     void onConfigurationChanged(Configuration newConfig) {
+        // A Bluetooth keyboard that drops out or comes back changes nothing about the picture, so its window is not
+        // set up again: on a MediaTek tablet an HDR picture's dark tones changed for a moment each time (nightjar#360).
+        if (onlyKeyboardChanged(newConfig)) {
+            if (game.controllerHandler != null && !game.isFinishing()) game.keyboardInput.reportKeyboardLayout();
+            return;
+        }
         game.videoOutput.configureStreamWindow();
         if (game.controllerHandler == null || game.isFinishing()) {
             return;
@@ -330,9 +354,21 @@ final class GameLifecycle {
      */
     void reapplySystemKeys() {
         if (game.prefConfig == null || game.keyboardInput == null) return;
-        if (!game.prefConfig.captureSystemKeys || !game.prefConfig.systemKeysFullscreenOnly) return;
+        // Toggled in the stream, the choice does not follow the window.
+        if (!game.prefConfig.captureSystemKeys || !game.prefConfig.systemKeysFullscreenOnly
+                || game.systemKeysToggled() != null) return;
         if (game.conn != null && game.touchInput != null) game.keyboardInput.releaseKeyboardInput();
-        game.setMetaKeyCaptureState(game.grabbedInput && game.prefConfig.sendsSystemKeys(game.inWindow()));
+        game.setMetaKeyCaptureState(game.grabbedInput && game.sendsSystemKeys());
+    }
+
+    /** The hotkey and the Control Center row: system keys to the PC, or kept on this device. */
+    void toggleSystemKeys() {
+        boolean toPc = !game.sendsSystemKeys();
+        // What is held goes up first, an Alt or Win without opening anything on the PC.
+        game.keyboardInput.releaseForSystemKeys();
+        game.getIntent().putExtra(Game.EXTRA_SYSTEM_KEYS, toPc);
+        game.setMetaKeyCaptureState(game.grabbedInput && toPc);
+        game.messages.alert(toPc ? R.string.stream_system_keys_to_pc : R.string.stream_system_keys_here, Toast.LENGTH_SHORT);
     }
 
     void onUserLeaveHint() {

@@ -206,6 +206,7 @@ fn available_now(
     stream_menu::Available {
         keyboard: is_ios,
         pc_keyboard: accepts_keyboard || overlay.pc_keyboard.visible,
+        system_keys: s.system_keys_offered().then(|| s.system_keys_go_out()),
         touch_mode: is_ios,
         zoom_reset: s.mobile.zoom_scale > 1.01,
         // Nothing points at a TV's picture, or at one on a connected monitor.
@@ -492,6 +493,9 @@ pub(crate) fn show(
         session_page_requested: &mut overlay.session_page_requested,
         host_update: overlay.host_update_version.as_deref(),
         install_host_update: &mut overlay.install_host_update,
+        stats_on: overlay
+            .stats_on
+            .unwrap_or_else(|| ui::viewport_scale::overlay_size_here(ctx, false)),
         osc_editor: &mut overlay.osc_editor,
         pc_keyboard: &mut overlay.pc_keyboard,
         magnifier: &mut overlay.magnifier,

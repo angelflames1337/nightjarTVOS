@@ -150,6 +150,7 @@ final class MediaCodecOverlayReport {
                 pacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ? "smoothest" : "mode " + pacing) +
                 (pacing == PreferenceConfiguration.FRAME_PACING_BALANCED ? " (release passes as outputs came out " +
                         r.balancedOnOutput + ", outputs queued for vsync " + r.balancedOnVsync + ")" : "") +
+                describeBunches(r) +
                 (r.sourceBeat.planned() > 0 ? ", in the game's own rhythm " + r.sourceBeat.planned() + ", " +
                         r.sourceBeat.held() + " held a refresh" : "") +
                 (r.vsyncPacer.externalHold != null ? ", Balanced on an external display: " +
@@ -186,6 +187,12 @@ final class MediaCodecOverlayReport {
         return "planned for the screen " + pictures + ": " + slots.shared() + " nobody saw (the next one took their refresh), " +
                 slots.givenBack() + " of them to give a spare refresh back; " + slots.late() + " times no new one was ready, so " +
                 slots.repeated() + " refreshes showed the one before again";
+    }
+
+    private static String describeBunches(MediaCodecDecoderRenderer r) {
+        long times = r.bunches.opened();
+        return times > 0 ? ", pictures came in bunches " + times + (times == 1 ? " time, " : " times, ") +
+                r.bunches.waited() + " waited behind another" : "";
     }
 
     private static String describeLowLatencyReleaseMode(MediaCodecDecoderRenderer r) {
@@ -323,8 +330,7 @@ final class MediaCodecOverlayReport {
         String color = Boolean.TRUE.equals(r.currentHdrMode) ?
                 HdrFormatPolicy.overlayWord(r.announcedHdrFormat, r.dolbyVisionActive, hdr10PlusActive) :
                 Sdr10Policy.overlayColor((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0, r.codecSelector.sdr10, r.currentHdrMode);
-        String stream = r.reconfigure.streamWidth + "×" + r.reconfigure.streamHeight + " · " + codec + " · " + color
-                + " · " + StreamEngine.label();
+        String stream = r.reconfigure.streamWidth + "×" + r.reconfigure.streamHeight + " · " + codec + " · " + color;
         StringBuilder video = new StringBuilder();
         video.append(stream).append('\n');
         video.append(r.context.getString(R.string.perf_overlay_resolution_source, r.context.getString(
@@ -359,16 +365,9 @@ final class MediaCodecOverlayReport {
         if ((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
             video.append(" 10-bit");
         }
-        Locale locale = r.context.getResources().getConfiguration().locale;
-        String wire = PerformanceOverlay.wireText(r.context, t.wireMbps);
-        String network = r.context.getString(R.string.stats_throughput,
-                PerformanceOverlay.measurement(locale, t.receivedVideoMbps, "%.1f"),
-                PerformanceOverlay.measurement(locale, fps.lossPercent, "%.2f")) + '\n' +
+        String network = PerformanceOverlay.videoText(r.context, t.receivedVideoMbps, t.wireMbps) + '\n' +
                 (fps.decoderDrops > 0 ? r.context.getString(R.string.perf_overlay_decoder_drops, fps.decoderDrops) + '\n' : "") +
-                (wire != null ? wire + '\n' : "") +
-                r.context.getString(R.string.stats_network,
-                        PerformanceOverlay.measurement(locale, networkMs, "%.0f"),
-                        PerformanceOverlay.measurement(locale, varianceMs, "%.0f"));
+                PerformanceOverlay.networkText(r.context, networkMs, varianceMs, fps.lossPercent);
         StringBuilder decode = new StringBuilder(t.decoderDiagnostics);
         decode.append('\n').append(r.context.getString(R.string.perf_overlay_streaming_engine, StreamEngine.summary()));
         // The timing block below already lists decode time; show it here only without that block.
@@ -378,7 +377,7 @@ final class MediaCodecOverlayReport {
         }
         if (!mediaCodec) {
             decode.append('\n').append(r.context.getString(R.string.perf_overlay_pyrowave_submit,
-                    PerformanceOverlay.measurement(locale, t.shownDecodeTimeMs, "%.2f")));
+                    PerformanceOverlay.measurement(r.context.getResources().getConfiguration().locale, t.shownDecodeTimeMs, "%.2f")));
             int gpuUs = r.pyroWaveRenderer.getLastGpuDecodeUs();
             float[] waits = r.pyroWaveRenderer.getWaits();
             decode.append('\n').append(MediaCodecTelemetry.formatPyroWaveStats(t.pyroWaveLossPercent, t.pyroWaveQueueDelayMs, gpuUs))
@@ -394,6 +393,8 @@ final class MediaCodecOverlayReport {
         }
         int leadUs = MoonBridge.getPhaseLockLeadUs();
         if (leadUs != Integer.MIN_VALUE) decode.append('\n').append(formatReadyLine(leadUs, r.vsyncPacer.reportedRoomNs()));
+        String writtenLine = mediaCodec ? r.writtenTimes.describe() : null;
+        if (writtenLine != null) decode.append('\n').append(writtenLine);
         String hostFrameLine = r.hostFrameTimes && mediaCodec ? r.hostFrameClock.overlayLine() : null;
         if (hostFrameLine != null) decode.append('\n').append(hostFrameLine);
         String schedulerLine = r.hostFrameTimes && mediaCodec ? r.presentScheduler.overlayLine() : null;

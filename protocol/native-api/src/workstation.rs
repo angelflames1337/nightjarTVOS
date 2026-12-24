@@ -328,6 +328,10 @@ pub struct Status {
     /// the caller is attached, and by hosts that don't say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disconnected: Option<Disconnected>,
+    /// The workstation is being signed out: `phase` is `ended` and nothing starts
+    /// until this is gone. Older hosts answer an End only once it is done.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ending: bool,
 }
 
 /// Something at the PC that ended a visit. The workstation goes on, and the device may come
@@ -555,6 +559,10 @@ pub enum SessionReply {
         reason: RefusalReason,
         /// Plain English the client can show as it is.
         message: String,
+        /// Which sentence that is ([`crate::workstation_refusals`]), for a client
+        /// that has it in its user's language. Older hosts send none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     #[serde(other)]
     Unknown,
@@ -1653,12 +1661,24 @@ mod tests {
             request_id,
             reason,
             message,
+            code,
         } = &refused
         else {
             panic!("expected a refusal");
         };
         assert_eq!((*request_id, *reason), (3, RefusalReason::ConfirmRequired));
-        assert!(!message.is_empty());
+        assert_eq!(
+            code.as_deref(),
+            crate::workstation_refusals::code_for(message)
+        );
+        assert_eq!(code.as_deref(), Some("confirm_end"));
+        // An older host's refusal has no code.
+        let mut older = serde_json::to_value(&refused).unwrap();
+        older.as_object_mut().unwrap().remove("code");
+        assert!(matches!(
+            serde_json::from_value(older).unwrap(),
+            SessionReply::Refused { code: None, .. }
+        ));
         // A newer host's reply shape still decodes, never fails.
         let newer: SessionReply = serde_json::from_value(json!({
             "result": "ticket",

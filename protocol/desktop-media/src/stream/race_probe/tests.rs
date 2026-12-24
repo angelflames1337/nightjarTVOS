@@ -699,6 +699,7 @@ fn recurring_uneven_turns_on_a_wayland_grid_can_complete_an_inconclusive_check()
         now += 8_333 * turns;
         let shown = Shown {
             frame,
+            rtp: 0,
             ready_us: now - 7_000,
             requested_us: now - 6_000,
             refresh_ns: 8_333_333,
@@ -743,6 +744,7 @@ fn wayland_needs_a_matching_grid_and_an_actual_cadence_error() {
             grid.observe(
                 &Shown {
                     frame,
+                    rtp: 0,
                     ready_us: now - 7_000,
                     requested_us: now - 6_000 + u64::from(frame % 2) * jitter,
                     refresh_ns: period,
@@ -1021,4 +1023,60 @@ fn a_rate_that_hovers_about_seventy_percent_does_not_restart_the_check() {
         ),
         "under 60%"
     );
+}
+
+/// Only there is a scan that begins after a present that picture's (`screen_times`).
+#[test]
+fn the_scan_tells_of_the_pictures_only_on_a_display_seen_to_follow_them() {
+    let probe_with = |idle_scans| {
+        let probe = RaceProbe::new(true, "display check");
+        *probe.calibration.lock().unwrap() = Some((
+            0,
+            Ok(Beam {
+                idle_scans,
+                ..beam()
+            }),
+        ));
+        probe
+    };
+    let mut on = probe_with(0);
+    present_with(&mut on, around(), 1, Restart::Began);
+    assert_eq!(*on.verdict(), Verdict::Checking);
+    assert!(on.beam().is_some() && on.following_beam().is_none());
+    present_with(
+        &mut on,
+        around(),
+        super::super::scanline::CHECK_TESTED,
+        Restart::Began,
+    );
+    assert!(on.following_beam().is_some(), "{}", on.line());
+    // Another window took the focus: the desktop composes the pictures from here on.
+    let covered = Surroundings {
+        focused: false,
+        ..around()
+    };
+    present(&mut on, covered, 1);
+    assert!(on.following_beam().is_none(), "{}", on.line());
+    // Never idle while a picture came: the calibration saw it wait for them, or it did not, at a
+    // rate that leaves it no time to and at one that would.
+    for (content_hz, idle_scans, follows) in [
+        (60.0, 30, true),
+        (200.0, 30, true),
+        (200.0, 0, false),
+        (60.0, 0, false),
+    ] {
+        let mut busy = probe_with(idle_scans);
+        let around = Surroundings {
+            content_hz,
+            ..around()
+        };
+        present(&mut busy, around, CHECK_FRAMES + 1);
+        assert!(!busy.check.running());
+        assert_eq!(
+            busy.following_beam().is_some(),
+            follows,
+            "{content_hz} {idle_scans}: {}",
+            busy.line()
+        );
+    }
 }

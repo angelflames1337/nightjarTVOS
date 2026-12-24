@@ -183,7 +183,7 @@ pub(super) fn draw_controls_sections(
         rows,
         &["native_touchpad"],
         "Native touchpad gestures",
-        "Send multi-finger touchpad gestures directly to Windows (scrolling and 3/4-finger swipes). Falls back to mouse movement if unsupported.",
+        "With a desktop pointer, one finger moves this device's pointer and two or more go to the PC, for scrolling and 3/4-finger swipes. With a captured mouse, every finger goes to the PC. A PC that takes no touchpad fingers gets a mouse as before.",
         |ui, s| toggle(ui, &mut s.native_touchpad),
     );
     rows.group(en("Keyboard"));
@@ -193,7 +193,7 @@ pub(super) fn draw_controls_sections(
         rows,
         &["keyboard_follows_text_fields"],
         "Auto-open keyboard for text fields",
-        "Automatically opens the on-screen keyboard when a text box is focused on the PC and closes it afterward. Requires PC support.",
+        "Opens the on-screen keyboard when you reach a text box on the PC by touch or with a controller, not after a mouse click or typing, and closes it afterward. Requires PC support.",
         |ui, s| toggle(ui, &mut s.keyboard_follows_text_fields),
     );
     setting_row(
@@ -798,13 +798,29 @@ pub(super) fn draw_controls_sections(
         ui,
         s,
         rows,
-        &["overlay_opacity"],
+        &["overlay_size"],
+        "Overlay size",
+        "Automatic keeps it small but readable. Choose a larger size if you sit farther away.",
+        |ui, s| {
+            let on = crate::ui::viewport_scale::overlay_size_here(ui.ctx(), tv);
+            let list = Combo::from_id_salt("overlay-size");
+            overlay_size_list(ui, list, &mut s.overlay_size, on)
+        },
+    );
+    rows.unused(s.overlay, || {
+        trf("Not used without {}", &[&tr("Performance overlay")])
+    });
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["overlay_panel_opacity"],
         "Overlay opacity",
-        "Lower it to see more of the game through the overlay and soften it on OLED screens; text gets harder to read over bright scenes. 100% keeps the usual look.",
+        "Lower it to see more of the game through the overlay and soften it on OLED screens; text gets harder to read over bright scenes. At 100% nothing shines through.",
         |ui, s| {
             slider(
                 ui,
-                &mut s.overlay_opacity,
+                &mut s.overlay_panel_opacity,
                 nightjar_policy::overlay::OPACITY,
                 5.0,
                 percent,

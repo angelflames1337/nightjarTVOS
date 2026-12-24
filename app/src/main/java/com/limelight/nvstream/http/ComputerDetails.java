@@ -96,6 +96,8 @@ public class ComputerDetails {
     public AddressTuple localAddress;
     public AddressTuple remoteAddress;
     public AddressTuple manualAddress;
+    /** Only while a typed address is added: it named no port, so the ports beside another host are asked too. */
+    public boolean typedWithoutPort;
     public AddressTuple ipv6Address;
     /**
      * The known address the user chose to always connect through, or null for the automatic pick
@@ -231,6 +233,7 @@ public class ComputerDetails {
         this.pinnedAddress = details.pinnedAddress;
         update(details);
         this.alias = details.alias;
+        this.typedWithoutPort = details.typedWithoutPort;
     }
 
     /** The PC's known addresses without repeats, in the automatic pick's order: local, manual, remote, IPv6. */
@@ -347,7 +350,7 @@ public class ComputerDetails {
                 virtualDisplayFrameLimiterEnabled, frameLimiterFpsLimitMilliHz, pyroWaveHostLinkMbps,
                 pyroWaveBandwidthProbeBytes, pyroWaveBurstProbe, pyroWaveCriticalFecPercentage,
                 pyroWaveMinParityShards, packed444Modes, hostPlatform, hostLastFailure, internetPath, unreachable,
-                anotherCertificate, internetKey, ownWay, fromAway, awayAdvice,
+                anotherCertificate, internetKey, ownWay, fromAway, awayAdvice, typedWithoutPort,
         };
     }
 

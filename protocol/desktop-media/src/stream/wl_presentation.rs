@@ -35,11 +35,12 @@ pub enum Outcome {
     Unanswered,
 }
 
-/// One answered request: the stream's frame number, when its picture was decoded (session clock,
-/// µs), when feedback was requested (session clock, µs), and the outcome.
+/// One answered request: the stream's frame number, the PC's time for its picture (RTP, 90 kHz),
+/// when it was decoded (session clock, µs), when feedback was requested (session clock, µs), and the outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shown {
     pub frame: u32,
+    pub rtp: u32,
     pub ready_us: u64,
     pub requested_us: u64,
     pub refresh_ns: u32,
@@ -182,9 +183,13 @@ pub use wayland::Feedback;
 #[derive(Default)]
 pub struct Glass {
     feedback: Option<Result<Feedback, String>>,
-    /// The picture the coming present shows: its frame number and decode time (session clock, µs).
-    next: Option<(u32, u64)>,
+    /// The picture the coming present shows: its frame number, RTP timestamp and decode time (session
+    /// clock, µs).
+    next: Option<(u32, u32, u64)>,
     stats: Stats,
+    evenness: super::evenness::Evenness,
+    /// The display's lowest VRR rate, read when a line first asks (`drm_vrr::vrr_floor_hz`).
+    floor_hz: std::cell::OnceCell<Option<f64>>,
     /// When the last picture was reported on the glass with a time (session clock, µs).
     last_timed_us: Option<u64>,
     /// The actual glass presentation timestamp of the last shown picture (session clock, µs).
@@ -202,6 +207,13 @@ pub struct Glass {
     /// The swapchain as of the last pictures.
     facts: super::wl_scanout::SwapFacts,
     pictures: u64,
+    /// The display's shortest refresh (µs), 0 while unknown.
+    refresh_us: u64,
+    /// Whether the compositor throws pictures away that ask for tearing.
+    tearing: super::present::TearingWatch,
+    tearing_loss: Option<super::present::TearingLoss>,
+    /// The log said that the renderer went on tearing all the same (`Streaming::leave_tearing`).
+    pub(super) still_tears_said: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -212,18 +224,36 @@ impl Glass {
         self.last_timed_us = None;
         self.last_glass_us = None;
         self.last_refresh_ns = None;
+        self.tearing.new_display();
+        self.evenness.new_display();
+        self.floor_hz = std::cell::OnceCell::new();
+        self.tearing_loss = None;
     }
 
-    /// The coming present shows frame `frame`, decoded at `ready_us`.
-    pub fn next_picture(&mut self, frame: u32, ready_us: u64) {
-        self.next = Some((frame, ready_us));
+    /// The display's shortest refresh interval (µs), which the answers are read against.
+    pub fn set_refresh_us(&mut self, refresh_us: Option<i64>) {
+        self.refresh_us = refresh_us.map_or(0, |us| us.max(0) as u64);
+    }
+
+    /// Whether the compositor threw a clear share of the pictures away since the last call.
+    pub fn take_tearing_loss(&mut self) -> Option<super::present::TearingLoss> {
+        self.tearing_loss.take()
+    }
+
+    /// The coming present shows frame `frame`, which the PC stamped `rtp`, decoded at `ready_us`.
+    pub fn next_picture(&mut self, frame: u32, rtp: u32, ready_us: u64) {
+        self.next = Some((frame, rtp, ready_us));
     }
 
     /// Right before the present: asks for its feedback if it shows a picture (`next_picture`).
     pub fn request(&mut self, window: *mut sdl3_sys::everything::SDL_Window, now_us: u64) {
-        let Some((frame, ready_us)) = self.next.take() else {
+        let next = self.next.take();
+        self.tearing
+            .presented(next.map(|(frame, ..)| frame), now_us);
+        let Some((frame, rtp, ready_us)) = next else {
             return;
         };
+        self.evenness.presented(frame, rtp);
         if self.feedback.is_none() {
             let begun = Feedback::begin(window);
             if let Err(why) = &begun {
@@ -233,7 +263,7 @@ impl Glass {
         }
         self.check_feedback_setup();
         if let Some(Ok(feedback)) = &mut self.feedback {
-            feedback.request(frame, ready_us, now_us);
+            feedback.request(frame, rtp, ready_us, now_us);
         }
         self.unanswered_us.get_or_insert(now_us);
         use super::wl_scanout::{Probe, SCANOUT_PROBE_ENV, env_on};
@@ -285,6 +315,9 @@ impl Glass {
         let shown = feedback.take_out(self.display_since_us);
         for answer in shown {
             self.stats.add(answer.outcome);
+            let loss = self.tearing.answered(answer, self.refresh_us);
+            self.tearing_loss = self.tearing_loss.or(loss);
+            self.evenness.answered(answer, self.refresh_us);
             if let Some(glass_us) = answer.glass_us() {
                 self.unanswered_us = None;
                 self.last_timed_us = Some(now_us);
@@ -329,6 +362,17 @@ impl Glass {
         });
         let answered = self.last_timed_us.is_some();
         super::phase::glass_times(offered, answered, self.unanswered_us, now_us)
+    }
+
+    /// How evenly the pictures came on the screen (`evenness::Evenness`), None before the compositor
+    /// told of two. A stream that runs VRR on `vrr_display` reads the display's lowest rate for it.
+    pub fn evenness_line(&self, vrr_display: Option<&super::drm_vrr::Display>) -> Option<String> {
+        let floor_hz = vrr_display.and_then(|display| {
+            *self
+                .floor_hz
+                .get_or_init(|| super::drm_vrr::vrr_floor_hz(display))
+        });
+        self.evenness.line(floor_hz)
     }
 
     /// The end-of-stream line, None when no picture was presented.
@@ -565,6 +609,7 @@ pub(crate) mod wayland {
     struct Pending {
         proxy: *mut Proxy,
         frame: u32,
+        rtp: u32,
         ready_us: u64,
         requested_us: u64,
         requested_ns: u64,
@@ -866,6 +911,7 @@ pub(crate) mod wayland {
                         Pending {
                             proxy: null_mut(),
                             frame: 0,
+                            rtp: 0,
                             ready_us: 0,
                             requested_us: 0,
                             requested_ns: 0,
@@ -1032,8 +1078,8 @@ pub(crate) mod wayland {
         }
 
         /// Asks for the feedback of the next commit, the coming present's: call right before it.
-        /// `frame` and `ready_us` come back with the answer; `now_us` is the session clock.
-        pub fn request(&mut self, frame: u32, ready_us: u64, now_us: u64) {
+        /// `frame`, `rtp` and `ready_us` come back with the answer; `now_us` is the session clock.
+        pub fn request(&mut self, frame: u32, rtp: u32, ready_us: u64, now_us: u64) {
             if !matches!(self.setup, SetupState::Ready) {
                 self.pump(now_us);
                 if !matches!(self.setup, SetupState::Ready) {
@@ -1074,6 +1120,7 @@ pub(crate) mod wayland {
                 slot_ptr.write(Pending {
                     proxy,
                     frame,
+                    rtp,
                     ready_us,
                     requested_us: now_us,
                     requested_ns,
@@ -1173,6 +1220,7 @@ pub(crate) mod wayland {
             let outcome = outcome.unwrap_or(default_outcome);
             self.done.push(Shown {
                 frame: pending.frame,
+                rtp: pending.rtp,
                 ready_us: pending.ready_us,
                 requested_us: pending.requested_us,
                 refresh_ns,
@@ -1281,6 +1329,7 @@ pub(crate) mod wayland {
                     Pending {
                         proxy: null_mut(),
                         frame: 0,
+                        rtp: 0,
                         ready_us: 0,
                         requested_us: 0,
                         requested_ns: 0,
@@ -1295,6 +1344,7 @@ pub(crate) mod wayland {
                 slots.cast::<Pending>().add(slot).write(Pending {
                     proxy: null_mut(),
                     frame,
+                    rtp: 0,
                     ready_us,
                     requested_us,
                     requested_ns,
@@ -1332,6 +1382,14 @@ pub(crate) mod wayland {
         pub(super) fn test_discarded(self) -> Self {
             // SAFETY: the helper's one slot in flight, which nothing else reads now.
             unsafe { (*self.slot_ptr(0)).answer = Some(Answer::Discarded) };
+            self
+        }
+
+        /// The same picture, which the PC stamped `rtp`.
+        #[cfg(test)]
+        pub(super) fn test_stamped(self, rtp: u32) -> Self {
+            // SAFETY: as above.
+            unsafe { (*self.slot_ptr(0)).rtp = rtp };
             self
         }
     }
@@ -1447,6 +1505,7 @@ mod tests {
     fn shown_puts_the_glass_on_the_session_clock() {
         let shown = Shown {
             frame: 7,
+            rtp: 0,
             ready_us: 900,
             requested_us: 1_000,
             refresh_ns: 0,
@@ -1502,7 +1561,7 @@ mod tests {
                 SDL_PumpEvents();
                 SDL_SetRenderDrawColor(renderer, (frame * 2) as u8, 0, 0, 255);
                 SDL_RenderClear(renderer);
-                feedback.request(frame, now_us(), now_us());
+                feedback.request(frame, 0, now_us(), now_us());
                 SDL_RenderPresent(renderer);
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 answers.extend_from_slice(feedback.poll(now_us()));
@@ -1609,7 +1668,7 @@ mod tests {
             assert_eq!(glass.poll(60_000_000).len(), 1);
             assert_eq!(glass.times(60_000_000), HeldTimes::Told);
             for at_us in [60_000_000, 60_500_000] {
-                glass.next_picture(8, at_us);
+                glass.next_picture(8, 0, at_us);
                 glass.request(std::ptr::null_mut(), at_us);
             }
             assert_eq!(glass.times(60_999_999), HeldTimes::Told);
@@ -1619,6 +1678,59 @@ mod tests {
                 "a second after the oldest request without an answer"
             );
         }
+    }
+
+    /// 60 pictures 17 ms apart on a 120 Hz screen, every third thrown away before the next one comes.
+    /// Both readers of them get each present and each answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_watch_and_the_evenness_read_every_present_and_every_answer() {
+        let stream = |drawn_again: bool| {
+            let mut glass = Glass {
+                // Past the first picture, which looks at the window's swapchain.
+                pictures: 1,
+                ..Default::default()
+            };
+            glass.set_refresh_us(Some(8_333));
+            for frame in 1..=60_u32 {
+                let at_us = u64::from(frame) * 17_000;
+                let rtp = frame * 1_530;
+                // No window to ask for an answer: it is put there after the present.
+                glass.feedback = Some(Err("a test".to_owned()));
+                glass.next_picture(frame, rtp, at_us);
+                glass.request(std::ptr::null_mut(), at_us);
+                if drawn_again {
+                    glass.request(std::ptr::null_mut(), at_us + 2_000);
+                }
+                let at_ns = at_us * 1_000;
+                let told = Feedback::test_ready_with_presented(
+                    frame,
+                    at_us,
+                    at_us,
+                    at_ns,
+                    Some(at_ns + 4_000_000),
+                    0,
+                    VSYNC,
+                )
+                .test_stamped(rtp);
+                glass.feedback = Some(Ok(if frame % 3 == 1 {
+                    told.test_discarded()
+                } else {
+                    told
+                }));
+                assert_eq!(glass.poll(at_us + 10_000).len(), 1);
+            }
+            glass
+        };
+        let mut glass = stream(false);
+        let loss = glass.take_tearing_loss().expect("ten of thirty are lost");
+        assert_eq!(loss.lost, 10);
+        assert_eq!(glass.take_tearing_loss(), None, "told once");
+        let line = glass.evenness_line(None).unwrap();
+        assert!(line.contains(", 0.0% of 39 by more than"), "{line}");
+        assert!(line.contains(" ms over 59"), "{line}");
+        // The overlay drawn over a picture takes its place: it is a present too.
+        assert_eq!(stream(true).take_tearing_loss(), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -1954,8 +2066,8 @@ mod tests {
         assert!(moved.timed());
 
         // Request two frames concurrently (`slot A` and `slot B`), then move `Feedback` again.
-        moved.request(10, 900, 1_000);
-        moved.request(11, 1_900, 2_000);
+        moved.request(10, 0, 900, 1_000);
+        moved.request(11, 0, 1_900, 2_000);
         let mut moved = Vec::from([moved])
             .pop()
             .expect("moved with in-flight slots");
@@ -1993,7 +2105,7 @@ mod tests {
         assert_eq!(shown[1].outcome, Outcome::Discarded);
 
         // Leave one frame (#6) in flight on drop to verify `Drop` destroys pending proxies before queue teardown.
-        moved.request(12, 2_900, 3_000);
+        moved.request(12, 0, 2_900, 3_000);
         drop(moved);
 
         with_world(|w| {

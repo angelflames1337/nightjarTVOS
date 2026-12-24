@@ -148,7 +148,9 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public volatile String overlayPosition = "top_left";
     /** Append this device's battery percentage and local clock time to the compact performance overlay. */
     public volatile boolean compactOverlayDeviceInfo;
-    /** How opaque the performance overlay is, in percent (20 to 100); 100 is how it always looked. */
+    /** The performance overlay's size in percent, 0 for Automatic (OverlaySizeChoice). */
+    public volatile int overlaySize;
+    /** How opaque the performance overlay's panel is, in percent (20 to 100): at 100 nothing shines through. */
     public volatile int overlayOpacity = com.limelight.binding.video.PerformanceOverlay.OPACITY_DEFAULT;
     /** Runtime flag: whether packed 4:4:4 fallback may be tried for this stream (mirrors enableYuv444 unless disabled on retry/negotiation). */
     public boolean packed444;
@@ -179,6 +181,14 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     /** Whether system keys go to the PC now: {@code inWindow} is split screen, a freeform window or picture-in-picture. */
     public boolean sendsSystemKeys(boolean inWindow) {
         return captureSystemKeys && !(systemKeysFullscreenOnly && inWindow);
+    }
+
+    /**
+     * {@link #sendsSystemKeys(boolean)} unless the stream's hotkey or Control Center row has said otherwise
+     * ({@code toggled}, null while unused): that choice holds until the stream ends.
+     */
+    public boolean sendsSystemKeys(boolean inWindow, Boolean toggled) {
+        return toggled != null ? toggled : sendsSystemKeys(inWindow);
     }
 
     public boolean rightAltAsMeta;

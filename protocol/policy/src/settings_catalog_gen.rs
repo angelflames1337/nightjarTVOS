@@ -4,9 +4,9 @@
 use std::ops::RangeInclusive;
 
 /// Total Android settings rows documented in `settings.toml`.
-pub const ANDROID_SETTING_COUNT: usize = 229;
+pub const ANDROID_SETTING_COUNT: usize = 232;
 /// Total Desktop `Settings` fields declared in `settings.toml`.
-pub const DESKTOP_SETTING_COUNT: usize = 189;
+pub const DESKTOP_SETTING_COUNT: usize = 190;
 
 /// Default Hold Guide to open the Control Center duration in milliseconds.
 pub const DEFAULT_GUIDE_MENU_HOLD_MS: u32 = 1000;
@@ -31,7 +31,15 @@ pub const DISPLAY_SCALES: [u32; 13] = [
 /// Desktop launcher UI zoom steps in percent (0 is Auto).
 pub const UI_ZOOM_STEPS: [u32; 9] = [85, 100, 115, 130, 150, 200, 250, 300, 400];
 /// Control Center scale steps in percent (0 is Auto / follows UI scale).
-pub const CONTROL_CENTER_SCALE_STEPS: [u32; 6] = [75, 85, 100, 115, 130, 150];
+pub const CONTROL_CENTER_SCALE_STEPS: [u32; 7] = [65, 75, 85, 100, 115, 130, 150];
+/// What Auto's Control Center is on a computer, in percent of Interface scale.
+pub const CONTROL_CENTER_AUTOMATIC: u32 = 80;
+/// Overlay size steps in percent of the performance overlay's full text size (0 is Automatic).
+pub const OVERLAY_SIZE_STEPS: [u32; 8] = [50, 65, 75, 85, 100, 115, 130, 150];
+/// What Automatic's Overlay size is, in percent.
+pub const OVERLAY_SIZE_AUTOMATIC: u32 = 85;
+/// The same on a computer's screen that draws small text finely, such as 4K at 200 %.
+pub const OVERLAY_SIZE_AUTOMATIC_DENSE: u32 = 75;
 /// Fixed video FEC percentages offered in settings.
 pub const ERROR_CORRECTION_PERCENTAGES: [u8; 4] = [10, 20, 30, 50];
 /// Default decode unit queue bound in frames.
@@ -74,6 +82,7 @@ pub struct SharedSetting {
 /// Retired Android preference keys.
 pub const ANDROID_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "checkbox_gl_render", replacement: "checkbox_vulkan_render" },
+    RetiredKey { key: "performance_overlay_opacity", replacement: "performance_overlay_panel_opacity" },
     RetiredKey { key: "checkbox_auto_bitrate", replacement: "adaptive_bitrate" },
     RetiredKey { key: "adaptive_bitrate", replacement: "lower_bitrate" },
     RetiredKey { key: "checkbox_rate_change_bitrate", replacement: "lower_bitrate" },
@@ -157,10 +166,12 @@ pub const DESKTOP_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "real_vrr_default_on", replacement: "" },
     RetiredKey { key: "kept_settings_checked", replacement: "" },
     RetiredKey { key: "ui_zoom_auto_migrated", replacement: "settings_version" },
+    RetiredKey { key: "overlay_opacity", replacement: "overlay_panel_opacity" },
 ];
 
 /// Renamed Android preference keys `(old, new)`.
 pub const ANDROID_RENAMED_KEYS: &[(&str, &str)] = &[
+    ("performance_overlay_opacity", "performance_overlay_panel_opacity"),
     ("checkbox_auto_bitrate", "adaptive_bitrate"),
 ];
 
@@ -763,8 +774,14 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         scope: "global",
     },
     SharedSetting {
-        android_key: "performance_overlay_opacity",
-        desktop_key: "overlay_opacity",
+        android_key: "performance_overlay_size",
+        desktop_key: "overlay_size",
+        tier: "main",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "performance_overlay_panel_opacity",
+        desktop_key: "overlay_panel_opacity",
         tier: "main",
         scope: "global",
     },
@@ -1037,7 +1054,10 @@ pub const ANDROID_SEARCH_WORDS: &[(&str, &[&str])] = &[
         "checkbox_flip_face_buttons",
         &["swap a and b", "wrong buttons", "xy swapped", "switch controller"],
     ),
-    ("list_gamepad_quit_combo", &["quit stream", "leave game", "disconnect", "close stream"]),
+    (
+        "list_gamepad_quit_combo",
+        &["quit stream", "leave game", "disconnect", "close stream", "button combo"],
+    ),
     ("seekbar_deadzone", &["stick drift", "deadzone", "joystick"]),
     ("controller_stick_calibration", &["stick drift", "joystick"]),
     ("checkbox_gamepad_motion_sensors", &["gyro", "motion aim", "gyroscope", "tilt"]),
@@ -1050,6 +1070,9 @@ pub const ANDROID_SEARCH_WORDS: &[(&str, &[&str])] = &[
         "list_emulated_controller",
         &["ps5 controller", "ps4 controller", "xinput", "controller type", "vigem"],
     ),
+    ("list_gamepad_menu_combo", &["button combo"]),
+    ("controller_shortcut_combos", &["button combo", "key combo", "windows key"]),
+    ("list_guide_menu_hold", &["button combo", "ps button"]),
     ("seekbar_mouse_speed", &["mouse sensitivity", "cursor speed", "pointer speed", "dpi"]),
     ("checkbox_local_mouse_cursor", &["mouse lag", "invisible cursor", "two cursors"]),
     ("checkbox_pinch_to_zoom", &["magnify", "small text", "zoom in"]),
@@ -1078,6 +1101,11 @@ pub const ANDROID_SEARCH_WORDS: &[(&str, &[&str])] = &[
     ("audio_output_device", &["headphones", "speakers", "wrong speaker", "bluetooth audio"]),
     ("checkbox_audio_passthrough", &["dolby", "dts", "atmos", "av receiver", "soundbar"]),
     ("checkbox_enable_perf_overlay", &["fps counter", "ping", "stats", "latency", "frame time"]),
+    ("performance_overlay_size", &["smaller overlay", "overlay too large", "text size"]),
+    (
+        "performance_overlay_panel_opacity",
+        &["solid overlay", "transparent overlay", "game shines through"],
+    ),
     ("checkbox_auto_reconnect", &["wifi drops", "connection lost", "disconnects"]),
     ("network_tests", &["speed test", "wifi speed", "ping", "lag"]),
     ("checkbox_client_roaming", &["mesh wifi", "switch wifi", "access point"]),
@@ -1135,6 +1163,8 @@ pub const DESKTOP_SEARCH_WORDS: &[(&str, &[&str])] = &[
     ("vsync", &["vsync", "screen tearing", "input lag", "torn picture"]),
     ("frame_pacing", &["input lag", "stutter", "judder", "latency"]),
     ("overlay", &["fps counter", "ping", "stats", "latency", "frame time"]),
+    ("overlay_size", &["smaller overlay", "overlay too large", "text size"]),
+    ("overlay_panel_opacity", &["solid overlay", "transparent overlay", "game shines through"]),
     (
         "mouse_mode",
         &["relative mouse", "captured mouse", "mouse stuck", "camera spins", "remote desktop"],
@@ -1150,7 +1180,12 @@ pub const DESKTOP_SEARCH_WORDS: &[(&str, &[&str])] = &[
     ("swap_face_buttons", &["swap a and b", "wrong buttons", "xy swapped", "switch controller"]),
     ("controller_motion", &["gyro", "motion aim", "gyroscope", "tilt"]),
     ("controller_audio", &["ps5 controller", "adaptive triggers", "controller speaker"]),
-    ("gamepad_quit_combo", &["quit stream", "leave game", "disconnect", "close stream"]),
+    ("guide_hold_ms", &["button combo", "ps button"]),
+    (
+        "gamepad_quit_combo",
+        &["quit stream", "leave game", "disconnect", "close stream", "button combo"],
+    ),
+    ("gamepad_menu_combo", &["button combo"]),
     ("controller_mouse", &["controller as mouse", "mouse with stick", "virtual mouse"]),
     ("gamepad_touchpad_as_mouse", &["controller as mouse", "ps5 touchpad"]),
     ("deadzone", &["stick drift", "deadzone", "joystick"]),

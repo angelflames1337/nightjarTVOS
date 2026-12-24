@@ -291,6 +291,11 @@ impl Streaming {
         phase::reset_display_timing();
         let mouse_auto =
             Self::automatic_mouse_for(&settings, &facts, &connecting.plan, connecting.host_id);
+        let system_keys_toggled = system_keys::take_carried(
+            connecting.host_id,
+            connecting.plan.app.id,
+            connecting.plan.recovery.is_some(),
+        );
         // A reconnect of a stream locked to the desktop pointer starts in it.
         let absolute = settings.mouse_mode == MouseMode::Absolute
             || mouse_auto.as_ref().is_some_and(|auto| {
@@ -425,6 +430,8 @@ impl Streaming {
             skipped_picture: None,
             uploaded_epoch: 0,
             miss_watch: present::MissWatch::default(),
+            #[cfg(windows)]
+            screen_times: Default::default(),
             #[cfg(target_os = "linux")]
             gamescope_fifo: present::FifoWatch::default(),
             #[cfg(target_os = "linux")]
@@ -451,8 +458,10 @@ impl Streaming {
             kms: None,
             overlay_mode: settings.overlay_mode,
             overlay_corner: settings.overlay_position,
-            overlay_opacity: settings.overlay_opacity,
-            overlay_opacity_kept: settings.overlay_opacity,
+            overlay_opacity: settings.overlay_panel_opacity,
+            overlay_opacity_kept: settings.overlay_panel_opacity,
+            overlay_size: settings.overlay_size,
+            overlay_size_kept: settings.overlay_size,
             overlay_kept: (settings.overlay, settings.overlay_mode, settings.overlay_position),
             menu_kept: MenuSettings::of(&settings),
             overlay: Overlay::default(),
@@ -500,6 +509,7 @@ impl Streaming {
             muted_before_lock,
             guide_menu: false,
             guide_waiting: false,
+            lateness: late_input::Lateness::default(),
             host_audio: Default::default(),
             spatial_sound,
             guests: Default::default(),
@@ -563,12 +573,17 @@ impl Streaming {
             touchpad: touchpad::Touchpad::default(),
             captured: false,
             fullscreen: false,
+            system_keys_toggled,
+            lone_modifier: None,
+            focus_gained_at: 0,
             offset: ClockOffset::default(),
             capture_clock: CaptureClockTracker::default(),
             capture_latency: CaptureLatencyTracker::default(),
             timing_csv: open_timing_csv(reconnect_recovery),
             #[cfg(target_os = "linux")]
             glass: wl_presentation::Glass::default(),
+            #[cfg(target_os = "linux")]
+            _in_window: crate::sdl::InWindow::enter(),
             #[cfg(target_os = "linux")]
             glass_row: crate::timing_csv::Glass::default(),
             #[cfg(target_os = "linux")]
@@ -713,6 +728,13 @@ impl Streaming {
             for line in self.glass.lines() {
                 eprintln!("nightjar: {line}");
             }
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(line) = self.evenness_line() {
+            eprintln!("nightjar: evenness: {line}");
+        }
+        #[cfg(target_os = "linux")]
+        {
             // SAFETY: a live window; its renderer, if any, too.
             let renderer = unsafe { SDL_GetRenderer(window) };
             if self.window_target.presents > 0 && !renderer.is_null() {
@@ -741,6 +763,9 @@ impl Streaming {
                 self.shared.counters.replaced.load(Ordering::Relaxed)
             )
         );
+        if let Some(summary) = self.shared.counters.chip.summary() {
+            eprintln!("nightjar: {summary}");
+        }
         if self.facts.early_decode {
             let c = &self.shared.counters;
             eprintln!(

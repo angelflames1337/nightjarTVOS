@@ -30,34 +30,114 @@ public class HostKeyboardTest {
         assertFalse("the field lost the focus", keyboard.mayOpen(1_000));
     }
 
+    // The PC tells of the field again and again while its window is dragged or its page scrolls.
+    @Test
+    public void aFieldThatOnlyMovedNeedsATapOnIt() {
+        keyboard.onFocus(7);
+        keyboard.onFieldRect(6554, 13107, 32768, 19661); // 0.1 to 0.5 across, 0.2 to 0.3 down
+        assertFalse("it just got the focus", keyboard.onlyMoved(1_000));
+        keyboard.onFocus(7);
+        assertTrue("nobody tapped", keyboard.onlyMoved(1_000));
+
+        keyboard.tapped(0.3f, 0.25f, 1_000);
+        assertFalse(keyboard.onlyMoved(1_000 + HostKeyboard.INPUT_WINDOW_MS));
+        assertTrue("long ago", keyboard.onlyMoved(1_001 + HostKeyboard.INPUT_WINDOW_MS));
+        keyboard.tapped(0.3f, 0.35f, 1_000);
+        assertTrue("beside it", keyboard.onlyMoved(1_000));
+        keyboard.tapped(Float.NaN, Float.NaN, 1_000);
+        assertFalse("the PC's pointer can be on it", keyboard.onlyMoved(1_000));
+        keyboard.forgetTap();
+        assertTrue(keyboard.onlyMoved(1_000));
+
+        keyboard.onFieldRect(-1, -1, -1, -1);
+        assertFalse("a host that sends no place", keyboard.onlyMoved(1_000));
+        keyboard.onFieldRect(6554, 13107, 32768, 19661);
+        keyboard.onLower();
+        keyboard.onFocus(7);
+        keyboard.onFieldRect(6554, 13107, 32768, 19661);
+        assertFalse("it was gone meanwhile", keyboard.onlyMoved(1_000));
+        keyboard.onFocus(8);
+        assertFalse("another field", keyboard.onlyMoved(1_000));
+        keyboard.onFocus(0);
+        keyboard.onFocus(0);
+        assertFalse("a host that names no field", keyboard.onlyMoved(1_000));
+    }
+
+    // A window behind, taken by its title bar: its field is heard of only in mid-drag.
+    @Test
+    public void aFieldHeardOfAfterADragStaysClosedUnlessTheDragStayedOnIt() {
+        keyboard.onPress(0.15f, 1_000);
+        keyboard.onDrag(0.3f, 0.15f, 0.3f, 0.5f);
+        heardOf(7);
+        assertTrue("dragged down from above it", keyboard.onlyMoved(1_100));
+        keyboard.onDrag(0.3f, 0.25f, 0.3f, 0.1f);
+        heardOf(8);
+        assertTrue("dragged up: the field came to where the finger pressed", keyboard.onlyMoved(1_100));
+        keyboard.onDrag(0.2f, 0.25f, 0.4f, 0.25f);
+        heardOf(9);
+        assertFalse("text selected in it", keyboard.onlyMoved(1_100));
+        keyboard.onDrag(Float.NaN, Float.NaN, Float.NaN, Float.NaN);
+        heardOf(10);
+        assertTrue("on the trackpad", keyboard.onlyMoved(1_100));
+        keyboard.onFieldRect(-1, -1, -1, -1);
+        assertFalse("a host that sends no place", keyboard.onlyMoved(1_100));
+        keyboard.onPress(0.5f, 2_000);
+        heardOf(11);
+        assertFalse("a new press that is no drag", keyboard.onlyMoved(2_100));
+        keyboard.onDrag(0.3f, 0.15f, 0.3f, 0.5f);
+        keyboard.onInput(3_000);
+        heardOf(12);
+        assertFalse("a key since the drag", keyboard.onlyMoved(3_100));
+    }
+
+    @Test
+    public void onlyANewFieldBesideTheFingerWaitsForItToLift() {
+        heardOf(7);
+        assertTrue("on the title bar", keyboard.waitsForLift(0.3f, 0.15f, false));
+        assertFalse("on the field", keyboard.waitsForLift(0.3f, 0.25f, false));
+        assertTrue("on the trackpad", keyboard.waitsForLift(Float.NaN, Float.NaN, false));
+        heardOf(7);
+        assertFalse("it had the focus before", keyboard.waitsForLift(0.3f, 0.15f, false));
+        assertTrue("told of twice under one finger", keyboard.waitsForLift(0.3f, 0.15f, true));
+        heardOf(8);
+        assertFalse("another field, under the finger", keyboard.waitsForLift(0.3f, 0.25f, true));
+        keyboard.onFieldRect(-1, -1, -1, -1);
+        assertFalse("a host that sends no place", keyboard.waitsForLift(0.3f, 0.15f, false));
+    }
+
+    private void heardOf(int element) {
+        keyboard.onFocus(element);
+        keyboard.onFieldRect(6554, 13107, 32768, 19661); // 0.1 to 0.5 across, 0.2 to 0.3 down
+    }
+
     @Test
     public void aTapFindsTheFocusedFieldOnlyInsideItAndNotOnceTheUserClosedIt() {
-        assertEquals("no field", 0, keyboard.tapped(0.5f, 0.5f));
+        assertEquals("no field", 0, keyboard.tapped(0.5f, 0.5f, 1_000));
         keyboard.onFocus(7);
-        assertEquals("a host that sends no place", 0, keyboard.tapped(0.5f, 0.5f));
+        assertEquals("a host that sends no place", 0, keyboard.tapped(0.5f, 0.5f, 1_000));
         keyboard.onFieldRect(-1, -1, -1, -1);
-        assertEquals(0, keyboard.tapped(0f, 0f));
+        assertEquals(0, keyboard.tapped(0f, 0f, 1_000));
         keyboard.onFieldRect(6554, 13107, 32768, 19661); // 0.1 to 0.5 across, 0.2 to 0.3 down
-        assertEquals(7, keyboard.tapped(0.3f, 0.25f));
+        assertEquals(7, keyboard.tapped(0.3f, 0.25f, 1_000));
         assertTrue(keyboard.isFocused(7));
         for (float[] beside : new float[][] {{0.05f, 0.25f}, {0.55f, 0.25f}, {0.3f, 0.15f}, {0.3f, 0.35f}}) {
-            assertEquals(0, keyboard.tapped(beside[0], beside[1]));
+            assertEquals(0, keyboard.tapped(beside[0], beside[1], 1_000));
         }
 
         keyboard.onVisibility(true, 1_000);
-        assertEquals("its keyboard is open", 0, keyboard.tapped(0.3f, 0.25f));
+        assertEquals("its keyboard is open", 0, keyboard.tapped(0.3f, 0.25f, 1_000));
         keyboard.onVisibility(false, 2_000);
-        assertEquals("the user closed it here", 0, keyboard.tapped(0.3f, 0.25f));
+        assertEquals("the user closed it here", 0, keyboard.tapped(0.3f, 0.25f, 1_000));
 
         keyboard.onFocus(8);
         keyboard.onFieldRect(6554, 13107, 32768, 19661);
-        assertEquals(8, keyboard.tapped(0.3f, 0.25f));
+        assertEquals(8, keyboard.tapped(0.3f, 0.25f, 1_000));
         assertFalse(keyboard.isFocused(7));
         keyboard.onLower();
         assertFalse(keyboard.isFocused(8));
-        assertEquals(0, keyboard.tapped(0.3f, 0.25f));
+        assertEquals(0, keyboard.tapped(0.3f, 0.25f, 1_000));
         keyboard.onFocus(9);
-        assertEquals("the place went with the field", 0, keyboard.tapped(0.3f, 0.25f));
+        assertEquals("the place went with the field", 0, keyboard.tapped(0.3f, 0.25f, 1_000));
     }
 
     @Test

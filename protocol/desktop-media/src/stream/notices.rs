@@ -450,11 +450,20 @@ impl Streaming {
             && (self.pads_focused() || self.settings.background_controllers)
             && pads.mouse_active()
         {
-            self.session
-                .input(|q| self.controller_mouse_active = pads.update_mouse(q));
+            pads.set_mouse_lines(self.mouse_lines());
+            let points = self.stick_may_point();
+            let mut active = false;
+            self.session.input(|q| {
+                active = self
+                    .direct_motion
+                    .with_stick(points, |stick| pads.update_mouse(stick, q));
+            });
+            self.controller_mouse_active = active;
             let now = Instant::now();
             self.controller_mouse_next_tick = pads.mouse_next_tick_in(now).map(|due| now + due);
         }
+        let moved = pads.take_mouse_moves();
+        self.note_stick_moves(self.controller_mouse_active.then_some(moved));
     }
 
     pub(super) fn control_event(&mut self, event: ControlEvent, pads: &mut Gamepads) {

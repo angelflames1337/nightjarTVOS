@@ -32,7 +32,7 @@ import java.util.function.Supplier;
  */
 public final class StreamMenu {
     public enum Item {
-        KEYBOARD, PC_KEYBOARD, OVERLAY, MICROPHONE, NIGHT_MODE, HEADPHONE_SURROUND, PARTY_MIX,
+        KEYBOARD, PC_KEYBOARD, SYSTEM_KEYS, OVERLAY, MICROPHONE, NIGHT_MODE, HEADPHONE_SURROUND, PARTY_MIX,
         AUDIO_HAPTICS, MIC_INPUT_DEVICE, WAVEFORM_HAPTICS,
         TOUCH_MODE, MOUSE_CURSOR, CONTROLLER_MOUSE, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, MIC_BUTTON, MENU_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS,
         VIDEO_SCALING, COLOR_LUT, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, MAGNIFIER, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
@@ -109,6 +109,8 @@ public final class StreamMenu {
         /** Keeps that bitrate for the next streams. */
         public Runnable startBitrateKeep;
         public boolean canSendInput = true;
+        /** Whether the system keys go to the PC; null where the row is left out (no keyboard, a TV). */
+        public Boolean systemKeys;
         public boolean microphoneOffered, microphoneMuted;
         /** Client-side audio-to-haptics live sheet availability and active state. */
         public boolean audioHapticsAvailable, audioHapticsEnabled;
@@ -131,6 +133,10 @@ public final class StreamMenu {
         public int overlayOpacity = PerformanceOverlay.OPACITY_DEFAULT;
         /** Shows and saves an opacity the slider moved to, at once; null leaves the slider out. */
         public java.util.function.IntConsumer overlayOpacityChange;
+        /** The overlay's size in percent, 0 for Automatic, for the slider beside its opacity. */
+        public int overlaySize;
+        /** Shows and saves a size the slider moved to, at once; null leaves the slider out. */
+        public java.util.function.IntConsumer overlaySizeChange;
         /** Opens the 4-style / per-metric / HDR-contrast HUD customization dialog. */
         public Runnable overlayCustomize;
         /** False while video plays on an external display and this device is the touchpad. */
@@ -266,7 +272,7 @@ public final class StreamMenu {
 
         /** Quick toggles change in place; everything else closes the menu or opens a page. */
         public boolean keepsMenuOpen() {
-            return item == Item.OVERLAY || item == Item.MICROPHONE || item == Item.NIGHT_MODE
+            return item == Item.SYSTEM_KEYS || item == Item.OVERLAY || item == Item.MICROPHONE || item == Item.NIGHT_MODE
                     || item == Item.HEADPHONE_SURROUND || item == Item.COLOR_LUT
                     || item == Item.PRIVACY_CURTAIN || item == Item.STREAM_MUTE || item == Item.FRAME_GENERATION;
         }
@@ -872,13 +878,23 @@ public final class StreamMenu {
         view.setFirstAction(rows.get(firstFocus(list)));
     }
 
-    // The overlay's page: its modes, the opacity slider under them while the overlay shows, then the rest.
+    // The overlay's page: its modes, the size and opacity sliders under them while the overlay shows, then the rest.
     private void renderOverlay(Options o) {
         List<Entry> list = overlayPage(o);
         entries = new ArrayList<>(list);
         List<Entry> modes = new ArrayList<>(), rest = new ArrayList<>();
         for (Entry entry : list) (entry.section == Section.OVERLAY_STYLE ? modes : rest).add(entry);
         addRows(modes);
+        if (o.overlayShown && o.overlaySizeChange != null) {
+            android.content.Context context = dock.getContext();
+            StepSlider slider = OverlaySizeSlider.inline(context, o.overlaySize);
+            TextView shown = view.addSliderCard(activity.getString(R.string.overlay_size_section),
+                    OverlaySizeSlider.text(context, OverlaySizeSlider.position(context, o.overlaySize)), slider);
+            slider.setOnPositionChangeListener((bar, position) -> {
+                shown.setText(OverlaySizeSlider.text(context, position));
+                o.overlaySizeChange.accept(OverlaySizeSlider.percent(context, position));
+            });
+        }
         if (o.overlayShown && o.overlayOpacityChange != null) {
             StepSlider slider = OverlayOpacitySlider.inline(dock.getContext(), o.overlayOpacity);
             TextView shown = view.addSliderCard(activity.getString(R.string.overlay_opacity_section),

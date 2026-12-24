@@ -484,6 +484,7 @@ final class MediaCodecFramePresenter {
         r.recovery.noteOutput(ptsUs);
         r.reconfigure.noteOutput(ptsUs);
         r.vulkanHelper.recordFrameWarpPts(index, ptsUs);
+        r.writtenTimes.gaveOut(index, outputNs);
         long decodeNs = r.frameLatencyStats.onDecoderOutput(index, ptsUs, outputNs);
         KeyframeSafetyNet safetyNet = r.keyframeSafetyNet;
         if (safetyNet == null) return;
@@ -853,7 +854,7 @@ final class MediaCodecFramePresenter {
                 releaseOutputFrame(lastIndex, displayAtNs);
                 // A codec handoff may block past the latch. Report the time the frame was
                 // ready to submit, before that wait, just as on the Choreographer path.
-                if (!exceedsRefresh && !fastVsyncPaced) r.vsyncPacer.reportPhaseSlack(releaseNs);
+                if (!exceedsRefresh && !fastVsyncPaced) r.vsyncPacer.reportPhaseSlack(releaseNs, 0);
             }
         }
         // Artemis counts the frame it presents. Its decode time ended when the
@@ -930,7 +931,9 @@ final class MediaCodecFramePresenter {
     void dropForDisplayQueue(int index, long nowNs) {
         r.frameLatencyStats.onOutputDropped(index, "display_queue", nowNs, reportsRenderTimes());
         r.videoDecoder.releaseOutputBuffer(index, false);
-        resetSlotsAfterDrop();
+        // Smoothest planned this output already. Its refresh stays empty, so the queue moves up by one, and the
+        // reserve the next outputs count on stays.
+        if (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS) resetSlotsAfterDrop();
     }
 
     private void resetSlotsAfterDrop() {
@@ -947,6 +950,7 @@ final class MediaCodecFramePresenter {
             int stale;
             synchronized (r.outputBufferQueue) {
                 stale = r.outputBufferQueue.poll();
+                if (stale != IntRing.EMPTY) r.bunches.emptied();
             }
             if (stale == IntRing.EMPTY) return;
             r.frameLatencyStats.onOutputDropped(stale, "pace_switch", r.nowNs(), reportsRenderTimes());
@@ -955,22 +959,45 @@ final class MediaCodecFramePresenter {
     }
 
     void queueOutputForDisplay(int lastIndex, long lastPtsUs) {
-        // Discard the oldest buffer if we've exceeded our limit (producer side, since consumer may lag).
-        int queueLimit = 1;
-        int droppedIndex;
+        // Discard the oldest buffers if we've exceeded our limit (producer side, since consumer may lag).
+        int droppedIndex = IntRing.EMPTY, secondDroppedIndex = IntRing.EMPTY;
+        boolean inBunches, wasInBunches, mayWait = r.bunchesEnabled && r.outputBufferQueueLimit > 1;
         synchronized (r.outputBufferQueue) {
-            droppedIndex = r.outputBufferQueue.size() >= queueLimit ?
-                    r.outputBufferQueue.poll() : IntRing.EMPTY;
+            wasInBunches = r.bunches.inBunches();
+            int room = r.bunches.queued(r.nowNs(),
+                    r.vsyncPacer.cachedFrameIntervalNs(r.streamFrameRateMilliHz));
+            inBunches = r.bunches.inBunches();
+            // A decoder with few outputs keeps one place, whatever the line does.
+            int queueLimit = mayWait ? room : 1;
+            int waiting = r.outputBufferQueue.size();
+            if (waiting >= queueLimit) droppedIndex = r.outputBufferQueue.poll();
+            // The second place closed while two waited: the newest output goes on alone.
+            if (waiting > queueLimit) secondDroppedIndex = r.outputBufferQueue.poll();
             r.outputBufferQueue.add(lastIndex);
+        }
+        if (inBunches != wasInBunches) {
+            LimeLog.info(inBunches ? "Pictures come in bunches: Balanced " +
+                    (mayWait ? "lets a second one wait" : "still keeps only the newest") :
+                    "Pictures come evenly again");
+            if (mayWait && !inBunches) r.vsyncPacer.restartTurns();
         }
         // Publish replacement before releasing old output so the display callback finds it immediately.
         if (droppedIndex != IntRing.EMPTY) {
-            r.frameLatencyStats.onOutputDropped(droppedIndex, "replaced", r.nowNs(), reportsRenderTimes());
-            r.videoDecoder.releaseOutputBuffer(droppedIndex, false);
+            try {
+                dropReplaced(droppedIndex);
+            } finally {
+                // Neither is in a list any more: one the decoder doesn't get back now is lost to it.
+                if (secondDroppedIndex != IntRing.EMPTY) dropReplaced(secondDroppedIndex);
+            }
         } else {
             // Artemis counts a queued frame unless queuing it dropped an older one.
             r.frameLatencyStats.onArtemisDecodeCounted(lastPtsUs);
         }
+    }
+
+    private void dropReplaced(int index) {
+        r.frameLatencyStats.onOutputDropped(index, "replaced", r.nowNs(), reportsRenderTimes());
+        r.videoDecoder.releaseOutputBuffer(index, false);
     }
 
     boolean reportsRenderTimes() {
@@ -1019,6 +1046,7 @@ final class MediaCodecFramePresenter {
     };
 
     private void releaseOutputFrameImmediate(int index, boolean zeroTimestamp) {
+        r.writtenTimes.handedOver(index, r.nowNs(), 0, r.latencyHandler);
         if (zeroTimestamp) {
             // Opt-in GPU Raw immediate release: bypasses future vsync timestamp gating.
             r.videoDecoder.releaseOutputBuffer(index, 0L);
@@ -1034,6 +1062,7 @@ final class MediaCodecFramePresenter {
         } else if (current == null && presentationTimeNs == 0L) {
             // Passing 0L to releaseOutputBuffer(int, long) stamps an epoch-0 timestamp, which
             // suppresses OnFrameRenderedListener and pacing on Qualcomm C2 (Rubylight #176).
+            r.writtenTimes.handedOver(index, r.nowNs(), 0, r.latencyHandler);
             r.videoDecoder.releaseOutputBuffer(index, true);
         } else {
             // Bluetooth A/V sync: the stream-latched constant shift of the shown frame's presentation
@@ -1042,6 +1071,7 @@ final class MediaCodecFramePresenter {
             // computed; only SurfaceFlinger presentation moves, by the same amount for every frame.
             // The epoch-0 branch above is reached before this, so that fallback is never shifted.
             long shiftedNs = AvSyncOffset.shiftedPresentationNs(presentationTimeNs);
+            if (current == null) r.writtenTimes.handedOver(index, r.nowNs(), shiftedNs, r.latencyHandler);
             r.videoDecoder.releaseOutputBuffer(index, current == null ? shiftedNs :
                     current.needsPts() ? current.releaseFrame(shiftedNs, r.vulkanHelper.frameWarpPtsUs(index)) :
                             current.releaseFrame(shiftedNs));

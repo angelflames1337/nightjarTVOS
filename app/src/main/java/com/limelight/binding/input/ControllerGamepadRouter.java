@@ -829,6 +829,7 @@ final class ControllerGamepadRouter {
         int flags = ControllerMouseTick.compute(
                 context.leftStickX, context.leftStickY, context.rightStickX, context.rightStickY,
                 scrollStickMode, fixedStep, handler.prefConfig.mouseEmulationSensitivity,
+                handler.gestures != null ? handler.gestures.controllerMouseLines() : 0,
                 context.mouseTickFloatOut);
         if ((flags & 1) != 0) {
             short dx;
@@ -873,7 +874,7 @@ final class ControllerGamepadRouter {
 
     private void sendMouseMove(short dx, short dy) {
         handler.conn.sendMouseMove(dx, dy);
-        if (handler.gestures != null) handler.gestures.onControllerMouseMove();
+        if (handler.gestures != null) handler.gestures.onControllerMouseMove(dx, dy);
     }
 
     void toggleMouseEmulation(ControllerHandler.GenericControllerContext context) {

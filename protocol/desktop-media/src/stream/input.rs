@@ -1,36 +1,12 @@
 //! Keyboard, mouse, touch and controller events while streaming.
 
 use super::*;
-use nightjar_core::input::queue::{InputKind, LATE_INPUT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyInput {
     pub(super) code: u16,
     pub(super) modifiers: u8,
     pub(super) flags: u8,
-}
-
-/// What a player did with an event, and its age, when it waited long enough to be felt: for the
-/// log a problem report carries. An event without a time of its own has none.
-pub(super) fn late_event(
-    kind: SDL_EventType,
-    at_ns: u64,
-    now_ns: u64,
-) -> Option<(InputKind, Duration)> {
-    let kind = match kind {
-        SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => InputKind::Key,
-        SDL_EVENT_TEXT_INPUT => InputKind::Text,
-        SDL_EVENT_MOUSE_MOTION => InputKind::MouseMove,
-        SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => InputKind::MouseButton,
-        SDL_EVENT_MOUSE_WHEEL => InputKind::Wheel,
-        SDL_EVENT_GAMEPAD_AXIS_MOTION
-        | SDL_EVENT_GAMEPAD_BUTTON_DOWN
-        | SDL_EVENT_GAMEPAD_BUTTON_UP => InputKind::Controller,
-        SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_MOTION => InputKind::Touch,
-        _ => return None,
-    };
-    let age = Duration::from_nanos(now_ns.saturating_sub(at_ns));
-    (at_ns != 0 && age >= LATE_INPUT).then_some((kind, age))
 }
 
 /// Swaps macOS Command (`LGUI`/`RGUI`) and Option (`LALT`/`RALT`) scancodes and held modifier
@@ -267,6 +243,7 @@ impl Streaming {
                 && !self.plan.mic_only
                 && (pads_focused || self.settings.background_controllers),
             pads_local_actions: local_controller_action_allowed(pads_focused),
+            stick_points: self.stick_may_point(),
         }
     }
 
@@ -280,14 +257,15 @@ impl Streaming {
             || self.radial_wheel_visible
             || self.floating_button_enabled()
             || self.lens_reads_texture();
-        let auto_acts = self.mouse_auto.as_ref().is_some_and(|auto| {
-            auto.warp_echo.is_some() || auto.policy.awaiting_relative(recovery::now_ms())
-        });
+        let auto_acts = self
+            .mouse_auto
+            .as_ref()
+            .is_some_and(|auto| auto.policy.awaiting_relative(recovery::now_ms()));
         // iOS reads clicks for its text fields as well.
         if cfg!(target_os = "ios")
             || ours_under_it
             || auto_acts
-            || !self.direct_motion.sc26_pending_warps().is_empty()
+            || self.direct_motion.pending_warps().expected(Instant::now())
         {
             return None;
         }
@@ -344,16 +322,16 @@ impl Streaming {
         renderer: *mut SDL_Renderer,
         pads: &mut Gamepads,
     ) {
-        // SAFETY: every event starts with its type and timestamp, on SDL's clock.
-        let (kind, at, now) = unsafe {
-            (
-                SDL_EventType(event.r#type),
-                event.common.timestamp,
-                SDL_GetTicksNS(),
-            )
-        };
-        if let Some((kind, age)) = late_event(kind, at, now) {
-            self.session.input(|q| q.note_arrival(kind, age));
+        // SAFETY: every event starts with its type; SDL is up.
+        let (kind, now) = unsafe { (SDL_EventType(event.r#type), SDL_GetTicksNS()) };
+        let pointer = pointer_goes_out(self.captured, self.focused) && !self.menu_visible;
+        let pads_out = !self.menu_visible
+            && (self.pads_focused() || self.settings.background_controllers)
+            && self.sends_controllers();
+        if late_input::waited_for_the_pc(kind, direct_motion::sent(event), pointer, pads_out)
+            && let Some((kind, waited)) = self.lateness.late(event, now)
+        {
+            self.session.input(|q| q.note_arrival(kind, waited));
         }
         self.handle_event(event, window, renderer, pads);
         // Automatic mouse mode: motion queued behind this click as relative input started.
@@ -453,6 +431,14 @@ impl Streaming {
                     #[cfg(target_os = "macos")]
                     self.direct_motion.set_mac_system_keys(window, false);
                     self.focused = false;
+                    if system_keys::masks_release(
+                        !self.system_keys(),
+                        self.lone_modifier,
+                        false,
+                        self.focus_gained_at,
+                    ) {
+                        self.mask_lone_modifier();
+                    }
                     self.audio_follows_focus(false);
                     self.raise_all_keys_with_pad_mask(pads.active_mask());
                     self.controllers_lost(pads);
@@ -467,6 +453,7 @@ impl Streaming {
                 }
                 SDL_EVENT_WINDOW_FOCUS_GAINED => {
                     self.focused = true;
+                    self.focus_gained_at = event.window.timestamp;
                     // The player may come from the system's touch settings.
                     self.taps_kept = finger_taps::system_keeps_taps();
                     self.audio_follows_focus(true);
@@ -494,10 +481,6 @@ impl Streaming {
                         return;
                     }
                     if self.absolute {
-                        // Automatic mouse mode: a warp's own motion is never sent.
-                        if self.drop_warp_echo(m.x, m.y) {
-                            return;
-                        }
                         self.direct_motion.note_human_motion();
                         // The PC hid, locked or keeps re-centring its cursor: relative input
                         // starts before this motion goes, and it goes as relative motion, with
@@ -1202,14 +1185,18 @@ impl Streaming {
         });
     }
 
-    fn send_absolute_position(&mut self, sent: (i16, i16, i16, i16)) {
+    pub(super) fn send_absolute_position(&mut self, sent: (i16, i16, i16, i16)) {
         self.note_filter_positions();
         let (rx, ry, sw, sh) = sent;
         let queued = self
             .session
             .input(|q| q.send_mouse_position(rx, ry, sw, sh).is_ok());
-        if let Some(auto) = self.mouse_auto.as_mut().filter(|_| queued) {
-            let (x_norm, y_norm) = mouse_mode::sent_norm(sent);
+        if !queued {
+            return;
+        }
+        let (x_norm, y_norm) = mouse_mode::sent_norm(sent);
+        self.direct_motion.stick_goes_on_from((x_norm, y_norm));
+        if let Some(auto) = self.mouse_auto.as_mut() {
             auto.policy.note_sent(x_norm, y_norm);
         }
     }
@@ -1264,9 +1251,11 @@ impl Streaming {
                 code,
                 k.down,
                 self.direct_motion.is_sent_key_down(code),
-            ) && self.captured
-                && self.focused
-            {
+            ) {
+                self.lone_modifier = system_keys::lone_after_press(code, k.timestamp);
+                if !self.captured || !self.focused {
+                    return;
+                }
                 self.text_field.key_down(text_field::types(k.key, k.r#mod));
             }
             return;
@@ -1354,6 +1343,10 @@ impl Streaming {
                     } else {
                         tr("Mouse: captured for games")
                     });
+                    return;
+                }
+                Some(Action::SystemKeys) if self.system_keys_offered() => {
+                    self.toggle_system_keys(window);
                     return;
                 }
                 // While automatic mouse mode runs: its mode locked, or automatic again. Otherwise
@@ -1456,7 +1449,20 @@ impl Streaming {
         ) {
             return;
         }
+        if !k.down
+            && system_keys::lone_after_press(code, 0).is_some()
+            // SAFETY: a live window.
+            && system_keys::masks_release(
+                !self.system_keys(),
+                self.lone_modifier,
+                unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 },
+                self.focus_gained_at,
+            )
+        {
+            self.mask_lone_modifier();
+        }
         if k.down {
+            self.lone_modifier = system_keys::lone_after_press(code, k.timestamp);
             self.keys_down.insert(code);
             self.text_field.key_down(text_field::types(k.key, k.r#mod));
         } else {

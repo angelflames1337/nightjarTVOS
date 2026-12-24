@@ -19,6 +19,7 @@ use sdl3_sys::everything::*;
 pub use crate::gamepad_types::*;
 
 mod arbitration;
+mod arrival;
 mod audio;
 mod controls;
 pub(crate) mod pad;
@@ -89,6 +90,8 @@ pub struct Gamepads {
     analog_scrolling: crate::config::AnalogScrolling,
     mouse_fixed_step: bool,
     mouse_emulation_sensitivity: u32,
+    /// The picture's lines the controller mouse's speed goes by ([`Self::set_mouse_lines`]).
+    mouse_lines: i32,
     touchpad_as_mouse: bool,
     disable_rumble: bool,
     rumble_feel: nightjar_policy::rumble::RumbleFeel,
@@ -144,6 +147,9 @@ pub struct Gamepads {
     deck_imu_sending: bool,
     #[cfg(test)]
     assign_slots_calls: usize,
+    /// The lines logged for controllers and joysticks that connected ([`arrival`]).
+    #[cfg(test)]
+    arrivals: Vec<String>,
     /// Windows only: `SDL_INIT_GAMEPAD` temporarily shut down while a USB forwarding open/import
     /// runs so SDL HIDAPI/DirectInput handles cannot block `usbipd-win` (`#213`), alongside
     /// bystander pads to restore silently once opening finishes.
@@ -548,8 +554,8 @@ impl Gamepads {
         None
     }
 
-    /// Opens a newly attached gamepad. One that SDL cannot open, or one past the [`MAX_PADS`]
-    /// the host takes, is logged and left out, and the caller tells the user.
+    /// Opens a newly attached gamepad and logs it. One that SDL cannot open, or one past the
+    /// [`MAX_PADS`] the host takes, is logged and left out, and the caller tells the user.
     pub fn added(&mut self, id: SDL_JoystickID) -> Result<(), NotOpened> {
         if self.pads.iter().any(|p| p.id == id) {
             return Ok(());
@@ -679,6 +685,7 @@ impl Gamepads {
             deck_imu: None,
             rumble_failed: false,
         });
+        self.note_connected();
         self.note_opened(id);
         self.assign_slots();
         Ok(())

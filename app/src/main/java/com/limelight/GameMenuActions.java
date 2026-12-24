@@ -457,8 +457,7 @@ final class GameMenuActions {
         options.quickSuspendOffered = hostActions.quickSuspend.offered();
         options.quickSuspendPaused = hostActions.quickSuspend.paused();
         options.splitScreenOffered = game.app.getRole() == com.limelight.nvstream.http.NvApp.Role.STREAM && !DualScreen.isSecond(game.getIntent())
-                && game.externalPresentation == null
-                && (splitSide() != null ? !splitSide().split.alone() : GameSplitSide.available(game) && anotherPcOffered());
+                && game.externalPresentation == null && splitScreenOffered(GameSplitSide.available(game));
         options.split = splitSide() != null && !splitSide().split.alone() ? splitSide().splitOptions() : null;
         options.micButtonAvailable = game.micButton != null;
         options.micButtonShown = game.micButton != null && game.prefConfig.micButton;
@@ -476,6 +475,8 @@ final class GameMenuActions {
         options.overlayShown = game.prefConfig.enablePerfOverlay;
         options.overlayMode = game.overlayMode;
         options.overlayPosition = game.overlayCorner.key;
+        options.overlaySize = game.prefConfig.overlaySize;
+        options.overlaySizeChange = game.overlays::setPerformanceOverlaySize;
         options.overlayOpacity = game.prefConfig.overlayOpacity;
         options.overlayOpacityChange = game.overlays::setPerformanceOverlayOpacity;
         options.overlayCustomize = () -> {
@@ -491,6 +492,7 @@ final class GameMenuActions {
         boolean isTv = (game.getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_TYPE_MASK)
                 == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+        options.systemKeys = !isTv && game.keyboardInput.hasHardwareKeyboard() ? game.sendsSystemKeys() : null;
         if (!isTv && options.onscreenControls && game.onscreenControlsShown()
                 && com.limelight.binding.input.pad.PadNamedPresets.hasAny(game)) {
             options.activePadPresetName = game.modernController != null
@@ -575,6 +577,7 @@ final class GameMenuActions {
     /** The quick toggles change in place and leave the menu open; false for every other item. */
     private boolean switchInPlace(com.limelight.ui.StreamMenu.Item item) {
         switch (item) {
+            case SYSTEM_KEYS: game.lifecycle.toggleSystemKeys(); return true;
             case OVERLAY: game.overlays.togglePerformanceOverlay(); return true;
             case COLOR_LUT: if (game.decoderRenderer != null) game.decoderRenderer.toggleColorLutSession(); return true;
             case MICROPHONE: hostActions.toggleMicrophoneMute(); return true;
@@ -952,7 +955,7 @@ final class GameMenuActions {
     // The saved PCs are a file: they are read beside the stream, and the menu shows the offer once it knows.
     // Returns the thread that reads, for its test; null when there is nothing left to read.
     Thread readOtherPcs() {
-        if (anotherPairedPc != null || readingOtherPcs || splitSide() != null) return null;
+        if (anotherPairedPc != null || readingOtherPcs || inSplit()) return null;
         readingOtherPcs = true;
         String here = game.getIntent().getStringExtra(Game.EXTRA_PC_UUID);
         android.content.Context context = game.getApplicationContext();
@@ -966,6 +969,16 @@ final class GameMenuActions {
         }, "Split screen PCs");
         reader.start();
         return reader;
+    }
+
+    /** A side of a split screen that still plays; the side left when the other ended is a stream of its own again. */
+    private boolean inSplit() {
+        return splitSide() != null && !splitSide().split.alone();
+    }
+
+    /** The menu has "Split screen" in a split screen, and wherever a second PC can be added. {@code available}: the device can. */
+    boolean splitScreenOffered(boolean available) {
+        return inSplit() || available && anotherPcOffered();
     }
 
     boolean anotherPcOffered() {
@@ -988,8 +1001,11 @@ final class GameMenuActions {
     }
 
     /** Split screen from the stream menu: a second PC beside this one, which keeps its game on the first side. */
-    private void showSplitScreen() {
-        if (splitSide() != null) return;
+    void showSplitScreen() {
+        if (splitSide() != null) {
+            if (splitSide().split.alone()) startAsItsOwnStream();
+            return;
+        }
         android.content.ServiceConnection link = new android.content.ServiceConnection() {
             @Override
             public void onServiceConnected(android.content.ComponentName name, android.os.IBinder service) {
@@ -1017,7 +1033,7 @@ final class GameMenuActions {
                         stream.getIntExtra(Game.EXTRA_PORT, com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT),
                         stream.getIntExtra(Game.EXTRA_HTTPS_PORT, 0));
                 SplitScreenSetup.showBeside(game, saved, stream.getStringExtra(Game.EXTRA_UNIQUEID), manager,
-                        pc, game.app, this::leaveForSplitScreen, this::unbind);
+                        pc, game.app, GameMenuActions.this::leaveForSplitScreen, this::unbind);
             }
 
             private void unbind() {
@@ -1025,17 +1041,30 @@ final class GameMenuActions {
                 if (!game.isDestroyed()) game.unbindService(this);
             }
 
-            private void leaveForSplitScreen() {
-                // The game keeps running on the PC: the first side resumes it in its half.
-                if (game.connected && game.conn != null) game.conn.announceDisconnect();
-                game.finish();
-            }
-
             @Override
             public void onServiceDisconnected(android.content.ComponentName name) {}
         };
         game.bindService(new android.content.Intent(game, com.limelight.computers.ComputerManagerService.class), link,
                 android.content.Context.BIND_AUTO_CREATE);
+    }
+
+    /** Ends the stream for split screen to start in its place: the game keeps running, a muted microphone stays muted. */
+    void leaveForSplitScreen() {
+        game.streamRecovery.rememberMicrophoneMute();
+        if (game.connected && game.conn != null) game.conn.announceDisconnect();
+        game.finish();
+    }
+
+    /**
+     * The side left of a split screen runs in a process of its own, which the setup can't ask PCs from: the game keeps
+     * running, the stream starts again as any stream does, and that one opens the setup once it plays.
+     */
+    private void startAsItsOwnStream() {
+        game.streamRecovery.rememberMicrophoneMute();
+        android.content.Intent own = SplitScreen.ownStream(game.getIntent());
+        if (game.connected && game.conn != null) game.conn.announceDisconnect();
+        game.finish();
+        com.limelight.utils.ServerHelper.startOwnStream(game, own);
     }
 
     /**

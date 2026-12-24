@@ -245,6 +245,20 @@ public final class TrackpadPointer {
         syncCursor();
     }
 
+    /** The controller mouse moved the PC's cursor beside the physical mouse (automatic mouse mode). */
+    public void noteStickMove(int dx, int dy) {
+        noteOtherPointer();
+        if (automatic != null) automatic.stickMoved(SystemClock.uptimeMillis(), dx, dy);
+    }
+
+    /**
+     * Whether the controller mouse is known to move a desktop's pointer, as the PC reports its cursor in automatic
+     * mouse mode. False where nothing is reported: a stick may turn a game's view there.
+     */
+    public boolean stickMovesDesktop() {
+        return automatic != null && automatic.stickMovesDesktop(SystemClock.uptimeMillis());
+    }
+
     /** A finger or a controller moves the PC's cursor beside the physical mouse (automatic mouse mode). */
     public void noteOtherPointer() {
         otherPointerUntilMs = SystemClock.uptimeMillis() + OTHER_POINTER_MS;

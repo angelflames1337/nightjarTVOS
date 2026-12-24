@@ -132,6 +132,15 @@ pub(super) fn pipeline_rates_line(report: &PipelineRatesReport) -> String {
     )
 }
 
+/// How long the PC's graphics card still drew a picture after the stream took it: a wait inside
+/// the encode time that is long while the card is full. `None` where the host does not
+/// time it.
+pub(super) fn drawing_wait_line(report: &PipelineRatesReport) -> Option<String> {
+    let ms = |us: u32| (us != UNKNOWN).then(|| format!("{:.1}", f64::from(us) / 1000.0));
+    let (half, most) = (ms(report.drawing_p50_us)?, ms(report.drawing_p95_us)?);
+    Some(trf("50% under {} ms, 95% under {} ms", &[&half, &most]))
+}
+
 /// The line logged when any session ends: what the decoder was given, and the frames lost
 /// before the picture (skipped because the decoder had newer ones waiting, over the decoder
 /// queue, or replaced by a newer one before they were due).
@@ -295,7 +304,8 @@ fn is_software_decoder_name(name: &str) -> bool {
 }
 
 /// Local enqueue-to-input wait is useful decoder telemetry. Desktop has
-/// no measurement of network queueing above a recent minimum.
+/// no measurement of network queueing above a recent minimum. The chip's own time
+/// (`Counters::chip`) is not judged here: it holds the wait behind other pictures.
 fn decoder_stats(timing: &pipeline::DecodeWindow, decode_ms: Option<f32>) -> Stats {
     Stats {
         decode_ms,
@@ -324,6 +334,7 @@ impl Streaming {
         let shared = Arc::clone(&self.shared);
         let c = &shared.counters;
         let (decode_us_total, now_samples) = c.decode_totals();
+        let chip = c.chip.take(elapsed.as_micros() as u64);
         let now = (
             // The frames that arrived for the decoder: the ones it skipped for a newer frame too.
             stats.frames_submitted + stats.frames_skipped,
@@ -491,6 +502,9 @@ impl Streaming {
                 if now.3 > last.3 { ", errors" } else { "" }
             ),
         ));
+        if let Some(chip) = &chip {
+            lines.push(("Decoded by the chip".into(), chip.line()));
+        }
         if decoder_drops > 0 {
             lines.push((
                 "Decoder drops".into(),
@@ -602,7 +616,7 @@ impl Streaming {
         // With the Automatic mouse mode setting: the mode it is in, locked, or why it is not.
         let mouse_line = self.mouse_overlay_line();
         if let Some(line) = mouse_line {
-            lines.push(("Mouse".into(), line.into()));
+            lines.push(("Mouse".into(), mouse_mode::mouse_line(line).into()));
         }
         lines.extend(host_lines(&w));
         let now_us = session::now_us();
@@ -652,6 +666,9 @@ impl Streaming {
         ));
         if let Some(report) = &self.pipeline_rates {
             lines.push(("Host pipeline".into(), pipeline_rates_line(report)));
+            lines.extend(
+                drawing_wait_line(report).map(|line| ("Host waits for drawing".into(), line)),
+            );
         }
         if let Some(notice) = &self.link_notice {
             lines.push(("Notice".into(), link_notice_line(notice)));
@@ -733,11 +750,17 @@ impl Streaming {
         }
         let heat = self.power.latest().heat;
         lines.extend(overlay::wire(&measures));
+        if let Some(hz) = measures.refresh_hz.filter(|hz| hz.is_finite() && *hz > 0.0) {
+            lines.push(("Screen".into(), format!("{hz:.0} Hz")));
+        }
         let mut statistics = overlay::statistics(&lines[0].1, &measures);
         statistics.extend(frame_warp_line.map(|line| ("Frame Warp".to_owned(), line)));
         statistics.extend(cover_line.map(|line| ("Lost frames".to_owned(), line)));
         statistics.extend(packed_hdr_line.map(|line| ("HDR".to_owned(), line)));
-        statistics.extend(mouse_line.map(|line| ("Mouse".to_owned(), line.to_owned())));
+        let notable = mouse_line.filter(|line| line.notable());
+        statistics.extend(
+            notable.map(|line| ("Mouse".to_owned(), mouse_mode::mouse_line(line).to_owned())),
+        );
         if let Some(line) = overlay::device_line(self.power.text(), heat) {
             statistics.push(("This device".to_owned(), line.clone()));
             lines.push(("This device".to_owned(), line));
@@ -1492,13 +1515,40 @@ impl Streaming {
             decoder: &decoder,
             display,
         };
+        let lines = self.overlay.lines.iter().cloned();
+        #[cfg(any(target_os = "linux", windows))]
+        let lines = lines.chain(
+            self.evenness_line()
+                .map(|line| ("Evenness".to_owned(), line)),
+        );
+        let lines: Vec<_> = lines.collect();
         format_diagnostics_report(
             &client,
             &self.facts.app_name,
             &self.facts.host_name,
             &self.facts.host_diagnostics,
-            &self.overlay.lines,
+            &lines,
         )
+    }
+
+    /// How evenly the stream's pictures came on the screen so far (`evenness::Evenness`), for the
+    /// log at its end and a problem report.
+    #[cfg(target_os = "linux")]
+    pub(super) fn evenness_line(&self) -> Option<String> {
+        let display = self.plan.display;
+        let vrr = (self.plan.vrr && self.vrr.display_vrr()).then(|| drm_vrr::Display {
+            name: None,
+            width: display.width,
+            height: display.height,
+            refresh_hz: f64::from(display.refresh_hz),
+        });
+        self.glass.evenness_line(vrr.as_ref())
+    }
+
+    /// As on Linux, from what Windows tells of the screen (`screen_times::ScreenTimes`).
+    #[cfg(windows)]
+    pub(super) fn evenness_line(&self) -> Option<String> {
+        self.screen_times.line()
     }
 }
 

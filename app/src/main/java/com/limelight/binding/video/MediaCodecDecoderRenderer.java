@@ -70,7 +70,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     /** PyroWave follows the PC's frame times above the refresh rate Android reports (FramePacingPolicy.pyroWaveMode). */
     private volatile boolean pyroWaveOffRefresh;
     Thread rendererThread;
-    boolean adaptivePlayback, refFrameInvalidationHevc, refFrameInvalidationHevc10, refFrameInvalidationAv110, refFrameInvalidationActive, coveringRefused, wantVulkan, vulkanHdr10Plus, vulkanHandedBack, restartRecreates, refreshSlotsEnabled, sourceBeatEnabled, directHdr10Plus, directHdr10PlusProfileSupported, directHdr10PlusParamRefused, hdr10PlusProfileRefused;
+    boolean adaptivePlayback, refFrameInvalidationHevc, refFrameInvalidationHevc10, refFrameInvalidationAv110, refFrameInvalidationActive, coveringRefused, wantVulkan, vulkanHdr10Plus, vulkanHandedBack, restartRecreates, refreshSlotsEnabled, sourceBeatEnabled, bunchesEnabled, directHdr10Plus, directHdr10PlusProfileSupported, directHdr10PlusParamRefused, hdr10PlusProfileRefused;
     volatile boolean outputHasArrSupport, directHdr10PlusParamApplied, directHdr10PlusOutputConfirmed;
     int videoFormat, consecutiveCrashCount, codecRecoveryThreadQuiescedFlags, pyroWaveUnavailableReason, requiredInputBufferSize, heldIndex, lastFrameNumber, hdrStaticInfoOutputs, numSpsIn, numPpsIn, numVpsIn;
     volatile int initialWidth, initialHeight, renderWidth, renderHeight, codecRecoveryAttempts, hangResetGeneration;
@@ -129,6 +129,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     final DecoderQueuePolicy.InFlight inFlight = new DecoderQueuePolicy.InFlight();
     final DecoderQueuePolicy.Debt debt = new DecoderQueuePolicy.Debt();
     final CompositorWatch compositorWatch = new CompositorWatch();
+    final WrittenTimes writtenTimes = new WrittenTimes();
     Handler latencyHandler;
     volatile Handler renderCallbackHandler;
     BufferedWriter latencyCsv;
@@ -139,6 +140,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     volatile int configuredOutputBufferQueueLimit = 1;
     final RefreshSlots refreshSlots = new RefreshSlots();
     final SourceBeat sourceBeat = new SourceBeat();
+    /** Under outputBufferQueue's lock. */
+    final Bunches bunches = new Bunches();
     final NanoPacer nanoPacer = new NanoPacer();
     final NanoPacer.LatestOutput nanoLatest = new NanoPacer.LatestOutput();
     final PyroWaveDisplayClock pyroWaveDisplayClock = new PyroWaveDisplayClock();
@@ -358,6 +361,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 + streamFrameRateMilliHz + "|" + prefs.framePacing;
     }
     public void setRenderTarget(Surface renderTarget, int width, int height) { this.renderTarget = renderTarget; renderWidth = width; renderHeight = height; }
+    /** The view behind the render target, null for a TextureView: the system tells it when a picture was written. */
+    public void setVideoView(android.view.SurfaceView view) { writtenTimes.setView(view); }
     public void updateRenderSize(int width, int height) { if (width > 0 && height > 0) { renderWidth = width; renderHeight = height; } }
     void noteFrameRendered() {
         pendingRenderedFrames.incrementAndGet();
@@ -617,7 +622,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public boolean willHoldForExternalDisplay(int fps, float displayHz) {
         return vsyncPacer.willHoldForExternalDisplay(fps, displayHz);
     }
-    private void reportPhaseSlack(long readyNs) { vsyncPacer.reportPhaseSlack(readyNs); }
+    private void reportPhaseSlack(long readyNs) { vsyncPacer.reportPhaseSlack(readyNs, 0); }
     private void updateDisplayTiming() { vsyncPacer.updateDisplayTiming(); }
     @Override public void doFrame(long frameTimeNanos) { vsyncPacer.doFrame(frameTimeNanos); }
     void onFrameTimeline(long frameTimeNanos, long expectedPresentNs, long deadlineNs) { vsyncPacer.onFrameTimeline(frameTimeNanos, expectedPresentNs, deadlineNs); }
@@ -702,7 +707,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 && MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_PHASE_LOCK);
         refreshSlotsEnabled = MediaCodecHelper.debugSwitch("refresh_slots", true);
         sourceBeatEnabled = MediaCodecHelper.debugSwitch("source_beat", true);
+        bunchesEnabled = MediaCodecHelper.debugSwitch("balanced_bunches", true);
         startHostFrameClock(trackContentRate, clockSync);
+        writtenTimes.start(benchmarkedLagNs(), vsyncPacer);
         if (asyncMode.isActive()) {
             asyncMode.commitMode();
             asyncMode.startPerformanceHints();
@@ -710,6 +717,21 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             startRendererThread();
         }
         if (vulkanRenderer == null) vsyncPacer.startChoreographerThread();
+    }
+
+    /**
+     * What the decoder test found for this stream's decoder at 1080p. A smaller picture is written sooner; for a larger
+     * one it is the least it takes. Without its output fence a decoder gives out what it has written, and the test's
+     * figure is only the way to its reader.
+     */
+    private long benchmarkedLagNs() {
+        MediaCodec decoder = videoDecoder;
+        MediaFormat format = configuredFormat;
+        if (decoder == null || format == null || vulkanRenderer != null || upscaler != null) return 0;
+        if (!VendorLowLatencyKeys.asksForOutputFence(format)) return 0;
+        long lagNs = DecoderBenchmark.writtenLagUs(context, decoder.getName(), format.getString(MediaFormat.KEY_MIME)) * 1000;
+        long pixels = (long) initialWidth * initialHeight;
+        return Math.min(lagNs, lagNs * pixels / (DecoderBenchmark.CLIP_WIDTH * DecoderBenchmark.CLIP_HEIGHT));
     }
 
     void startHostFrameClock(boolean trackContentRate, boolean clockSync) {

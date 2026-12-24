@@ -35,10 +35,63 @@ pub(crate) struct MediaState {
     pub(crate) peers: [Option<SocketAddr>; 2],
     /// The pings taken: stream, sender, sequence number.
     pub(crate) pings: Vec<(Media, SocketAddr, u32)>,
+    /// The DSCP marks of those pings, where the system tells (Linux).
+    pub(crate) marks: Vec<(Media, u8)>,
     /// Padded Wi-Fi returns on each socket, counted separately from media pings.
     pub(crate) keepawake: [usize; 2],
     /// Receive errors that ended a media socket's thread.
     pub(crate) errors: Vec<String>,
+}
+
+/// A datagram, its sender and its IPv4 type-of-service byte.
+#[cfg(target_os = "linux")]
+fn receive_marked(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<u8>)> {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut control = [0u64; 8];
+    let mut part = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    // SAFETY: every pointer is to a live local or to `buffer`, with its own length.
+    unsafe {
+        let result = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_RECVTOS,
+            (&raw const on).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        assert_eq!(result, 0, "IP_RECVTOS: {}", io::Error::last_os_error());
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_name = (&raw mut from).cast();
+        message.msg_namelen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        message.msg_iov = &mut part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = size_of_val(&control) as _;
+        let n = libc::recvmsg(socket.as_raw_fd(), &mut message, 0);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let header = libc::CMSG_FIRSTHDR(&message);
+        let mark = (!header.is_null() && (*header).cmsg_type == libc::IP_TOS)
+            .then(|| *libc::CMSG_DATA(header));
+        let ip = std::net::Ipv4Addr::from(from.sin_addr.s_addr.to_ne_bytes());
+        Ok((n as usize, (ip, u16::from_be(from.sin_port)).into(), mark))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn receive_marked(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<u8>)> {
+    socket.recv_from(buffer).map(|(n, from)| (n, from, None))
 }
 
 /// Takes the pings that reach `socket`: 20 bytes, the RTSP payload and a sequence number.
@@ -46,7 +99,7 @@ fn serve_media(socket: UdpSocket, media: Media, state: Arc<Mutex<MediaState>>) {
     thread::spawn(move || {
         let mut buffer = [0u8; 2048];
         loop {
-            let (n, from) = match socket.recv_from(&mut buffer) {
+            let (n, from, mark) = match receive_marked(&socket, &mut buffer) {
                 Ok(received) => received,
                 // A send to a port the client has closed since (Windows reports it here).
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
@@ -69,6 +122,7 @@ fn serve_media(socket: UdpSocket, media: Media, state: Arc<Mutex<MediaState>>) {
             state.peers[media as usize] = Some(from);
             let sequence = u32::from_be_bytes(buffer[16..20].try_into().unwrap());
             state.pings.push((media, from, sequence));
+            state.marks.extend(mark.map(|mark| (media, mark)));
         }
     });
 }
@@ -190,6 +244,8 @@ pub(crate) struct FakeHost {
     /// When each input packet arrived.
     pub(crate) input_arrivals: Arc<Mutex<Vec<Instant>>>,
     pub(crate) control_disconnected: Arc<AtomicBool>,
+    /// The largest control datagram the two sides agreed on; 0 before the connection.
+    pub(crate) control_datagram: Arc<AtomicU32>,
     pub(crate) terminate: Arc<AtomicBool>,
     /// The reason `terminate` ends the stream with; 0x80030023 ends gracefully.
     pub(crate) reason: Arc<AtomicU32>,
@@ -396,6 +452,8 @@ fn start_host_options(
     let input_arrivals = Arc::new(Mutex::new(Vec::new()));
     let arrivals = input_arrivals.clone();
     let control_disconnected = Arc::new(AtomicBool::new(false));
+    let control_datagram = Arc::new(AtomicU32::new(0));
+    let agreed = control_datagram.clone();
     let terminate = Arc::new(AtomicBool::new(false));
     let reason = Arc::new(AtomicU32::new(0x8003_0023));
     let ends_with = reason.clone();
@@ -455,6 +513,7 @@ fn start_host_options(
                         assert_eq!(data, 305419896);
                         peer = Some(p.id());
                         current = p.address();
+                        agreed.store(p.mtu().into(), Ordering::SeqCst);
                     }
                     Event::Receive { packet, .. } => {
                         let (_, kind, payload) = decrypt_control(&KEY, packet.data(), true).unwrap();
@@ -596,6 +655,7 @@ fn start_host_options(
         block,
         media,
         feedback_reports,
+        control_datagram,
         announce_sdp,
     }
 }

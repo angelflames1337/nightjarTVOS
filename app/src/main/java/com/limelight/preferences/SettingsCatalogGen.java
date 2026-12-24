@@ -271,7 +271,8 @@ public class SettingsCatalogGen {
     static final String WIFI_KEEPAWAKE_DEFAULT_OFF_PREF_STRING = "wifi_keepawake_default_off";
     static final String OVERLAY_MODE_PREF_STRING = "performance_overlay_mode";
     static final String OVERLAY_POSITION_PREF_STRING = "performance_overlay_position";
-    static final String OVERLAY_OPACITY_PREF_STRING = "performance_overlay_opacity";
+    static final String OVERLAY_SIZE_PREF_STRING = "performance_overlay_size";
+    static final String OVERLAY_OPACITY_PREF_STRING = "performance_overlay_panel_opacity";
     static final String COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING = "checkbox_compact_overlay_device_info";
     static final String OVERLAY_COMPACT_DEFAULT_PREF_STRING = "performance_overlay_compact_default";
 
@@ -280,10 +281,12 @@ public class SettingsCatalogGen {
     static final int[] QUALITY_MIN_SHORT_EDGES = {360, 540, 720, 1080, 1440};
     static final int[] QUALITY_MIN_FPS = {30, 45, 60, 90, 120};
     static final String[][] RENAMED_PREFS = {
+            {"performance_overlay_opacity", "performance_overlay_panel_opacity"},
             {"checkbox_auto_bitrate", "adaptive_bitrate"},
     };
     static final String[] RETIRED_KEYS = {
             "checkbox_gl_render",
+            "performance_overlay_opacity",
             "checkbox_auto_bitrate",
             "adaptive_bitrate",
             "checkbox_rate_change_bitrate",
@@ -411,7 +414,7 @@ public class SettingsCatalogGen {
             {"checkbox_keyboard_follows_text_fields", "soft keyboard", "virtual keyboard", "typing"},
             {"checkbox_clipboard_sync", "copy paste", "shared clipboard", "ctrl v"},
             {"checkbox_flip_face_buttons", "swap a and b", "wrong buttons", "xy swapped", "switch controller"},
-            {"list_gamepad_quit_combo", "quit stream", "leave game", "disconnect", "close stream"},
+            {"list_gamepad_quit_combo", "quit stream", "leave game", "disconnect", "close stream", "button combo"},
             {"seekbar_deadzone", "stick drift", "deadzone", "joystick"},
             {"controller_stick_calibration", "stick drift", "joystick"},
             {"checkbox_gamepad_motion_sensors", "gyro", "motion aim", "gyroscope", "tilt"},
@@ -421,6 +424,9 @@ public class SettingsCatalogGen {
             {"checkbox_mouse_emulation", "controller as mouse", "mouse with stick", "virtual mouse"},
             {"checkbox_gamepad_touchpad_as_mouse", "controller as mouse", "ps5 touchpad"},
             {"list_emulated_controller", "ps5 controller", "ps4 controller", "xinput", "controller type", "vigem"},
+            {"list_gamepad_menu_combo", "button combo"},
+            {"controller_shortcut_combos", "button combo", "key combo", "windows key"},
+            {"list_guide_menu_hold", "button combo", "ps button"},
             {"seekbar_mouse_speed", "mouse sensitivity", "cursor speed", "pointer speed", "dpi"},
             {"checkbox_local_mouse_cursor", "mouse lag", "invisible cursor", "two cursors"},
             {"checkbox_pinch_to_zoom", "magnify", "small text", "zoom in"},
@@ -440,6 +446,8 @@ public class SettingsCatalogGen {
             {"audio_output_device", "headphones", "speakers", "wrong speaker", "bluetooth audio"},
             {"checkbox_audio_passthrough", "dolby", "dts", "atmos", "av receiver", "soundbar"},
             {"checkbox_enable_perf_overlay", "fps counter", "ping", "stats", "latency", "frame time"},
+            {"performance_overlay_size", "smaller overlay", "overlay too large", "text size"},
+            {"performance_overlay_panel_opacity", "solid overlay", "transparent overlay", "game shines through"},
             {"checkbox_auto_reconnect", "wifi drops", "connection lost", "disconnects"},
             {"network_tests", "speed test", "wifi speed", "ping", "lag"},
             {"checkbox_client_roaming", "mesh wifi", "switch wifi", "access point"},

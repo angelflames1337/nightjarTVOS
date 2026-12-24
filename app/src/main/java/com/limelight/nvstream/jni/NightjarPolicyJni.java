@@ -39,9 +39,12 @@ public final class NightjarPolicyJni {
     public static native int powerMinutesLeft(long handle);
     public static native boolean powerHeatNotice(long handle, long nowMs, int thermalLevel);
 
-    // The word about a network that may charge for data (nightjar_policy::metered): 0 none, 1 plain, 2 naming the limit
+    // The word about a network that may charge for data (nightjar_policy::metered): 0 none, 1 plain, 2 naming the limit,
+    // 3 that the bitrate is lower for it
     public static native int meteredNotice(boolean metered, boolean onMobileData, int capKbps, boolean capShown,
-                                           long toldAtMs, long nowMs, long utcOffsetMs);
+                                           boolean lowered, long toldAtMs, long nowMs, long utcOffsetMs);
+    // The bitrate a stream starts at on such a network when nobody chose one, from its default for the size and frame rate
+    public static native int meteredAutomaticKbps(int kbps, boolean pyroWave);
 
     // Who places a game's surround around the player (nightjar_policy::spatial_sound), for binding.audio.SpatialSound,
     // whose bits these are.
@@ -82,11 +85,13 @@ public final class NightjarPolicyJni {
     public static native void pyroAbrApplied(long handle, int requestedKbps, int appliedKbps, long nowMs);
     public static native void pyroAbrSuspend(long handle);
 
-    // LossWindow and the overlay's mark
+    // LossWindow, the overlay's mark and its size
     public static native long lossWindowCreate();
     public static native void lossWindowDestroy(long handle);
     public static native float lossWindowJudge(long handle, int sent, int lost, float percent);
     public static native int overlayUnshownTicks(int before, float shownFps, float receivedFps);
+    /** Text of {@code sp} at an Overlay size in percent, 0 for Automatic. */
+    public static native float overlayTextSp(float sp, int size);
     public static native int overlayHealth(float shownFps, float receivedFps, float refreshHz,
                                            float networkMs, float lossPercent, float decodeMs,
                                            int unshownTicks);
@@ -292,6 +297,7 @@ public final class NightjarPolicyJni {
     public static final int PACING_SLAB_CONTENT_RATE_VOTE = 3;
     public static final int PACING_SLAB_EXTERNAL_HOLD = 4;
     public static final int PACING_SLAB_SOURCE_BEAT = 5;
+    public static final int PACING_SLAB_BUNCHES = 6;
 
     public static native long pacingSlabCreate(int kind);
     public static native void pacingSlabDestroy(int kind, long handle);
@@ -324,6 +330,7 @@ public final class NightjarPolicyJni {
     public static native boolean sourceBeatPlan(long handle, long slotsHandle, long sourceNs, long readyNs, long frameNs,
                                                 long vsyncNs, long intervalNs, long leadNs, boolean gentle, long[] out);
     public static native long sourceBeatOp(int op, long handle);
+    public static native long bunchesOp(int op, long handle, long a, long b);
 
     public static native int displayIntGate(int op, int a, int b, int c, int d, int e, int f, boolean flag, float hz);
     public static native boolean displayBoolGate(int op, int sdk, boolean a, boolean b, boolean c,

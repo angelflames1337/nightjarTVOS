@@ -273,6 +273,17 @@ final class GameTouchInput {
         if (game.trackpadPointer != null) game.trackpadPointer.noteOtherPointer();
     }
 
+    /** UI thread: the controller mouse sent a relative move. */
+    void onControllerMouseMove(int dx, int dy) {
+        if (game.trackpadPointer != null) game.trackpadPointer.noteStickMove(dx, dy);
+    }
+
+    /** UI thread: the picture's shorter side where the stick is known to move a desktop's pointer, else 0. */
+    int controllerMouseLines() {
+        if (game.trackpadPointer == null || !game.trackpadPointer.stickMovesDesktop()) return 0;
+        return Math.min(game.prefConfig.width, game.prefConfig.height);
+    }
+
     /** UI thread: the PC's cursor state for automatic mouse mode (MoonBridge.bridgeClCursorState). */
     void onCursorState(int flags, int xNorm, int yNorm, int clipLeft, int clipTop, int clipRight, int clipBottom) {
         if (game.automaticMouse == null || game.trackpadPointer == null) return;
@@ -493,7 +504,7 @@ final class GameTouchInput {
         }
 
         // Grab/ungrab system keyboard shortcuts, unless the user leaves them to Android
-        game.setMetaKeyCaptureState(grab && game.prefConfig != null && game.prefConfig.sendsSystemKeys(game.inWindow()));
+        game.setMetaKeyCaptureState(grab && game.sendsSystemKeys());
 
         game.grabbedInput = grab;
         syncCursorVisibility();

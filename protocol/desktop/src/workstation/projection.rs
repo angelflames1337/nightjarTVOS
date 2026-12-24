@@ -209,9 +209,11 @@ pub fn project_work_host_state(
     let diagnostics = project_diagnostics(status, phase, extras.path_label.as_deref(), previous);
 
     let locked = status.disconnected == Some(Disconnected::PcLocked);
+    let ending = en("Work is ending on the PC.");
     let status_notice = extras
         .status_notice
         .clone()
+        .or_else(|| status.ending.then(|| ending.to_owned()))
         .or_else(|| locked.then(|| en("The PC was locked.").to_owned()))
         .or_else(|| {
             previous
@@ -219,6 +221,8 @@ pub fn project_work_host_state(
                     prev.revision == status.revision && prev.generation == status.generation
                 })
                 .and_then(|prev| prev.status_notice.clone())
+                // Over once the PC no longer says so.
+                .filter(|notice| notice != ending)
         });
 
     let recording_active = peripherals.iter().any(|p| {
@@ -478,8 +482,16 @@ pub fn apply_directory_reply(
 
 /// Surfaces a structured `SessionReply::Refused` message truthfully in [`WorkHostState`]
 /// without falling back to GameStream or ordinary Desktop.
-pub fn apply_refusal(work: &mut WorkHostState, reason: RefusalReason, message: &str) {
-    let text = if message.trim().is_empty() {
+/// A known `code` has Nightjar's own sentence, which is drawn in the user's language.
+pub fn apply_refusal(
+    work: &mut WorkHostState,
+    reason: RefusalReason,
+    code: Option<&str>,
+    message: &str,
+) {
+    let text = if let Some(words) = code.and_then(super::refusal_words::refusal_words) {
+        words.to_owned()
+    } else if message.trim().is_empty() {
         default_refusal_message(reason).to_owned()
     } else {
         message.trim().to_owned()
@@ -527,6 +539,14 @@ pub fn default_refusal_message(reason: RefusalReason) -> &'static str {
         RefusalReason::Unknown => en("The host refused the workstation request."),
     }
 }
+
+/// Refusals in the PC's own words, which `tr` finds again wherever they show.
+const _: [&str; 2] = [
+    en("Work didn't start, because its program opened no window that can be shown. Try again."),
+    en(
+        "Work is still running on the PC, but none of its windows can be shown right now. Try again in a moment.",
+    ),
+];
 
 pub fn map_phase(phase: WorkPhase, generation: u64) -> WorkSessionPhase {
     match phase {
@@ -947,6 +967,7 @@ mod tests {
             }),
             capabilities: WorkstationCapabilities::default(),
             disconnected: None,
+            ending: false,
         }
     }
 
@@ -988,6 +1009,15 @@ mod tests {
         back.revision += 1;
         let back = project_work_host_state(Some(&away), &back, &extras);
         assert_eq!(back.status_notice, None);
+        status.ending = true;
+        let ending = project_work_host_state(Some(&back), &status, &WorkExtras::default());
+        assert_eq!(
+            ending.status_notice.as_deref(),
+            Some("Work is ending on the PC.")
+        );
+        status.ending = false;
+        let over = project_work_host_state(Some(&ending), &status, &WorkExtras::default());
+        assert_eq!(over.status_notice, None);
     }
 
     #[test]
@@ -1126,6 +1156,7 @@ mod tests {
         apply_refusal(
             &mut projected,
             RefusalReason::ApprovalRequired,
+            None,
             "Approve this device on the PC first.",
         );
         assert_eq!(
@@ -1133,6 +1164,45 @@ mod tests {
             Some("Approve this device on the PC first.")
         );
         assert!(!projected.diagnostics.healthy);
+        // A known code is said in Nightjar's words, an unknown one in the PC's.
+        apply_refusal(
+            &mut projected,
+            RefusalReason::NotActive,
+            Some("not_running"),
+            "the PC's words",
+        );
+        assert_eq!(
+            projected.status_notice.as_deref(),
+            Some("No workstation is running on this PC.")
+        );
+        apply_refusal(
+            &mut projected,
+            RefusalReason::NotActive,
+            Some("from_a_newer_pc"),
+            "the PC's words",
+        );
+        assert_eq!(projected.status_notice.as_deref(), Some("the PC's words"));
+    }
+
+    #[test]
+    fn the_pcs_words_about_missing_windows_show_translated() {
+        use nightjar_desktop_config::strings::{Lang, translate};
+        let status = sample_status(WorkPhase::Detached, true, true);
+        for (said, german) in [
+            (
+                "Work didn't start, because its program opened no window that can be shown. Try again.",
+                "Die Arbeitsstation ist nicht gestartet, weil",
+            ),
+            (
+                "Work is still running on the PC, but none of its windows can be shown right now. Try again in a moment.",
+                "Die Arbeitsstation läuft auf dem PC weiter, aber",
+            ),
+        ] {
+            let mut work = project_work_host_state(None, &status, &WorkExtras::default());
+            apply_refusal(&mut work, RefusalReason::RevisionConflict, None, said);
+            let shown = work.status_notice.unwrap();
+            assert!(translate(Lang::De, &shown).starts_with(german), "{shown}");
+        }
     }
 
     #[test]

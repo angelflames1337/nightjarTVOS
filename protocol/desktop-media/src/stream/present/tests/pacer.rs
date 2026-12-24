@@ -23,6 +23,39 @@ fn immediate_pacing_takes_the_newest_ready_picture_without_holding_it() {
     assert!(pacer.next_due().is_none());
 }
 
+// On a shaped line Fastest without the steady delay lost 2.0% of the pictures on a VRR monitor, with
+// it 0.6%: of two that came close together the first never got a scan.
+#[test]
+fn variable_refresh_rate_keeps_the_steady_delay_with_both_choices() {
+    for vrr_tear_free in [true, false] {
+        let settings = crate::config::Settings {
+            vrr: true,
+            vrr_tear_free,
+            ..Default::default()
+        };
+        let (mode, vrr) = pacing(&settings, true);
+        assert!(vrr);
+        let mut pacer = Pacer::new(mode, 8_333);
+        let mut held = 0;
+        for frame in 0..240_u64 {
+            // One in ten pictures comes 7 ms late, so the steady delay learns to wait for it.
+            let late = if frame % 10 == 9 { 7_000 } else { 0 };
+            let mut picture = decoded(1_000_000 + frame * 16_667 + late);
+            picture.rtp = (frame * 1_500) as u32;
+            pacer.accept(picture);
+            let due = crate::stream::pipeline::lock(&pacer.pending)
+                .pop_back()
+                .unwrap();
+            assert_eq!(
+                due.present_us as i64 - due.decoded.ready_us as i64,
+                due.hold_us
+            );
+            held = held.max(due.hold_us);
+        }
+        assert!(held >= 5_000, "tear-free {vrr_tear_free}: held {held} us");
+    }
+}
+
 // Real VRR's delay follows the link and stays within a ceiling above the typical frame: on Wi-Fi
 // the unbounded percentile rule held every frame for the lateness tail (ADAPTIVE_SPREAD_US).
 #[test]

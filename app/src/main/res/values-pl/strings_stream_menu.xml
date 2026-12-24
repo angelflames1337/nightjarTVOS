@@ -155,7 +155,7 @@
     <string name="stream_controller_lost">Kontroler się rozłączył. Sprawdź baterię i włącz go ponownie albo podłącz inny.</string>
     <string name="frame_generation_title">Generuj klatki</string>
     <string name="frame_generation_base">Liczba klatek gry</string>
-    <string name="frame_generation_half">Połowa (%1$s fps)</string>
+    <string name="frame_generation_half">Połowa strumienia (%1$s fps)</string>
     <string name="frame_generation_base_hint">Komputer utrzymuje grę przy tej liczbie klatek. Resztę uzupełnia Lossless Scaling.</string>
     <string name="frame_generation_not_allowed">Aby to zmienić, zezwól temu urządzeniu na „Zarządzanie komputerem” w konsoli Rubylight.</string>
     <string name="frame_generation_starting">Lossless Scaling uruchamia się na komputerze…</string>
@@ -167,4 +167,7 @@
     <string name="frame_generation_closed">Program zamknął się na komputerze.</string>
     <string name="frame_generation_not_in_front">Gra musi być na pierwszym planie na komputerze.</string>
     <string name="frame_generation_replaces">Gra jest ustawiona tak, aby sama generowała klatki. Włączenie tej opcji zastępuje to ustawienie do czasu jej wyłączenia.</string>
+    <string name="stream_tile_system_keys">Klawisze systemowe</string>
+    <string name="stream_system_keys_to_pc">Klawisze systemowe, np. Alt+Tab, trafiają teraz do PC.</string>
+    <string name="stream_system_keys_here">Klawisze systemowe, np. Alt+Tab, zostają teraz na tym urządzeniu.</string>
 </resources>

@@ -209,6 +209,7 @@ final class GameStreamUiSetup {
         CrashAccounting.promoteUncleanStreamExit(game.tombstonePrefs, android.os.Process.myPid());
         game.streamOrientation = game.prefConfig.streamOrientation;
         game.lastWindowOrientation = game.getResources().getConfiguration().orientation;
+        game.lifecycle.followConfiguration();
 
         game.videoOutput.setPreferredOrientationForCurrentDisplay();
         game.videoOutput.configureStreamWindow();
@@ -265,7 +266,7 @@ final class GameStreamUiSetup {
 
         ConnectivityManager connMgr = (ConnectivityManager) game.getSystemService(Context.CONNECTIVITY_SERVICE);
         String metered = com.limelight.preferences.MeteredNotice.take(
-                game, game.prefConfig, connMgr.isActiveNetworkMetered());
+                game, game.prefConfig, com.limelight.preferences.StreamNetwork.read(game, false).metered);
         if (metered != null) game.messages.alert(metered, Toast.LENGTH_LONG);
 
         game.pcName = game.getIntent().getStringExtra(Game.EXTRA_PC_NAME);
@@ -534,7 +535,6 @@ final class GameStreamUiSetup {
             @Override public void sendPadShortcut(int[] keys) { game.keyboardInput.sendPadShortcut(keys); }
         });
         game.conn.setControllerPreparation(game.controllerHandler::prepareControllersForLaunch);
-        game.videoOutput.updateInputPollingRate();
         ((android.hardware.display.DisplayManager) game.getSystemService(Context.DISPLAY_SERVICE))
                 .registerDisplayListener(game.inputDisplayListener, game.bitrateHandler);
         game.videoOutput.registerExternalDisplayListener();
