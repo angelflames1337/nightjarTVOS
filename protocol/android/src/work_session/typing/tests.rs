@@ -504,6 +504,29 @@ fn a_window_that_changes_twice_goes_on_without_a_tap() {
     phone.done();
 }
 
+/// The PC may not have taken the last letters, except when the window only changed its size.
+#[test]
+fn whoever_types_while_the_window_changes_hears_of_it_unless_it_has_another_size() {
+    for input_first in [true, false] {
+        for (width, note) in [(1280, Some(TypingNote::Lost)), (900, None)] {
+            let mut phone = Phone::new(&[(LETTER, 1280)]);
+            for code in [A, B, C] {
+                phone.types(code);
+            }
+            phone.until("the letters", |phone| phone.got().len() == 6);
+            let lists = phone.lists;
+            let mut desk = lock(&phone.desk);
+            desk.windows = vec![(LETTER, width)];
+            desk.changes = Some(input_first);
+            drop(desk);
+            phone.until("the next list", |phone| phone.lists > lists);
+            phone.until("the input", Phone::has_input);
+            assert_eq!(phone.note, note, "{input_first} {width}");
+            phone.done();
+        }
+    }
+}
+
 #[test]
 fn an_input_that_comes_after_a_lost_tap_is_given_back_until_the_next_one() {
     let mut phone = Phone::new(&[(LETTER, 1280)]);
@@ -612,6 +635,24 @@ fn a_pen_that_lands_in_a_gap_arrives_as_a_click_before_the_letters() {
     phone.types(A);
     phone.show();
     phone.until_got(&["L:40+", "L:40-", "L:a+", "L:a-"]);
+    phone.done();
+}
+
+/// Nobody polls while Work is paused, and no note shows.
+#[test]
+fn a_note_goes_on_where_it_stopped_when_the_person_comes_back_to_work() {
+    let mut phone = Phone::new(&[(LETTER, 1280)]);
+    phone.lose_input(&[(LETTER, 1280)]);
+    phone.types(A);
+    release_input(phone.handle).unwrap();
+    let left = Instant::now();
+    // The last poll can still be on its way.
+    phone.tick();
+    std::thread::sleep(Duration::from_secs(1));
+    phone.show();
+    let later = left + Duration::from_secs(6);
+    let note = SESSIONS.with(phone.handle, |state| state.settle_typing(later).1);
+    assert_eq!(note, Some(Some(TypingNote::Lost)));
     phone.done();
 }
 

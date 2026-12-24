@@ -33,6 +33,12 @@ impl App {
         self.launch_pending() || self.pending_launch.is_some() || self.pin_pending.is_some()
     }
 
+    /// Whether a stream may still begin from what is under way: a start, one that asks whether to
+    /// close another game, or a reconnect that waits for the new graphics device.
+    pub(crate) fn stream_comes(&self) -> bool {
+        self.start_waits() || self.pending_replace.is_some() || self.has_pending_device_reconnect()
+    }
+
     /// Resends the wake packets while the PC stays away, and ends the wait when it answers or the
     /// time is up.
     pub(crate) fn wake_step(&mut self) {
@@ -193,17 +199,18 @@ impl App {
         plan.lut_assets_dir = self.store.color_luts_dir();
         plan.display_id = self.launcher.current_display_id.clone();
         plan.display_name = self.launcher.current_display_name.clone();
-        let mask = self.pads.launch_mask(&plan.settings);
+        let pads = split::connecting_pads(self.split.as_ref(), &self.pads);
+        let mask = pads.launch_mask(&plan.settings);
         if mask != plan.gamepad_mask {
-            let pads = self.pads.connected_names();
+            let names = pads.connected_names();
             eprintln!(
                 "nightjar: {}",
-                controllers_line(&plan.settings, &plan.controllers_from, &pads, mask)
+                controllers_line(&plan.settings, &plan.controllers_from, &names, mask)
             );
         }
         plan.gamepad_mask = mask;
-        plan.playstation_mask = self.pads.launch_playstation_mask(&plan.settings);
-        plan.prepared_controllers = self.pads.launch_controllers(&plan.settings);
+        plan.playstation_mask = pads.launch_playstation_mask(&plan.settings);
+        plan.prepared_controllers = pads.launch_controllers(&plan.settings);
     }
 
     /// The PC refused `plan` until the user confirms closing the app it runs: ask, and name the
@@ -510,7 +517,9 @@ impl App {
         mode: Option<(u32, u32, u32, u32)>,
         body: String,
     ) {
-        self.split_launch_failed();
+        if self.split_launch_failed() {
+            return;
+        }
         self.show_failure(launch, name, mode, body, ui::Failure::Start);
     }
 
@@ -1475,6 +1484,7 @@ impl App {
             self.launcher.tearing_supported,
             packed_modes != 0,
         );
+        let pads = split::connecting_pads(self.split.as_ref(), &self.pads);
         let plan = LaunchPlan {
             host_id,
             record: host.connect_record(),
@@ -1507,9 +1517,9 @@ impl App {
             base_decodable,
             pacing,
             vrr,
-            gamepad_mask: self.pads.launch_mask(&settings),
-            playstation_mask: self.pads.launch_playstation_mask(&settings),
-            prepared_controllers: self.pads.launch_controllers(&settings),
+            gamepad_mask: pads.launch_mask(&settings),
+            playstation_mask: pads.launch_playstation_mask(&settings),
+            prepared_controllers: pads.launch_controllers(&settings),
             controllers_from,
             network: self.launcher.network.clone(),
             pace: host.record.pace.clone(),
@@ -1541,13 +1551,13 @@ impl App {
             resume_bitrate_kbps: None,
             resume_quality: None,
         };
-        let pads = self.pads.connected_names();
+        let names = pads.connected_names();
         eprintln!(
             "nightjar: {}",
             controllers_line(
                 &plan.settings,
                 &plan.controllers_from,
-                &pads,
+                &names,
                 plan.gamepad_mask
             )
         );

@@ -106,6 +106,77 @@ pub fn view_rect(rect: nightjar_policy::split_screen::Rect) -> SDL_FRect {
     }
 }
 
+/// What split screen decides about a side's stream, in place of its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub size: (u32, u32),
+    pub native_scale: u32,
+    pub bitrate_kbps: u32,
+    /// The player set that bitrate in the stream ([`super::LaunchPlan::bitrate_before_manual`]).
+    pub bitrate_before_manual: Option<u32>,
+    pub window_mode: config::WindowMode,
+}
+
+impl Shape {
+    /// A stream of `size` pixels at 100%.
+    pub fn new(size: (u32, u32), bitrate_kbps: u32, window_mode: config::WindowMode) -> Self {
+        Self {
+            size,
+            native_scale: 100,
+            bitrate_kbps,
+            bitrate_before_manual: None,
+            window_mode,
+        }
+    }
+
+    /// What `settings` stream with.
+    pub fn of(settings: &config::Settings) -> Self {
+        Self {
+            size: (settings.width, settings.height),
+            native_scale: settings.native_scale,
+            bitrate_kbps: settings.bitrate_kbps,
+            bitrate_before_manual: None,
+            window_mode: settings.window_mode,
+        }
+    }
+
+    /// What a stream started with `plan` has, to give it back later.
+    pub fn of_plan(plan: &super::LaunchPlan) -> Self {
+        Self {
+            bitrate_before_manual: plan.bitrate_before_manual,
+            ..Self::of(&plan.settings)
+        }
+    }
+
+    /// Every other setting stays the side's own.
+    pub fn give(self, settings: &mut config::Settings) {
+        (settings.width, settings.height) = self.size;
+        settings.native_scale = self.native_scale;
+        settings.bitrate_kbps = self.bitrate_kbps;
+        settings.window_mode = self.window_mode;
+    }
+}
+
+impl super::LaunchPlan {
+    /// A reconnect with another shape: a bitrate or a quality step carried over from the stream
+    /// before was for the old one, and so was a bitrate the player set in it.
+    pub fn take_shape(&mut self, shape: Shape) {
+        shape.give(&mut self.settings);
+        self.bitrate_before_manual = shape.bitrate_before_manual;
+        self.resume_bitrate_kbps = None;
+        self.resume_quality = None;
+    }
+}
+
+/// The window mode for two sides that share the window: Fullscreen would take the display to the
+/// mode nearest one side's half.
+pub fn shared_window_mode(mode: config::WindowMode) -> config::WindowMode {
+    match mode {
+        config::WindowMode::Fullscreen => config::WindowMode::Borderless,
+        mode => mode,
+    }
+}
+
 impl Streaming {
     /// Split screen on display planes (KMS): this side presents in its half (`layout`, `side`)
     /// and its planes may take the other side's pictures too; None for a side that does not
@@ -304,6 +375,54 @@ impl Streaming {
         self.needs_redraw = true;
         other.needs_redraw = true;
         true
+    }
+
+    /// Split screen takes this side's input for the selector or a question, or its keyboard for the
+    /// other side's Control Center: nothing stays pressed on its PC, whose releases it would not
+    /// hear of. `pads`: the controllers too.
+    pub fn split_let_go(&mut self, pads: Option<&mut Gamepads>) {
+        match pads {
+            Some(pads) => {
+                self.raise_all_keys_with_pad_mask(pads.active_mask());
+                self.session.input(|q| pads.release(q));
+            }
+            None => self.raise_all_keys(),
+        }
+    }
+
+    /// The window's focus, for the side that does not present, as the window's own events tell
+    /// the one that does: its sound follows it, and its controllers let go without it.
+    pub fn split_follow_focus(&mut self, focused: bool, pads: &mut Gamepads) {
+        if std::mem::replace(&mut self.focused, focused) == focused {
+            return;
+        }
+        self.audio_follows_focus(focused);
+        if !focused {
+            self.controllers_lost(pads);
+        }
+    }
+
+    /// The other side's stream ended on the window both share, and this one plays on beside its
+    /// reconnect: what a stream's end lets go of ([`Streaming::finish`]) is still this stream's.
+    /// `captured`: the keyboard and mouse were in this side's game.
+    pub fn keep_window(&mut self, window: *mut SDL_Window, captured: bool) {
+        crate::sdl::alt_f4_to_host(true);
+        crate::sdl::keep_screen_awake(true);
+        // The end took an HDR stream's metadata off the window: this one's goes out again.
+        #[cfg(target_os = "linux")]
+        {
+            self.swapchain_hdr_metadata = None;
+        }
+        if captured {
+            // SAFETY: a live window.
+            let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+            if focused {
+                self.set_capture(window, true);
+            } else {
+                self.capture_on_focus();
+            }
+        }
+        self.needs_redraw = true;
     }
 
     /// The half this stream draws in, if it shares the window.
@@ -511,35 +630,60 @@ impl Streaming {
 
     /// Split screen began beside this stream: it reconnects in its half, at its share of the
     /// bitrate, with every other setting as it streamed.
-    pub fn take_split_size(&mut self, width: u32, height: u32, kbps: u32) {
-        for settings in [&mut self.plan.settings, &mut self.settings] {
-            settings.width = width;
-            settings.height = height;
-            settings.native_scale = 100;
-            settings.bitrate_kbps = kbps;
-        }
-        self.plan.resume_bitrate_kbps = None;
+    pub fn take_split_size(&mut self, shape: Shape) {
+        self.take_shape(shape);
         self.exit = Some(Exit::Reconnect);
     }
 
-    /// The other side ended: this one reconnects at the whole screen's size and bitrate
-    /// (`split_screen::survivor`), with every other setting as it streamed.
-    pub fn take_whole_screen(&mut self, width: u32, height: u32, kbps: u32) {
-        for settings in [&mut self.plan.settings, &mut self.settings] {
-            settings.width = width;
-            settings.height = height;
-            settings.native_scale = 100;
-            settings.bitrate_kbps = kbps;
-        }
-        self.plan.resume_bitrate_kbps = None;
+    /// The other side ended: this one reconnects with the whole screen, and every other setting
+    /// as it streamed.
+    pub fn take_whole_screen(&mut self, shape: Shape) {
+        self.take_shape(shape);
         self.set_split_view(None);
         self.exit = Some(Exit::Reconnect);
+    }
+
+    /// What this side reconnects with, once it does.
+    pub fn take_shape(&mut self, shape: Shape) {
+        self.plan.take_shape(shape);
+        shape.give(&mut self.settings);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neither_side_takes_the_display_to_a_mode_for_half_a_screen() {
+        use config::WindowMode as M;
+        assert_eq!(shared_window_mode(M::Fullscreen), M::Borderless);
+        for kept in [M::Borderless, M::Windowed, M::Space] {
+            assert_eq!(shared_window_mode(kept), kept);
+        }
+    }
+
+    #[test]
+    fn the_side_left_gets_the_whole_screen_and_keeps_the_rest() {
+        let half = config::Settings {
+            width: 958,
+            height: 1080,
+            native_scale: 50,
+            bitrate_kbps: 10_000,
+            fps: 90,
+            window_mode: config::WindowMode::Borderless,
+            ..Default::default()
+        };
+        let mut whole = half.clone();
+        Shape::new((1920, 1080), 20_000, config::WindowMode::Fullscreen).give(&mut whole);
+        assert_eq!((whole.width, whole.height), (1920, 1080));
+        assert_eq!((whole.native_scale, whole.bitrate_kbps), (100, 20_000));
+        assert_eq!(whole.window_mode, config::WindowMode::Fullscreen);
+        assert_eq!(whole.fps, half.fps);
+        // And back to what it was, its scale too.
+        Shape::of(&half).give(&mut whole);
+        assert_eq!(Shape::of(&whole), Shape::of(&half));
+    }
 
     #[test]
     fn a_stream_alone_fits_the_whole_window() {

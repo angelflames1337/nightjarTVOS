@@ -94,7 +94,8 @@ final class GameMenuActions {
         if (game.streamMenu == null) {
             game.restoreInputAfterMenu = game.grabbedInput;
         }
-        game.touchInput.setInputGrabState(false);
+        // Under a Control Center the other side's player drives, this side's own player plays on.
+        if (terminal || splitSide() == null || !splitSide().split.otherDrivesPanel()) game.touchInput.setInputGrabState(false);
         android.app.Dialog previous = game.streamMenu;
         game.streamMenuAction = null;
         streamMenuTerminal = terminal;
@@ -278,7 +279,8 @@ final class GameMenuActions {
         String appLabel = game.appName != null ? game.appName : (game.app != null ? game.app.getAppName() : null);
         int generation = game.foregroundGeneration;
         android.view.Surface target = surface;
-        game.magnifier.withoutLens(restoreLens -> StreamScreenshot.capture(game, target, textureView, size[0], size[1], appLabel,
+        game.magnifier.withoutLens(restoreLens -> StreamScreenshot.capture(game, target, game.decoderRenderer,
+                textureView, size[0], size[1], appLabel,
                 new StreamScreenshot.Callback() {
                     @Override public void onCaptured() { restoreLens.run(); }
 

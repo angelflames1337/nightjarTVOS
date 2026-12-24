@@ -35,9 +35,10 @@ public final class RefreshSwitchMonitor {
     /**
      * @param voteHz the rate last voted on the video surface, null or 0 when there is no vote to
      *               follow (none made yet, or the zero vote that leaves ARR in charge)
+     * @param userLimitHz the user's refresh rate setting if it holds this screen, else 0 ({@link UserLimitProof})
      * @return the status line text, or null when the screen follows the vote or it is too soon to say
      */
-    public String poll(long nowMs, Display display, Float voteHz, boolean seamlessOnly) {
+    public String poll(long nowMs, Display display, Float voteHz, boolean seamlessOnly, float userLimitHz) {
         if (voteHz == null || voteHz <= 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.R || display == null) {
             watcher.observe(nowMs, null);
             lastSettled = null;
@@ -51,7 +52,7 @@ public final class RefreshSwitchMonitor {
             return null;
         }
         RefreshSwitchDiagnosis.Result result = RefreshSwitchDiagnosis.diagnose(Build.VERSION.SDK_INT, voteHz,
-                seamlessOnly, active, modes(display), conditions(context));
+                seamlessOnly, active, modes(display), conditions(context, userLimitHz));
         RefreshSwitchDiagnosis.Result settled = watcher.observe(nowMs, result);
         lastSettled = settled;
         if (settled == null) {
@@ -64,6 +65,13 @@ public final class RefreshSwitchMonitor {
             LimeLog.warning(line);
         }
         return RefreshSwitchDiagnosis.describe(context, settled);
+    }
+
+    /** The status line while the votes stay within the user's limit; null when the stream wants no more than that. */
+    public String userLimitText(Display display, float wantedHz, float limitHz) {
+        if (display == null || wantedHz <= limitHz + DisplayFrameRatePolicy.LIMIT_TOLERANCE_HZ) return null;
+        return RefreshSwitchDiagnosis.describe(context, new RefreshSwitchDiagnosis.Result(
+                RefreshSwitchDiagnosis.Cause.USER_LIMIT, wantedHz, display.getMode().getRefreshRate(), new float[0], limitHz));
     }
 
     static RefreshSwitchDiagnosis.PanelMode activeMode(Display display) {
@@ -84,6 +92,10 @@ public final class RefreshSwitchMonitor {
 
     /** What may hold the screen below a vote: battery saver, critical heat, the user's peak refresh setting. */
     public static RefreshSwitchDiagnosis.Conditions conditions(Context context) {
+        return conditions(context, userLimitHz(context));
+    }
+
+    private static RefreshSwitchDiagnosis.Conditions conditions(Context context, float userLimitHz) {
         boolean batterySaver = false;
         boolean thermalCritical = false;
         PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
@@ -93,14 +105,19 @@ public final class RefreshSwitchMonitor {
                 thermalCritical = power.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_CRITICAL;
             }
         }
-        float peak = 0f;
+        return new RefreshSwitchDiagnosis.Conditions(batterySaver, thermalCritical, userLimitHz);
+    }
+
+    /** The user's Smooth display or refresh rate choice as Android goes by it, 0 when there is none or it can't be read. */
+    public static float userLimitHz(Context context) {
         try {
-            // The user's Smooth display or refresh rate choice; the key is not public API, so an
-            // absent or unreadable value only means "unknown".
-            peak = Settings.System.getFloat(context.getContentResolver(), "peak_refresh_rate", 0f);
+            // The keys are not public API, so an absent or unreadable value only means "unknown".
+            float peak = Settings.System.getFloat(context.getContentResolver(), "peak_refresh_rate", 0f);
+            // The larger of the two counts: a lowest rate above the peak lifts it.
+            return peak > 0f ? Math.max(peak, Settings.System.getFloat(context.getContentResolver(), "min_refresh_rate", 0f)) : 0f;
         } catch (RuntimeException ignored) {
-            // A vendor ROM may refuse the read; the diagnosis then has no user limit to name.
+            // A vendor ROM may refuse the read; there is no user limit to name then.
+            return 0f;
         }
-        return new RefreshSwitchDiagnosis.Conditions(batterySaver, thermalCritical, peak);
     }
 }

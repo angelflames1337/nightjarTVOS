@@ -10,7 +10,8 @@ mod helpers;
 pub(crate) use helpers::{
     FolderPick, StickNav, TriggerNav, animations_seen, controllers_focused,
     effective_launcher_window_mode, launcher_focus_after_stream, launcher_gamepad_input_allowed,
-    pointer_input, sc26_stream_local_routing_allowed, ui_gamepad_navigation_allowed, window_shown,
+    picture_seen, pointer_input, sc26_stream_local_routing_allowed, ui_gamepad_navigation_allowed,
+    window_shown,
 };
 use helpers::{
     decodes_on_device, launcher_button, synth_sc26_mouse_button, synth_sc26_mouse_motion,
@@ -56,7 +57,9 @@ impl App {
     /// A retry must keep the original PC, app and resume intent, even if discovery has
     /// changed the current selection. The PC may have disappeared while connecting.
     fn attempt_failed(&mut self, connecting: &Connecting, body: String) {
-        self.split_launch_failed();
+        if self.split_launch_failed() {
+            return;
+        }
         let plan = connecting.plan();
         let kind = LaunchKind::of_plan(plan.joined, plan.small_stream_input_only, plan.mic_only);
         // An automatic reconnect doesn't join, so the PC says that no game of this device runs. The
@@ -868,13 +871,17 @@ impl App {
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
                     self.pads.stop_rumble();
                     if self.can_hide_to_tray() {
+                        self.give_up_unseen_start();
                         self.hide_to_tray();
                     } else {
                         self.running = false;
                     }
                 }
                 SDL_EVENT_GAMEPAD_ADDED => {
-                    if let Err(why) = self.pads.added(event.gdevice.which) {
+                    // Split screen's other side may get it, while neither side plays.
+                    if !self.split_route_event(event)
+                        && let Err(why) = self.pads.added(event.gdevice.which)
+                    {
                         self.launcher
                             .notify(tr("Controller not connected"), why.message());
                     }
@@ -884,6 +891,8 @@ impl App {
                     self.stick_nav.remove_pad(event.gdevice.which.0);
                     self.trigger_nav.remove_pad(event.gdevice.which.0);
                     self.nav_repeat.remove_pad(event.gdevice.which.0);
+                    // Split screen's other side may have it, while neither side plays.
+                    self.split_route_event(event);
                     self.pads.removed(event.gdevice.which);
                 }
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN
@@ -1032,9 +1041,10 @@ impl App {
                 "nightjar: the start did not answer within {} s; the attempt ends",
                 stream::CONNECT_TIMEOUT.as_secs()
             );
+            // Before the failure is dealt with: split screen's other side may reconnect at once.
+            self.ui_feedback.resume_after_stream();
             self.attempt_failed(&connecting, stream::connect_timeout_text());
             self.attempts.end(connecting);
-            self.ui_feedback.resume_after_stream();
         }
         answered
     }
@@ -1810,6 +1820,9 @@ impl App {
         let had_replace = self.pending_replace.is_some();
         self.replace_step();
         self.split_home_step();
+        if !self.stream_holds_renderer() && !self.stream_comes() {
+            self.lock_watch.stop();
+        }
         if had_replace && self.pending_replace.is_none() {
             state_changed = true;
         }

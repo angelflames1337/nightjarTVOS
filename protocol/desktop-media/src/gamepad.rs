@@ -125,6 +125,9 @@ pub struct Gamepads {
     /// When `true` (`settings.controllers == false`), SC26 HID is never opened so Lizard Mode
     /// stays untouched.
     sc26_disabled: bool,
+    /// Split screen's other side reads the Steam Controllers (2026): every set of controllers
+    /// opens all of them, and two would play them on both PCs.
+    sc26_elsewhere: bool,
     /// Synthetic SDL gamepad events emitted from physical SC26 button/stick/trigger transitions
     /// (and unplugs) for Launcher, Control Center, and Launch Curtain routing.
     sc26_events: Vec<SDL_Event>,
@@ -375,6 +378,41 @@ impl Gamepads {
         }
     }
 
+    /// Leaves the Steam Controllers (2026) to split screen's other side, or takes them back, from
+    /// the next [`Self::configure`] on.
+    pub fn leave_sc26(&mut self, elsewhere: bool) {
+        self.sc26_elsewhere = elsewhere;
+    }
+
+    /// A set of controllers for split screen's second side, none in it yet. This set keeps the
+    /// Steam Controllers (2026). The sides change places, so the new set can be the app's own once
+    /// split screen is over: it gets the waker that lets those controllers wake the launcher too.
+    pub fn for_second_side(&self, settings: &crate::config::Settings) -> Self {
+        let mut pads = Self {
+            mappings: self.mappings.clone(),
+            ..Self::default()
+        };
+        pads.set_sc26_waker(self.sc26.waker());
+        pads.leave_sc26(true);
+        pads.configure(settings);
+        pads
+    }
+
+    /// Split screen is over: every controller of `others`, the other side's set, comes to this one
+    /// through `plug_in` ([`Self::added`], or a stream that tells its PC too), and this one reads
+    /// the Steam Controllers (2026) from the next [`Self::configure`] on, whichever side it played.
+    pub fn take_back(
+        &mut self,
+        mut others: Self,
+        mut plug_in: impl FnMut(&mut Self, SDL_JoystickID),
+    ) {
+        for id in others.pads.iter().map(|p| p.id).collect::<Vec<_>>() {
+            others.removed(id);
+            plug_in(self, id);
+        }
+        self.leave_sc26(false);
+    }
+
     pub fn configure(&mut self, settings: &crate::config::Settings) {
         let direct_allowed = sc26_direct_hid_allowed();
         if !direct_allowed && settings.controllers {
@@ -385,7 +423,7 @@ impl Gamepads {
                 );
             });
         }
-        self.sc26_disabled = !settings.controllers || !direct_allowed;
+        self.sc26_disabled = !settings.controllers || !direct_allowed || self.sc26_elsewhere;
         if self.sc26_disabled {
             self.sc26.close_all();
             self.sc26_events.clear();

@@ -84,12 +84,7 @@ impl App {
     ) {
         // Split screen: the side playing beside this start steps aside for it.
         self.split_park_for(&connecting.settings);
-        // Drop the previous stream's handle first: on macOS its observers must be gone
-        // before the new ones install, or the old tokens are overwritten and lost.
-        drop(self.session_lock.take());
-        self.session_lock = Some(stream::session_lock::SessionLock::start());
-        self.session_locked = false;
-        self.lock_mic_was_muted = false;
+        let locked = self.lock_watch.stream_begins();
         self.ui_feedback.suspend_for_stream();
         self.work.set_stream_audio_suppressed(true);
         ui::feedback_hook::set_stream_active(&self.gui.ctx, true);
@@ -223,7 +218,7 @@ impl App {
         }
         // A bitrate the player set before a reconnect keeps automatic bitrate off, as it was.
         let manual_bitrate = connecting.plan().bitrate_before_manual.is_some();
-        let mut streaming = Streaming::new(connecting, session, facts, display);
+        let mut streaming = Streaming::new(connecting, session, facts, display, locked);
         streaming.clear_sc26_pending_warps();
         self.overlay.disconnect_quits = self.disconnect_quits(&streaming);
         self.overlay.forget_pc();
@@ -708,9 +703,6 @@ impl App {
                 );
             }
         }
-        // The lock watch belongs to the stream: stop it with the stream, so no
-        // observer or poller outlives the stream it was started for.
-        drop(self.session_lock.take());
         self.launcher.lowest_latency_paced |= streaming.paced_by_lowest_latency();
         // Left for the controller editor: Settings opens at its section, and the game keeps running.
         let settings_after = streaming.settings_after.take();
@@ -838,6 +830,9 @@ impl App {
         self.cancel_sc26_stream_pointer_buttons();
         streaming.clear_sc26_pending_warps();
         let (stop, teardown) = streaming.finish(self.window, &mut self.pads);
+        if self.split.as_ref().is_some_and(|split| split.ends) {
+            self.split_over();
+        }
         self.ui_feedback.resume_after_stream();
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
@@ -1084,19 +1079,13 @@ impl App {
         // Session locked or unlocked since the last frame: mute and restore once, on
         // the edge — the microphone through `mute_microphone`, playback through the
         // background-mute path (`audio_follows_focus`), each restored as it was.
-        let locked_now = stream::session_lock::is_locked();
-        if locked_now != self.session_locked {
-            self.session_locked = locked_now;
-            if locked_now {
-                self.lock_mic_was_muted = streaming.microphone_muted;
-                streaming.mute_microphone(true, &mut self.pads);
-            } else {
-                let was_muted = self.lock_mic_was_muted;
-                streaming.mute_microphone(was_muted, &mut self.pads);
-            }
+        if let Some(locked_now) = self.lock_watch.news() {
             // SAFETY: a live window.
             let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
-            streaming.set_session_locked(locked_now, focused);
+            streaming.follow_session_lock(locked_now, focused, &mut self.pads);
+            if let Some((other, pads)) = self.split.as_mut().and_then(|s| s.other_with_pads()) {
+                other.follow_session_lock(locked_now, focused, pads);
+            }
         }
         let sc26_events = self.pads.take_sc26_events();
         let sc26_pointer = self.pads.take_sc26_pointer_events();
@@ -1580,7 +1569,7 @@ impl App {
                 streaming.needs_redraw = true;
             }
         }
-        streaming.follow_software_badge();
+        streaming.follow_software_badge(launcher::picture_seen(win_flags));
         if self.overlay.pc_keyboard.visible || self.overlay.radial_wheel.is_overlay_visible() {
             streaming.pause_deck_imu(&mut self.pads);
         } else {

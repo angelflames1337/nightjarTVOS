@@ -1171,6 +1171,7 @@ impl App {
     pub(crate) fn begin_attempt(&mut self, plan: LaunchPlan, stopping: Vec<stream::Teardown>) {
         self.ui_feedback.suspend_for_stream();
         self.work.set_stream_audio_suppressed(true);
+        self.lock_watch.stream_starts();
         let connecting = Connecting::start(plan, self.waker.clone(), stopping);
         #[cfg(any(windows, target_os = "linux"))]
         self.recovery.watch_loss(connecting.loss_flag());
@@ -1208,10 +1209,15 @@ impl App {
     /// lost Windows or Linux render device.
     pub(crate) fn start_or_defer_reconnect(
         &mut self,
-        mut plan: LaunchPlan,
+        plan: LaunchPlan,
         teardown: stream::Teardown,
         renderer_lost: bool,
     ) {
+        // Split screen: the other side may wait for the new device already.
+        let mut plan = match self.split_waits_to_reconnect(plan) {
+            Ok(plan) => plan,
+            Err(()) => return self.push_teardown(teardown),
+        };
         #[cfg(any(windows, target_os = "linux"))]
         if renderer_lost {
             self.recovery.defer_reconnect(plan);

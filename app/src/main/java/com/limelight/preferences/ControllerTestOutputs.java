@@ -34,8 +34,10 @@ import com.limelight.binding.input.ControllerButtonMap;
 import com.limelight.binding.input.ControllerTestModel;
 import com.limelight.binding.input.RumblePolicy;
 import com.limelight.binding.input.driver.AbstractController;
+import com.limelight.binding.input.driver.WiredXboxRumble;
 import com.limelight.binding.input.haptics.GameSirHidRumbleSink;
 import com.limelight.binding.input.haptics.GameSirRumbleChoice;
+import com.limelight.binding.input.haptics.RumbleUsbPermission;
 import com.limelight.binding.usb.UsbForwarding;
 import com.limelight.nvstream.jni.MoonBridge;
 
@@ -97,6 +99,7 @@ final class ControllerTestOutputs {
     private boolean showingCompanionRumbleActions;
     /** For a GameSir controller Nightjar doesn't know: runs its motors once and asks (nightjar#320). */
     private final ControllerRumbleTrial trial;
+    private PreferenceConfiguration config;
     private boolean paused;
     private boolean destroyed;
     private LightsManager.LightsSession lightsSession;
@@ -157,20 +160,23 @@ final class ControllerTestOutputs {
         this.lightsNote = lightsNote;
         this.trial = new ControllerRumbleTrial(context, usbManager, handler, companionIoExecutor,
                 new ControllerRumbleTrial.Page() {
-            @Override public boolean shows(UsbDevice device) {
-                InputDevice current = deviceSupplier.get();
-                return !paused && !destroyed && current != null && usbSupplier.get() == null
-                        && current.getVendorId() == device.getVendorId()
-                        && current.getProductId() == device.getProductId();
+            @Override public boolean inFront() {
+                return !paused && !destroyed;
             }
 
-            @Override public void requestPermission(UsbDevice device) {
-                requestCompanionPermission(device);
+            @Override public boolean covered() {
+                return !inFront() || !rumbleActions.hasWindowFocus();
+            }
+
+            @Override public boolean requestPermission(UsbDevice device) {
+                return requestCompanionPermission(device);
             }
 
             @Override public void noteChanged() {
-                UsbDevice device = usbSupplier.get() == null ? trial.candidate(deviceSupplier.get()) : null;
-                if (device != null) setNote(rumbleNote, rumbleNoteWith(trial.note(device)));
+                InputDevice current = deviceSupplier.get();
+                UsbDevice device = usbSupplier.get() == null ? trial.candidate(current) : null;
+                int text = device != null ? trial.note(device) : usbSupplier.get() == null ? trial.goneNote(current) : 0;
+                if (text != 0) setRumbleNote(text, null);
             }
 
             @Override public void felt(UsbDevice device, GameSirHidRumbleSink sink) {
@@ -249,6 +255,7 @@ final class ControllerTestOutputs {
     }
 
     void configure(PreferenceConfiguration config) {
+        this.config = config;
         rumbleDisabledForStreams = config.disableRumble;
         motionFallbackToDevice = config.gamepadMotionSensorsFallbackToDevice;
         rumbleFeel = RumblePolicy.Feel.fromKey(config.rumbleFeel);
@@ -531,7 +538,8 @@ final class ControllerTestOutputs {
         }
     }
 
-    private void requestCompanionPermission(UsbDevice dev) {
+    /** False if Android refused to take the question. */
+    private boolean requestCompanionPermission(UsbDevice dev) {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             flags |= PendingIntent.FLAG_MUTABLE;
@@ -541,8 +549,10 @@ final class ControllerTestOutputs {
         PendingIntent pi = PendingIntent.getBroadcast(context, dev.getDeviceId(), intent, flags);
         try {
             usbManager.requestPermission(dev, pi);
+            return true;
         } catch (RuntimeException e) {
             LimeLog.warning("Controller test USB rumble permission request failed: " + e.getMessage());
+            return false;
         }
     }
 
@@ -559,7 +569,19 @@ final class ControllerTestOutputs {
         return intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
     }
 
+    /** See {@link ControllerRumbleTrial#holdsPage}. */
+    boolean holdsPage(int vendorId, int productId) {
+        return trial.holdsPage(vendorId, productId);
+    }
+
+    /** See {@link ControllerRumbleTrial#mayTurnTo}. */
+    boolean mayTurnTo(InputDevice other) {
+        return trial.mayTurnTo(other);
+    }
+
     void selectUsbController(AbstractController controller) {
+        // Also a press Android is still asking about: its answer must not make the other controller vibrate.
+        trial.forget();
         short caps = controller.getCapabilities();
         hasTouchpad = (caps & MoonBridge.LI_CCAP_TOUCHPAD) != 0;
         hasMotion = (caps & (MoonBridge.LI_CCAP_ACCEL | MoonBridge.LI_CCAP_GYRO)) != 0;
@@ -661,6 +683,7 @@ final class ControllerTestOutputs {
     void buildActions() {
         InputDevice device = deviceSupplier.get();
         AbstractController usbController = usbSupplier.get();
+        boolean focused = rumbleActions.hasFocus() || rumbleNote.isFocused();
         rumbleActions.removeAllViews();
         lightActions.removeAllViews();
         showingCompanionRumbleActions = false;
@@ -724,20 +747,59 @@ final class ControllerTestOutputs {
                 rumbleActions.requestFocus();
             });
         }
+        UsbDevice wiredXbox = androidPad && untried == null
+                ? WiredXboxRumble.find(context, usbManager, device, config) : null;
+        if (wiredXbox != null) addWiredXboxAction(wiredXbox);
         rumbleActions.setVisibility(rumbleActions.getChildCount() > 0 ? View.VISIBLE : View.GONE);
         lightActions.setVisibility(lightActions.getChildCount() > 0 ? View.VISIBLE : View.GONE);
 
         boolean anyController = device != null || usbController != null;
         String rumbleText = !anyController ? context.getString(R.string.controller_test_waiting_short) :
-                canRumble ? null : context.getString(R.string.controller_test_not_available);
+                canRumble ? null : wiredXbox != null ? wiredXboxNote(wiredXbox) :
+                androidPad && WiredXboxRumble.needsAlwaysUsb(context, usbManager, device, config) ?
+                context.getString(R.string.wired_xbox_rumble_note_always, context.getString(R.string.title_checkbox_usb_bind_all)) :
+                context.getString(R.string.controller_test_not_available);
         if (canRumble && rumbleDisabledForStreams) {
             rumbleText = context.getString(R.string.controller_test_rumble_disabled_note);
         }
-        setNote(rumbleNote, untried != null ? rumbleNoteWith(trial.note(untried)) : rumbleText);
+        int trialText = untried != null ? trial.note(untried) : usbController == null ? trial.goneNote(device) : 0;
+        setRumbleNote(trialText, rumbleText);
         boolean lightsApi = usbController != null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S;
         setNote(lightsNote, lightActions.getChildCount() > 0 ? null : !anyController ?
                 context.getString(R.string.controller_test_waiting_short) : lightsApi ?
                 context.getString(R.string.controller_test_not_available) : context.getString(R.string.controller_test_needs_android_12));
+        if (focused || rumbleNote.isFocusable()) keepFocus(focused);
+    }
+
+    /**
+     * The buttons that had the focus were built anew. While their controller is away the text beside them holds it, and it
+     * goes back to them afterwards. Left alone it would go to the Back arrow, where A leaves the page.
+     */
+    private void keepFocus(boolean focused) {
+        boolean onNote = focused && rumbleActions.getChildCount() == 0;
+        if (onNote) {
+            rumbleNote.setFocusable(true);
+            rumbleNote.requestFocus();
+        } else {
+            if (focused) rumbleActions.requestFocus();
+            rumbleNote.setFocusable(false);
+        }
+    }
+
+    /** Where the answer to the stream's question about a wired Xbox controller can be given early or changed. */
+    private void addWiredXboxAction(UsbDevice pad) {
+        boolean runs = WiredXboxRumble.answer(context, pad) == WiredXboxRumble.Answer.YES;
+        addAction(rumbleActions, runs ? R.string.wired_xbox_rumble_no : R.string.wired_xbox_rumble_yes, v -> {
+            WiredXboxRumble.remember(context, pad, !runs);
+            if (!runs && !usbManager.hasPermission(pad)) RumbleUsbPermission.ask(context, usbManager, pad);
+            buildActions();
+            rumbleActions.requestFocus();
+        });
+    }
+
+    private String wiredXboxNote(UsbDevice pad) {
+        return rumbleNoteWith(WiredXboxRumble.answer(context, pad) == WiredXboxRumble.Answer.YES
+                ? R.string.wired_xbox_rumble_note_on : R.string.wired_xbox_rumble_note_off);
     }
 
     @RequiresApi(31)
@@ -765,6 +827,13 @@ final class ControllerTestOutputs {
         String note = context.getString(text);
         return rumbleDisabledForStreams
                 ? note + "\n" + context.getString(R.string.controller_test_rumble_disabled_note) : note;
+    }
+
+    /** {@code trialText} is about a try, or 0. It is read aloud when a try changes it, not at every change of the controller. */
+    private void setRumbleNote(int trialText, String otherwise) {
+        rumbleNote.setAccessibilityLiveRegion(trial.isNews(trialText)
+                ? View.ACCESSIBILITY_LIVE_REGION_POLITE : View.ACCESSIBILITY_LIVE_REGION_NONE);
+        setNote(rumbleNote, trialText != 0 ? rumbleNoteWith(trialText) : otherwise);
     }
 
     private static void setNote(TextView view, String text) {

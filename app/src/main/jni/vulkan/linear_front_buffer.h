@@ -2,8 +2,13 @@
 
 #include <vulkan/vulkan.h>
 
+#include <unistd.h>
+
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <string>
+#include <utility>
 
 // The decisions behind the linear front buffer (vulkan_renderer_linear.cpp), without Android
 // dependencies so tests/front_buffer_compression_test.cpp can run them on the host.
@@ -36,9 +41,14 @@ inline int32_t linearBufferTransform(VkSurfaceTransformFlagBitsKHR preTransform)
 // AHARDWAREBUFFER_USAGE_FRONT_BUFFER is Android 13's
 inline constexpr int kLinearLayerApi = 33;
 
+// Only debug.nightjar.linear_front_buffer 0 turns the layer off, for comparing both on one device
+inline bool linearLayerSwitchedOff(const char* property) {
+    return property[0] == '0' && property[1] == '\0';
+}
+
 struct LinearLayerCase {
     bool confirmedUncompressed = false;  // The driver says the swapchain's image is not compressed
-    bool switchedOff = false;            // debug.nightjar.linear_front_buffer is not 1
+    bool switchedOff = false;            // debug.nightjar.linear_front_buffer 0
     bool failedBefore = false;           // In this stream
     bool hdr = false;                    // HDR metadata travels with the swapchain
     bool functions = false;              // The NDK and Vulkan entry points, and sync fd export
@@ -59,6 +69,56 @@ struct LinearLayerCase {
         return nullptr;
     }
 };
+
+// A file that is there while the layer is being set up, with the number of starts in a row that never
+// got to the end of it. One can be an app closed in just that moment, or a second stream in split
+// screen; after two the driver crashes or hangs there, and the layer isn't tried again with the same
+// app version and driver.
+class LinearSetUpMark {
+public:
+    LinearSetUpMark() = default;
+    LinearSetUpMark(std::string path, std::string attempt) : path_(std::move(path)), attempt_(std::move(attempt)) {}
+
+    bool stands() const { return read() == attempt_ + " 2"; }
+
+    bool set() const {
+        const std::string text = attempt_ + (read() == attempt_ + " 1" ? " 2" : " 1");
+        FILE* file = path_.empty() ? nullptr : fopen(path_.c_str(), "w");
+        if (!file) return false;
+        const bool written = fwrite(text.data(), 1, text.size(), file) == text.size() &&
+                fflush(file) == 0 && fsync(fileno(file)) == 0;  // Also when the device goes down with the driver
+        return fclose(file) == 0 && written;
+    }
+
+    void clear() const { remove(path_.c_str()); }
+
+private:
+    std::string read() const {
+        FILE* file = path_.empty() ? nullptr : fopen(path_.c_str(), "r");
+        if (!file) return {};
+        char left[128] = {};
+        const size_t length = fread(left, 1, sizeof(left) - 1, file);
+        fclose(file);
+        return std::string(left, length);
+    }
+
+    std::string path_;
+    std::string attempt_;
+};
+
+// Sets the layer up, or says why the swapchain's own image stays the front buffer. The layer has
+// create() (what failed, or nullptr), isLinear(), stuck() (the GPU was lost or never finished) and drop().
+template <typename Layer>
+const char* setUpLinearLayer(const LinearLayerCase& query, const LinearSetUpMark& mark, Layer&& layer) {
+    if (const char* refusal = query.refusal()) return refusal;
+    if (mark.stands()) return "crashed or hung in earlier starts";
+    if (!mark.set()) return "no place to note its start";
+    const char* failure = layer.create();
+    if (!failure && !layer.isLinear()) failure = "the buffer is not linear";
+    if (!layer.stuck()) mark.clear();
+    if (failure) layer.drop();
+    return failure;
+}
 
 // Proves that a buffer is linear: the GPU clears it to black with single lit pixels spread over
 // it, and the CPU looks for each at row * stride + column, with black around it. Tiled or

@@ -6,11 +6,13 @@
 #include <cassert>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 using vkr::FrontBufferCompression;
 using vkr::LinearLayerCase;
 using vkr::LinearProbe;
+using vkr::LinearSetUpMark;
 
 static void bothFeaturesAreRequired() {
     static VkBool32 image, swapchain;
@@ -177,8 +179,18 @@ static void linearLayerOnlyWhereTheDriverConfirmsNothing() {
         change(query);
         assert(query.refusal() && !strcmp(query.refusal(), why));
     };
-    // A confirmed image never changes, whatever else holds
+    // A confirmed image never changes, whatever else holds and whatever the switch says
     refused([](LinearLayerCase& q) { q.confirmedUncompressed = true; }, "not needed");
+    for (const char* property : {"", "1", "0"}) {
+        LinearLayerCase confirmed = linearCase();
+        confirmed.confirmedUncompressed = true;
+        confirmed.switchedOff = vkr::linearLayerSwitchedOff(property);
+        assert(confirmed.refusal() && !strcmp(confirmed.refusal(), "not needed"));
+        LinearLayerCase unconfirmed = linearCase();
+        unconfirmed.switchedOff = vkr::linearLayerSwitchedOff(property);
+        const char* refusal = unconfirmed.refusal();
+        assert(!strcmp(property, "0") ? refusal && !strcmp(refusal, "switched off") : !refusal);
+    }
     refused([](LinearLayerCase& q) { q.switchedOff = true; }, "switched off");
     refused([](LinearLayerCase& q) { q.failedBefore = true; }, "failed before");
     refused([](LinearLayerCase& q) { q.hdr = true; }, "HDR");
@@ -186,6 +198,76 @@ static void linearLayerOnlyWhereTheDriverConfirmsNothing() {
     refused([](LinearLayerCase& q) { q.functions = false; }, "missing functions");
     refused([](LinearLayerCase& q) { q.format.format = VK_FORMAT_R16G16B16A16_SFLOAT; }, "output format");
     refused([](LinearLayerCase& q) { q.format.colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT; }, "output format");
+}
+
+// Stands in for the renderer: what it is asked, in order, and what goes wrong
+struct FakeLayer {
+    const char* refused = nullptr;
+    bool linear = true;
+    bool gpuStuck = false;
+    std::string path;
+    std::string calls;
+
+    bool isMarked() const { return access(path.c_str(), F_OK) == 0; }
+
+    const char* create() {
+        assert(isMarked());  // A crash from here on is remembered
+        calls += "create ";
+        return refused;
+    }
+    bool isLinear() {
+        assert(isMarked());
+        calls += "check ";
+        return linear && !gpuStuck;
+    }
+    bool stuck() { return gpuStuck; }
+    void drop() { calls += "drop "; }
+};
+
+static void setUpGoesBackToTheSharedImageAndRemembersAStuckDriver() {
+    const std::string path = "linear-mark-" + std::to_string(getpid());
+    const LinearSetUpMark mark(path, "459 driver 1");
+    const auto setUp = [&](FakeLayer& layer, const LinearSetUpMark& with, const char* expected, const char* calls,
+                           const LinearLayerCase& query = linearCase()) {
+        layer.path = path;
+        const char* refusal = vkr::setUpLinearLayer(query, with, layer);
+        assert(expected ? refusal && !strcmp(refusal, expected) : !refusal);
+        assert(layer.calls == calls);
+    };
+    LinearLayerCase confirmed = linearCase();
+    confirmed.confirmedUncompressed = true;
+    FakeLayer untouched, good, refused, tiled;
+    setUp(untouched, mark, "not needed", "", confirmed);
+    setUp(good, mark, nullptr, "create check ");
+    refused.refused = "the buffer was refused";
+    setUp(refused, mark, "the buffer was refused", "create drop ");
+    tiled.linear = false;
+    setUp(tiled, mark, "the buffer is not linear", "create check drop ");
+    assert(access(path.c_str(), F_OK) != 0);  // None of these is a reason not to try again
+
+    // One start that never got to the end may have been closed in that moment; only a second one counts
+    const auto getStuck = [&](const LinearSetUpMark& with) {
+        FakeLayer stuck;
+        stuck.gpuStuck = true;
+        setUp(stuck, with, "the buffer is not linear", "create check drop ");
+    };
+    FakeLayer afterOne, refusedNow, stillRefused, updated, otherDriver, nowhere;
+    getStuck(mark);
+    assert(!mark.stands());
+    setUp(afterOne, mark, nullptr, "create check ");
+    getStuck(mark);
+    getStuck(mark);
+    assert(mark.stands());
+    setUp(refusedNow, mark, "crashed or hung in earlier starts", "");
+    setUp(stillRefused, mark, "crashed or hung in earlier starts", "");
+    const LinearSetUpMark newApp(path, "460 driver 1"), newDriver(path, "459 driver 2");
+    setUp(updated, newApp, nullptr, "create check ");
+    getStuck(mark);
+    getStuck(newDriver);  // The first for this driver
+    setUp(otherDriver, newDriver, nullptr, "create check ");
+    assert(!mark.stands() && !newDriver.stands());
+    const LinearSetUpMark noPlace(path + "/none", "459 driver 1");
+    setUp(nowhere, noPlace, "no place to note its start", "");
 }
 
 static void layerTurnsPreRotationBack() {
@@ -256,6 +338,7 @@ int main() {
     createSwapchain(true, shared, VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_OUT_OF_DATE_KHR);
     onlyReportDisabledWhenConfirmed();
     linearLayerOnlyWhereTheDriverConfirmsNothing();
+    setUpGoesBackToTheSharedImageAndRemembersAStuckDriver();
     layerTurnsPreRotationBack();
     probeTellsLinearFromTiledMemory();
 }
