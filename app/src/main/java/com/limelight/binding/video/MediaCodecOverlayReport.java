@@ -413,22 +413,19 @@ final class MediaCodecOverlayReport {
                         r.refreshSlots.shared() + r.shownAtOnce.unseen()) : null;
         if (dropsLine != null) decode.append('\n').append(dropsLine);
         decode.append('\n').append(r.vulkanHelper.upscalingStats());
+        DeviceFrameGeneration generation = r.vulkanHelper.frameGeneration;
+        String generationLine = generation == null ? null :
+                generation.overlayLine(r.context, PerformanceOverlay.renderedFps(frameRates));
+        if (generationLine != null) decode.append('\n').append(generationLine).append(generation.debugDetail());
         String audioLine = formatAudioDiagnosticsLine(
                 t.audioCodec, t.audioBitrateKbps, t.audioChannels, t.audioSampleRateHz, t.audioBitDepth);
         if (audioLine != null) decode.append('\n').append(audioLine);
         decode.append('\n').append(t.thermalStats());
         MoonBridge.tickCaptureClockProbe();
         long[] captureLatencyBuf = new long[4];
-        String captureLatencyHudLine = null;
-        String captureLatencyShort = null;
         if (MoonBridge.captureLatencyStats(captureLatencyBuf)) {
-            boolean displayConfirmed = captureLatencyBuf[0] != 0;
-            captureLatencyHudLine = PerformanceOverlay.captureLatencyLine(
-                    r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], false);
-            captureLatencyShort = PerformanceHudConfig.shortCaptureLatency(
-                    r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[3]);
             String captureLatencyDebugLine = PerformanceOverlay.captureLatencyLine(
-                    displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], true);
+                    captureLatencyBuf[0] != 0, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3]);
             if (captureLatencyDebugLine != null) {
                 decode.append('\n').append(captureLatencyDebugLine);
             }
@@ -443,6 +440,7 @@ final class MediaCodecOverlayReport {
                 PerformanceOverlay.average(timings, FrameLatencyStats.HOST_SENT_STAGE), t.shownDecodeTimeMs,
                 PerformanceOverlay.average(timings, 2), !mediaCodec);
         statsText = PerformanceOverlay.withDecoderDrops(r.context, statsText, fps.decoderDrops);
+        statsText = PerformanceOverlay.withLine(statsText, generationLine);
         statsText = PerformanceOverlay.withLine(statsText, t.heatLine());
         statsText = PerformanceOverlay.withLine(statsText, t.batteryLine());
         float healthFps = PerformanceOverlay.healthFps(frameRates);
@@ -466,8 +464,6 @@ final class MediaCodecOverlayReport {
                 t.shownDecodeTimeMs,
                 PerformanceOverlay.average(timings, 2),
                 !mediaCodec,
-                captureLatencyHudLine,
-                captureLatencyShort,
                 fps.decoderDrops));
         r.perfListener.onPerfUpdate(video.toString(), network, decode.toString(),
                 statsText,

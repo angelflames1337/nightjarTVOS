@@ -279,6 +279,7 @@ impl Streaming {
         let direct_motion = direct_motion::DirectMotion::new(
             session.input_handle(),
             facts.touch || cfg!(target_os = "ios"),
+            cfg!(target_os = "macos") && settings.raw_mouse,
         );
         let warp_presenter = facts.frame_warp.clone().map(|warp| {
             if facts.fps > 0 {
@@ -435,7 +436,7 @@ impl Streaming {
             #[cfg(target_os = "linux")]
             gamescope_fifo: present::FifoWatch::default(),
             #[cfg(target_os = "linux")]
-            grid_presents: false,
+            newest_presents: false,
             phase_steady_windows: std::env::var("NIGHTJAR_PHASE_STEADY_WINDOWS").ok().and_then(|windows| windows.parse().ok()).unwrap_or(phase::STEADY_WINDOWS),
             scan_waits: (0, 0),
             scan_tally: scan_sync::Tally::default(),
@@ -560,6 +561,7 @@ impl Streaming {
             closes_app: false,
             statistics: VecDeque::new(),
             menu_visible: false,
+            menu_turn: MenuTurn::default(),
             session_page_open: false,
             session_page_busy: false,
             close_session_page_requested: false,
@@ -617,6 +619,8 @@ impl Streaming {
             reported_on_planes: false,
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
+            // By the first pass of the loop, as the setting says (`frame_gen::setting`).
+            frame_gen: None,
             lut: color_lut,
             split: None,
             lens: render::Lens::default(),
@@ -694,6 +698,11 @@ impl Streaming {
         phase::reset_display_timing();
         self.taken_frames.clear();
         clear_shared_pictures(&self.shared);
+        // What it keeps on the renderer's device goes before the renderer. On Linux that waits for its
+        // thread. On Windows threads of their own let go, and hold the device until they are done.
+        if let Some(own) = self.frame_gen.take() {
+            eprintln!("nightjar: frame generation: {}", own.summary());
+        }
         self.upscaler = None;
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {

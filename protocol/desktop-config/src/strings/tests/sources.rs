@@ -649,7 +649,23 @@ pub(super) const SOURCES: [(&str, &str); 170] = [
 ];
 
 /// Read for its marked texts and its toasts only: the stream code keeps its own overlay lines.
-pub(super) const MARKED_ONLY: [(&str, &str); 71] = [
+pub(super) const MARKED_ONLY: [(&str, &str); 77] = [
+    (
+        "stream/overlay.rs",
+        include_str!("../../../../desktop-media/src/stream/overlay.rs"),
+    ),
+    (
+        "stream/mouse_mode.rs",
+        include_str!("../../../../desktop-media/src/stream/mouse_mode.rs"),
+    ),
+    (
+        "stream/frame_warp_v2.rs",
+        include_str!("../../../../desktop-media/src/stream/frame_warp_v2.rs"),
+    ),
+    (
+        "stream/packed444/tone.rs",
+        include_str!("../../../../desktop-media/src/stream/packed444/tone.rs"),
+    ),
     ("assist.rs", include_str!("../../assist.rs")),
     (
         "app/launch_probe.rs",
@@ -744,6 +760,10 @@ pub(super) const MARKED_ONLY: [(&str, &str); 71] = [
         include_str!("../../../../desktop-media/src/stream/render/pump.rs"),
     ),
     (
+        "stream/frame_gen_apple.rs",
+        include_str!("../../../../desktop-media/src/stream/frame_gen_apple.rs"),
+    ),
+    (
         "stream/notices.rs",
         include_str!("../../../../desktop-media/src/stream/notices.rs"),
     ),
@@ -786,6 +806,10 @@ pub(super) const MARKED_ONLY: [(&str, &str); 71] = [
     (
         "stream/frame_warp/mesh.rs",
         include_str!("../../../../desktop-media/src/stream/frame_warp/mesh.rs"),
+    ),
+    (
+        "stream/frame_gen.rs",
+        include_str!("../../../../desktop-media/src/stream/frame_gen.rs"),
     ),
     (
         "stream/lut.rs",

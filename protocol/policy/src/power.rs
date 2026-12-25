@@ -66,6 +66,15 @@ const TIME_AFTER_MS: u64 = 25_000;
 /// A time left beyond this says that the gauge is wrong.
 const LONGEST_MINUTES: u64 = 48 * 60;
 
+/// One part of [`Meter::text`]: the watts drawn, the hours and minutes left, the charge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Draw(f64),
+    Left(u32, u32),
+    Percent(u8),
+    PluggedIn,
+}
+
 /// Turns single readings into numbers that hold still.
 #[derive(Clone, Debug, Default)]
 pub struct Meter {
@@ -114,22 +123,30 @@ impl Meter {
     }
 
     /// "9.8 W from the battery · 2 h 40 min left · 71%", with what is known of it; `None` for a
-    /// device without a battery. English, as the rest of the overlay.
+    /// device without a battery. English, for what is copied into reports.
     pub fn text(&self) -> Option<String> {
+        self.worded(|part| match part {
+            Part::Draw(watts) => format!("{watts:.1} W from the battery"),
+            Part::Left(0, minutes) => format!("{minutes} min left"),
+            Part::Left(hours, minutes) => format!("{hours} h {minutes:02} min left"),
+            Part::Percent(percent) => format!("{percent}%"),
+            Part::PluggedIn => "plugged in".to_owned(),
+        })
+    }
+
+    /// [`Meter::text`] in the caller's words, part by part.
+    pub fn worded(&self, word: impl Fn(Part) -> String) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(mw) = self.draw_mw() {
-            parts.push(format!("{:.1} W from the battery", f64::from(mw) / 1000.0));
+            parts.push(word(Part::Draw(f64::from(mw) / 1000.0)));
         }
         if let Some(minutes) = self.minutes_left() {
-            parts.push(match (minutes / 60, minutes % 60) {
-                (0, minutes) => format!("{minutes} min left"),
-                (hours, minutes) => format!("{hours} h {minutes:02} min left"),
-            });
+            parts.push(word(Part::Left(minutes / 60, minutes % 60)));
         }
         if let Some(percent) = self.latest.percent {
-            parts.push(format!("{}%", percent.min(100)));
+            parts.push(word(Part::Percent(percent.min(100))));
             if !self.latest.on_battery {
-                parts.push("plugged in".to_owned());
+                parts.push(word(Part::PluggedIn));
             }
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
@@ -179,6 +196,38 @@ impl HeatWatch {
     }
 }
 
+/// Lets work that the stream can do without rest while the device is hot: generated pictures cost
+/// heat, and a device that slows itself down for them shows the stream's own ones late.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeatRest {
+    hot_since: Option<u64>,
+    cool_since: Option<u64>,
+    resting: bool,
+}
+
+impl HeatRest {
+    /// One look; whether the work rests has changed when it answers.
+    pub fn tick(&mut self, now_ms: u64, heat: Heat) -> Option<bool> {
+        let hot = heat == Heat::Hot;
+        let (since, other, long_enough) = if hot {
+            (&mut self.hot_since, &mut self.cool_since, HOT_FOR_MS)
+        } else {
+            (&mut self.cool_since, &mut self.hot_since, COOL_FOR_MS)
+        };
+        *other = None;
+        let lasted = now_ms.saturating_sub(*since.get_or_insert(now_ms));
+        if hot == self.resting || lasted < long_enough {
+            return None;
+        }
+        self.resting = hot;
+        Some(hot)
+    }
+
+    pub const fn resting(&self) -> bool {
+        self.resting
+    }
+}
+
 /// A home screen on which nothing moved for this long lets the display rest.
 pub const REST_AFTER_MS: u64 = 1_000;
 
@@ -218,6 +267,25 @@ mod tests {
             left_mwh: Some(20_000),
             heat: Heat::Normal,
         }
+    }
+
+    #[test]
+    fn work_rests_while_the_device_is_hot_and_goes_on_once_it_stayed_cool() {
+        let mut rest = HeatRest::default();
+        let mut changes = Vec::new();
+        for second in 0..200u64 {
+            let heat = match second {
+                // A peak of nine seconds, then lasting heat, with a short dip in the way down.
+                5..=13 | 30..=59 | 80..=82 => Heat::Hot,
+                60..=79 => Heat::Warm,
+                _ => Heat::Normal,
+            };
+            if let Some(rests) = rest.tick(second * 1000, heat) {
+                assert_eq!(rests, rest.resting());
+                changes.push((second, rests));
+            }
+        }
+        assert_eq!(changes, [(40, true), (143, false)]);
     }
 
     #[test]

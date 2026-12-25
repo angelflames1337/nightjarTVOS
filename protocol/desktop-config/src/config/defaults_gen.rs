@@ -3,10 +3,10 @@
 
 use super::{
     AnalogScrolling, AudioChannels, CardSize, CodecPreference, DecoderPreference, DisplayOutput,
-    ErrorCorrection, FramePacing, GamepadMenuCombo, GamepadQuitCombo, GraphicsCard, HomeGroup, HomeLayout,
-    HomeOrder, HomeSort, HostDisplay, Language, MicEcho, MouseMode, OpenOnStart, OverlayCorner,
-    OverlayMode, PyroWaveDecoder, QualityMode, ReduceMotion, Renderer, Settings, Theme, Upscaling,
-    VideoScaling, WindowMode,
+    ErrorCorrection, FrameGeneration, FramePacing, GamepadMenuCombo, GamepadQuitCombo,
+    GraphicsCard, HomeGroup, HomeLayout, HomeOrder, HomeSort, HostDisplay, Language, MicEcho,
+    MouseMode, OpenOnStart, OverlayCorner, OverlayMode, PyroWaveDecoder, QualityMode,
+    ReduceMotion, Renderer, Settings, Theme, Upscaling, VideoScaling, WindowMode,
 };
 
 pub use nightjar_policy::settings_catalog_gen::{
@@ -62,6 +62,7 @@ pub const DESKTOP_SETTING_KEYS: &[&str] = &[
     "right_alt_as_meta",
     "swap_macos_modifiers",
     "shift_wheel_vertical",
+    "raw_mouse",
     "capture_system_keys",
     "system_keys_fullscreen_only",
     "controllers",
@@ -138,6 +139,7 @@ pub const DESKTOP_SETTING_KEYS: &[&str] = &[
     "upscale_sharpness",
     "frame_warp",
     "motion_cover",
+    "frame_generation",
     "open_on_start",
     "console_home",
     "simple_smoothness",
@@ -255,6 +257,7 @@ pub const DESKTOP_OVERRIDE_KEYS: &[&str] = &[
     "right_alt_as_meta",
     "swap_macos_modifiers",
     "shift_wheel_vertical",
+    "raw_mouse",
     "capture_system_keys",
     "system_keys_fullscreen_only",
     "controllers",
@@ -319,6 +322,7 @@ pub const DESKTOP_OVERRIDE_KEYS: &[&str] = &[
     "upscale_sharpness",
     "frame_warp",
     "motion_cover",
+    "frame_generation",
     "pointer_region_lock",
     "floating_stream_button",
     "touch_mode",
@@ -398,6 +402,7 @@ pub(super) fn default_settings() -> Settings {
         right_alt_as_meta: false,
         swap_macos_modifiers: false,
         shift_wheel_vertical: false,
+        raw_mouse: false,
         capture_system_keys: true,
         system_keys_fullscreen_only: false,
         controllers: true,
@@ -474,6 +479,7 @@ pub(super) fn default_settings() -> Settings {
         upscale_sharpness: 50,
         frame_warp: false,
         motion_cover: false,
+        frame_generation: FrameGeneration::Off,
         open_on_start: OpenOnStart::Pcs,
         console_home: true,
         simple_smoothness: nightjar_policy::simple_profile::Smoothness::Auto,

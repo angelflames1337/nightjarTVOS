@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::stream_overlay_widgets::{kbps_for, position_for, positions_for, slider_ceiling};
-use crate::ui::dialogs::{SheetChoice, choice_sheet};
+use crate::ui::dialogs::{ChoiceSearch, SheetChoice, choice_sheet};
 
 /// A row whose choices open in a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -273,6 +273,7 @@ impl Launcher {
             // From the next frame on: the press that opened the list is not a choice in it.
             self.split_pick = Some(pick);
             self.split_pick_opened = true;
+            self.split_query.clear();
             ui.ctx().request_repaint();
         }
     }
@@ -828,12 +829,18 @@ impl Launcher {
         }
         let lines: Vec<_> = choices.iter().map(|(line, _)| line.clone()).collect();
         let opened = std::mem::take(&mut self.split_pick_opened);
+        let long = matches!(pick, Pick::Game(_)) && lines.len() >= policy::SEARCH_FROM;
+        let search = long.then_some(ChoiceSearch {
+            words: &mut self.split_query,
+            first: self.input_source == crate::input_source::InputSource::Keyboard,
+        });
         let outcome = choice_sheet(
             ui.ctx(),
             Anchor::Below(anchor),
             anchor.width(),
             &lines,
             opened,
+            search,
         );
         if outcome == MenuOutcome::Open {
             return;
@@ -951,7 +958,7 @@ fn paint_row(
             let size = vec2(design_tokens::SIZE_SWITCH_W, design_tokens::SIZE_SWITCH_H);
             let track = Rect::from_min_size(pos2(right - size.x, middle - size.y / 2.0), size);
             let mut shapes = Vec::new();
-            let along = ctx.animate_bool_responsive(response.id.with("switch"), *on);
+            let along = widgets::switch_along(ctx, response.id, *on);
             widgets::switch_shapes(&mut shapes, ctx, track, along);
             ui.painter().extend(shapes);
             right = track.left() - space::M;

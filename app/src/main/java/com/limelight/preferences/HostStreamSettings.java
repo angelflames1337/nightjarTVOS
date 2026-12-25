@@ -613,6 +613,8 @@ public class HostStreamSettings extends NightjarActivity {
         private FoldPreference scope;
         private FoldPreference more;
         private final Map<String, HostStreamRow> advanced = new LinkedHashMap<>();
+        /** The row a link opened this page for: it shows even while it does nothing. */
+        private String opened;
 
         // Like the main settings screen, keep folded rows available to summary and capability updates.
         @Override
@@ -633,6 +635,7 @@ public class HostStreamSettings extends NightjarActivity {
             buildPreferenceScreen();
             if (focus != null && advanced.containsKey(focus)) {
                 activity.moreVideo = true;
+                opened = focus;
                 placeVideoRows();
             }
             View root = getView();
@@ -754,6 +757,7 @@ public class HostStreamSettings extends NightjarActivity {
             row(video, "pacing", R.string.title_frame_pacing, this::showPacing);
             row(video, "yuv444", R.string.title_sharp_color, () -> showSwitch("yuv444", R.string.title_sharp_color));
             row(video, "full_range", R.string.title_full_range, () -> showSwitch("full_range", R.string.title_full_range));
+            row(video, "frame_generation", R.string.title_frame_generation, this::showFrameGeneration);
             row(video, "vulkan_render", R.string.title_vulkan_render, () -> showSwitch("vulkan_render", R.string.title_vulkan_render));
             if (activity.showsEnhancement(HostCapabilities.RTX_HDR)) {
                 row(video, "rtx_hdr", R.string.title_rtx_hdr, () -> showEnhancement(HostStreamProfile.Field.RTX_HDR, R.string.title_rtx_hdr));
@@ -833,7 +837,14 @@ public class HostStreamSettings extends NightjarActivity {
             int hidden = 0;
             boolean foldColor = setting("yuv444").followsMain() && setting("full_range").followsMain();
             boolean foldUpscaling = setting("upscaling").followsMain() && setting("sharpness").followsMain();
+            PreferenceConfiguration config = activity.effective();
             for (HostStreamRow row : advanced.values()) {
+                // As in the main settings, a row that does nothing leaves unless a value was chosen for it.
+                if (row.followsMain() && !row.getKey().equals(opened)
+                        && !HostStreamProfileSummary.applies(activity, config, row.getKey())) {
+                    video.removePreference(row);
+                    continue;
+                }
                 boolean optional;
                 switch (row.getKey()) {
                     case "yuv444": case "full_range": optional = foldColor; break;
@@ -928,6 +939,7 @@ public class HostStreamSettings extends NightjarActivity {
         private void showDisplayScale() { HostStreamSettingDialogs.showDisplayScale(this, activity); }
         private void showCodec() { HostStreamSettingDialogs.showCodec(this, activity); }
         private void showHdrFormat() { HostStreamSettingDialogs.showHdrFormat(this, activity); }
+        private void showFrameGeneration() { HostStreamSettingDialogs.showFrameGeneration(this, activity); }
         private void showUpscaling() { HostStreamSettingDialogs.showUpscaling(this, activity); }
         private void showDisplay() { HostStreamSettingDialogs.showDisplay(this, activity); }
         private void showSharpness() { HostStreamSettingDialogs.showSharpness(this, activity); }

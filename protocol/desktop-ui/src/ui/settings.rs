@@ -116,6 +116,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["native_decoders"],
         &["frame_warp"],
         &["motion_cover"],
+        &["frame_generation"],
         &["adaptive_quality"],
         &["quality_min_short_edge"],
         &["quality_min_fps"],
@@ -203,6 +204,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["pc_keyboard_navigation_keys"],
         &["swap_macos_modifiers"],
         &["shift_wheel_vertical"],
+        &["raw_mouse"],
     ],
     &[
         &["audio"],
@@ -409,9 +411,10 @@ pub(super) use widgets::setting_row;
 use choices::{
     EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED, NoResults, back_button_name,
     controllers_name, decoder_name, emulated_controller_matches, enhancement_choice,
-    lower_bitrate_name, mouse_name, no_results, offers_extended_emulated_controllers, picked_keys,
-    roaming_name, scrolling_name, sharp_color_name, short_edge_name, system_keys_name, unused_with,
-    video_position_name, vrr_choice_name, window_name,
+    lower_bitrate_name, mouse_name, no_results, not_used_with,
+    offers_extended_emulated_controllers, picked_keys, roaming_name, scrolling_name,
+    sharp_color_name, short_edge_name, system_keys_name, video_position_name, vrr_choice_name,
+    window_name,
 };
 use frame::Form;
 use row::{LayerState, PreviewSlot, settings_row};

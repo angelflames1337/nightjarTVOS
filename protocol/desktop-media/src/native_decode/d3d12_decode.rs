@@ -2545,9 +2545,10 @@ mod session_impl {
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Device;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
     use windows::Win32::Media::MediaFoundation as mf;
@@ -2803,20 +2804,20 @@ mod session_impl {
         /// future presenter bridge: open it as an `ID3D11Texture2D` on the presenter device
         /// (same adapter). The handle stays owned by the caller.
         pub fn shared_handle(&self) -> Result<HANDLE> {
-            // GENERIC_ALL: the presenter needs read/sample access to the shared texture.
-            const GENERIC_ALL: u32 = 0x1000_0000;
-            win(
-                unsafe {
-                    self.device.CreateSharedHandle(
-                        &self.resource,
-                        None,
-                        GENERIC_ALL,
-                        windows_core::PCWSTR::null(),
-                    )
-                },
-                "CreateSharedHandle(output resource)",
-            )
+            output_handle(&self.device, &self.resource)
         }
+    }
+
+    fn output_handle(device: &ID3D12Device, resource: &ID3D12Resource) -> Result<HANDLE> {
+        // GENERIC_ALL: the presenter needs read/sample access to the shared texture.
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        win(
+            // SAFETY: the session owns the resource and its creating device through this call.
+            unsafe {
+                device.CreateSharedHandle(resource, None, GENERIC_ALL, windows_core::PCWSTR::null())
+            },
+            "CreateSharedHandle(output resource)",
+        )
     }
 
     impl Drop for OutputLease {
@@ -3115,6 +3116,8 @@ mod session_impl {
         #[allow(dead_code, reason = "kept alive for COM decoder/heap lifetime")]
         video_device: mf::ID3D12VideoDevice,
         device: ID3D12Device,
+        /// The presenter's device, once it refused an output made on D3D12: every output is made there then.
+        transient_d3d11: Option<ID3D11Device>,
         queue: ID3D12CommandQueue,
         copy_queue: ID3D12CommandQueue,
         decoder: mf::ID3D12VideoDecoder,
@@ -3204,10 +3207,16 @@ mod session_impl {
     /// One transient output, resting in COMMON and shared so its lease can export a handle.
     fn transient_texture(
         device: &ID3D12Device,
+        transient_d3d11: Option<&ID3D11Device>,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> Result<ID3D12Resource> {
+        // Create the share on D3D11, then import it into the copy queue device.
+        // Some drivers reject the reverse direction despite advertising sharing support.
+        if let Some(d3d11) = transient_d3d11 {
+            return transient_texture_from_d3d11(device, d3d11, width, height, format);
+        }
         let mut resource: Option<ID3D12Resource> = None;
         win(
             unsafe {
@@ -3225,6 +3234,98 @@ mod session_impl {
         resource.ok_or_else(|| {
             D3d12DecodeError::Windows("transient texture creation returned no resource".into())
         })
+    }
+
+    #[cfg(test)]
+    fn transient_d3d11_device(device: &ID3D12Device) -> Result<ID3D11Device> {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        // SAFETY: the adapter stays alive through device creation and the output is local.
+        unsafe {
+            let factory: IDXGIFactory4 = win(CreateDXGIFactory1(), "CreateDXGIFactory1")?;
+            let adapter: IDXGIAdapter = win(
+                factory.EnumAdapterByLuid(device.GetAdapterLuid()),
+                "EnumAdapterByLuid",
+            )?;
+            let mut d3d11 = None;
+            win(
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_FLAG(0),
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d11),
+                    None,
+                    None,
+                ),
+                "D3D11CreateDevice(shared transient)",
+            )?;
+            d3d11.ok_or_else(|| {
+                D3d12DecodeError::Windows("D3D11CreateDevice returned no device".into())
+            })
+        }
+    }
+
+    /// Create a shared output on the session's D3D11 device and open it on D3D12.
+    fn transient_texture_from_d3d11(
+        device: &ID3D12Device,
+        d3d11: &ID3D11Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<ID3D12Resource> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
+        };
+        // SAFETY: descriptors are local and the shared handle is closed after opening.
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED).0
+                    as u32,
+            };
+            let mut texture = None;
+            win(
+                d3d11.CreateTexture2D(&desc, None, Some(&mut texture)),
+                "CreateTexture2D(shared transient)",
+            )?;
+            let texture = texture.ok_or_else(|| {
+                D3d12DecodeError::Windows("CreateTexture2D returned no texture".into())
+            })?;
+            let dxgi: IDXGIResource1 = win(texture.cast(), "shared texture QI")?;
+            let handle = win(
+                dxgi.CreateSharedHandle(
+                    None,
+                    (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0,
+                    windows_core::PCWSTR::null(),
+                ),
+                "CreateSharedHandle(D3D11 transient)",
+            )?;
+            let mut resource = None;
+            let opened = device.OpenSharedHandle(handle, &mut resource);
+            let _ = CloseHandle(handle);
+            win(opened, "OpenSharedHandle(D3D11 transient)")?;
+            resource.ok_or_else(|| {
+                D3d12DecodeError::Windows("OpenSharedHandle returned no resource".into())
+            })
+        }
     }
 
     /// A D3D12 device on adapter 0: the ignored GPU gates' and measurements' open path.
@@ -3302,7 +3403,59 @@ mod session_impl {
         Ok(capacity)
     }
 
+    fn check_import(
+        presenter: &ID3D11Device,
+        device: &ID3D12Device,
+        resource: &ID3D12Resource,
+    ) -> Result<bool> {
+        use windows::Win32::Graphics::Direct3D11::{ID3D11Device1, ID3D11Texture2D};
+        let opener: ID3D11Device1 = win(presenter.cast(), "presenter ID3D11Device1")?;
+        let handle = output_handle(device, resource)?;
+        // SAFETY: the session owns the resource. Close the NT handle on either outcome.
+        let result = unsafe {
+            let opened = opener.OpenSharedResource1::<ID3D11Texture2D>(handle);
+            let _ = CloseHandle(handle);
+            opened
+        };
+        match result {
+            Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => Ok(false),
+            other => win(other, "OpenSharedResource1(first NV12 output)").map(|_| true),
+        }
+    }
+
     impl Session {
+        /// Lets the presenter open the first output before any picture is submitted or leased. Some drivers
+        /// refuse an NV12 texture made on D3D12, whatever the codec; the outputs are made on D3D11 then.
+        pub(crate) fn prepare_output(mut self, presenter: &ID3D11Device) -> Result<Self> {
+            if self.format != DXGI_FORMAT_NV12 {
+                return Ok(self);
+            }
+            let start = self.state.capacity();
+            let outputs = &mut self.resources[start..];
+            if check_import(presenter, &self.device, &outputs[0])? {
+                return Ok(self);
+            }
+            eprintln!(
+                "nightjar: NV12 import returned E_INVALIDARG, retrying with D3D11-created outputs"
+            );
+            for output in outputs.iter_mut() {
+                *output = transient_texture_from_d3d11(
+                    &self.device,
+                    presenter,
+                    self.width,
+                    self.height,
+                    self.format,
+                )?;
+            }
+            if !check_import(presenter, &self.device, &outputs[0])? {
+                return Err(D3d12DecodeError::Windows(
+                    "D3D11-created NV12 output also refused (E_INVALIDARG)".into(),
+                ));
+            }
+            self.transient_d3d11 = Some(presenter.clone());
+            Ok(self)
+        }
+
         /// Opens a session on a device this session creates on adapter 0 (the ignored-test and
         /// measurement path; a presenter-lent device goes through [`Session::open_on_device`]).
         pub fn open(params: &CodecParams) -> Result<Self> {
@@ -3543,8 +3696,15 @@ mod session_impl {
                     D3d12DecodeError::Windows("DPB slot creation returned no resource".into())
                 })?);
             }
+            let transient_d3d11 = None;
             for _ in 0..transient_count {
-                resources.push(transient_texture(&device, width, height, format)?);
+                resources.push(transient_texture(
+                    &device,
+                    transient_d3d11.as_ref(),
+                    width,
+                    height,
+                    format,
+                )?);
             }
             // Reference-only shadows (reference-only mode only): one individually
             // allocated texture per DPB slot, created in COMMON on a non-shared
@@ -3667,6 +3827,7 @@ mod session_impl {
             Ok(Self {
                 video_device,
                 device,
+                transient_d3d11,
                 queue,
                 copy_queue,
                 decoder,
@@ -3795,14 +3956,21 @@ mod session_impl {
                 return free;
             }
             let started = std::time::Instant::now();
-            let made = transient_texture(&self.device, self.width, self.height, self.format)
-                .and_then(|texture| {
-                    let fence: ID3D12Fence = win(
-                        unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_SHARED) },
-                        "CreateFence(presenter)",
-                    )?;
-                    Ok((texture, fence))
-                });
+            let made = transient_texture(
+                &self.device,
+                self.transient_d3d11.as_ref(),
+                self.width,
+                self.height,
+                self.format,
+            )
+            .and_then(|texture| {
+                let fence: ID3D12Fence = win(
+                    // SAFETY: the live session owns the device and the initial fence value is zero.
+                    unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_SHARED) },
+                    "CreateFence(presenter)",
+                )?;
+                Ok((texture, fence))
+            });
             match made {
                 Ok((texture, fence)) => {
                     self.resources.push(texture);
@@ -5158,6 +5326,35 @@ mod session_impl {
                 .expect("decode first AU")
                 .expect("the IDR is marked for output");
             session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
+
+        #[test]
+        #[ignore = "requires D3D12VA HEVC and D3D11 shared NV12 on adapter 0"]
+        fn gpu_hevc_d3d11_shared_output() {
+            use windows::Win32::Graphics::Direct3D11::{ID3D11Device1, ID3D11Texture2D};
+            let clip = crate::mp4::read(crate::latency_bench::HEVC_CLIP).unwrap();
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::HevcParser::new();
+            let info = parser.parse_access_unit(au).unwrap();
+            let session = Session::open_hevc(&info.params).unwrap();
+            let device = transient_d3d11_device(&session.device).unwrap();
+            let first = session.resources[session.state.capacity()].clone();
+            let works = check_import(&device, &session.device, &first).unwrap();
+            let mut session = session.prepare_output(&device).unwrap();
+            assert_eq!(session.transient_d3d11.is_none(), works);
+            assert_eq!(first == session.resources[session.state.capacity()], works);
+            let presenter: ID3D11Device1 = device.cast().unwrap();
+            let lease = session.decode_picture_hevc(au, &info).unwrap().unwrap();
+            lease.wait().unwrap();
+            let handle = lease.shared_handle().unwrap();
+            // SAFETY: the lease owns the texture and we own the exported NT handle.
+            let opened = unsafe {
+                let result = presenter.OpenSharedResource1::<ID3D11Texture2D>(handle);
+                let _ = CloseHandle(handle);
+                result
+            };
+            let _texture = opened.expect("presenter must open the re-exported NV12 texture");
             assert_lease_readback(&session, &lease);
         }
 

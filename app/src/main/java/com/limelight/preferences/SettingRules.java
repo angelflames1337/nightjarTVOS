@@ -43,10 +43,10 @@ final class SettingRules {
     }
 
     /**
-     * Render through Vulkan, Frame Warp or Smooth over lost frames, whichever puts frames through the Vulkan renderer (VideoRendererChoice),
-     * as the title of its setting; 0 when none does. Before Android 10 none runs.
+     * Render through Vulkan, Frame Warp, Smooth over lost frames or Frame generation, whichever puts frames through the Vulkan
+     * renderer (VideoRendererChoice), as the title of its setting; 0 when none does. Before Android 10 none runs.
      */
-    static int vulkanPathTitle(SharedPreferences prefs) {
+    static int vulkanPathTitle(Context context, SharedPreferences prefs) {
         if (android.os.Build.VERSION.SDK_INT < VideoRendererChoice.MIN_SDK) return 0;
         if (prefs.getBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)) return R.string.title_vulkan_render;
         if (prefs.getBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, false)) {
@@ -55,7 +55,11 @@ final class SettingRules {
         if (prefs.getBoolean(PreferenceConfiguration.MOTION_COVER_PREF_STRING, false)) {
             return R.string.title_motion_cover;
         }
-        return 0;
+        // PreferenceConfiguration.generatesFrames; PyroWave draws them in its own renderer.
+        boolean generates = FrameGenerationChoice.fromPreference(
+                prefs.getString(PreferenceConfiguration.FRAME_GENERATION_PREF_STRING, null)).on();
+        return generates && !pyroWaveChosen(prefs) && !vrrOn(context, prefs) && !showsAsTheyCome(prefs) ?
+                R.string.title_frame_generation : 0;
     }
 
     /** The codec's name in tags; it reads the same in every language. */
@@ -65,7 +69,8 @@ final class SettingRules {
     static final java.util.Set<String> TAGGED_SWITCHES = new java.util.HashSet<>(java.util.Arrays.asList(
             PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING,
             "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC, PHASE_LOCK,
-            PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING));
+            PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING,
+            PreferenceConfiguration.HDR_MAX_BRIGHTNESS_PREF_STRING, "checkbox_mute_on_focus_loss"));
 
     /**
      * Why a row does nothing with the other settings as they are, or null. A setting that works only in some setups
@@ -82,6 +87,13 @@ final class SettingRules {
                 return context.getString(R.string.tag_unused_without_any, context.getString(R.string.title_lower_bitrate),
                         context.getString(R.string.title_adaptive_quality_setting));
             }
+            case PreferenceConfiguration.FRAME_GENERATION_PREF_STRING:
+                if (!FrameGenerationChoice.fromPreference(prefs.getString(key, null)).on()) return null;
+                // Every frame shows as it comes there, which leaves no refresh to fill. PyroWave's renderer paces them
+                // on the PC's frame times instead and knows which are free (PreferenceConfiguration.generatesFrames).
+                if (vrrOn(context, prefs)) return pyroWaveChosen(prefs) ? null : unusedWith(context, R.string.title_vrr);
+                return showsAsTheyCome(prefs) ? unusedWith(context, FramePacingChoice.isUltra(FramePacingChoice.read(prefs)) ?
+                        R.string.pacing_ultra : R.string.pacing_latency) : null;
             case HdrFormatChoice.PREF_KEY:
             case PreferenceConfiguration.HDR_MAX_BRIGHTNESS_PREF_STRING:
                 return prefs.getBoolean("checkbox_enable_hdr", false) ? null :
@@ -115,7 +127,7 @@ final class SettingRules {
                 // The Vulkan renderer uses its own FramePacer (without checkbox_fractional_vsync),
                 // and Frame Warp shows a held frame at the next refresh once the PC's model is locked
                 // (GlesUpscaler.drawFrame): neither reads Fractional V-Sync.
-                int vulkan = vulkanPathTitle(prefs);
+                int vulkan = vulkanPathTitle(context, prefs);
                 if (vulkan != 0) return unusedWith(context, vulkan);
                 if (!fractionalVsyncApplies(context, prefs)) {
                     return context.getString(R.string.tag_unused_with, StreamSettings.entryFor(context,
@@ -131,7 +143,7 @@ final class SettingRules {
                 return fractionalVsyncRefreshReason(context, prefs);
             case PHASE_LOCK: {
                 if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
-                int phaseVulkan = vulkanPathTitle(prefs);
+                int phaseVulkan = vulkanPathTitle(context, prefs);
                 if (phaseVulkan != 0) return unusedWith(context, phaseVulkan);
                 if (pyroWaveChosen(prefs)) return context.getString(R.string.tag_unused_with, PYROWAVE);
                 if (!"off".equals(prefs.getString("upscaling_mode", "off"))) {
@@ -148,7 +160,7 @@ final class SettingRules {
                 int mode = PreferenceConfiguration.readLowLatencyReleaseMode(prefs);
                 if (mode == PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD) return null;
                 if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
-                int releaseVulkan = vulkanPathTitle(prefs);
+                int releaseVulkan = vulkanPathTitle(context, prefs);
                 if (releaseVulkan != 0) return unusedWith(context, releaseVulkan);
                 if (pyroWaveChosen(prefs)) return context.getString(R.string.tag_unused_with, PYROWAVE);
                 if (!"off".equals(prefs.getString("upscaling_mode", "off"))) {
@@ -176,12 +188,12 @@ final class SettingRules {
         }
     }
 
-    private static String unusedWith(Context context, int title) {
+    static String unusedWith(Context context, int title) {
         return context.getString(R.string.tag_unused_with, context.getString(title));
     }
 
     /** Low latency and Ultra low latency: frames go to the screen as they come. */
-    private static boolean showsAsTheyCome(SharedPreferences prefs) {
+    static boolean showsAsTheyCome(SharedPreferences prefs) {
         String pacing = FramePacingChoice.read(prefs);
         return FramePacingChoice.LATENCY.equals(pacing) || FramePacingChoice.ULTRA.equals(pacing);
     }
@@ -319,15 +331,27 @@ final class SettingRules {
 
     /**
      * The Vulkan renderer (explicit Vulkan or Frame Warp) scales the picture itself and replaces
-     * the upscaler, so upscaling rows do nothing while either path is active on Android 10+.
+     * the upscaler, so upscaling rows do nothing while either path is active on Android 10+. PyroWave has its own
+     * renderer, which upscales whatever they say (MediaCodecDecoderRenderer.setup).
      */
-    static boolean upscalingApplies(SharedPreferences prefs) {
-        return vulkanPathTitle(prefs) == 0;
+    static boolean upscalingApplies(Context context, SharedPreferences prefs) {
+        return pyroWaveChosen(prefs) || vulkanPathTitle(context, prefs) == 0;
+    }
+
+    /**
+     * A chosen upscaler stays in the list and says that Vulkan renders: a stream that cannot use Vulkan falls back and
+     * upscales after all. Off has nothing to say there.
+     */
+    static boolean upscalingShown(Context context, SharedPreferences prefs) {
+        return upscalingApplies(context, prefs) || !"off".equals(prefs.getString(PreferenceConfiguration.UPSCALING_PREF_STRING, "off"));
     }
 
     /** Only FSR and SGSR sharpen; Off and Smooth have nothing to adjust. */
-    static boolean upscalingUsesSharpness(SharedPreferences prefs) {
-        if (!upscalingApplies(prefs)) return false;
+    static boolean upscalingUsesSharpness(Context context, SharedPreferences prefs) {
+        return upscalingApplies(context, prefs) && sharpeningChosen(prefs);
+    }
+
+    private static boolean sharpeningChosen(SharedPreferences prefs) {
         String mode = prefs.getString(PreferenceConfiguration.UPSCALING_PREF_STRING, "off");
         return "fsr1".equals(mode) || "sgsr1".equals(mode);
     }
@@ -492,31 +516,60 @@ final class SettingRules {
     static final String SCREEN2_RESOLUTION = "list_resolution_screen2";
 
     /**
-     * The rows shown only while some stream on this device can use them, decided by what no stream can change: this
-     * device has what they act on, or the stored main setting they sit under is on (and no stream menu, external
-     * display, second screen or PC's, game's or profile's settings can make them act without it) (whenApplies). One
-     * whose stored value is not its default stays, saying why it does nothing now (whenReason); search finds the others
-     * with that reason, and opening the result shows the row. Settings never reads a PC's, game's or profile's stored
-     * values to decide what it shows: a row they or the stream menu can make act is in {@link #NOTE_ROWS}, and Thermal
-     * protection, which a PC's or one stream's Automatic bitrate lets act, is always shown with its own tag.
+     * The rows shown only while this device has what they act on, or the main setting they belong to is on
+     * (whenApplies). One whose stored value is not its default stays, saying why it does nothing now (whenReason);
+     * search finds the others with that reason, and opening the result shows the row, for a PC or one stream whose own
+     * choice makes it act. Settings never reads a PC's, game's or profile's stored values to decide what it shows.
+     * Thermal protection, which a PC's or one stream's Automatic bitrate lets act, is always shown with its own tag.
      */
     static final java.util.List<String> WHEN_ROWS = java.util.Arrays.asList(
             VIBRATE_STRENGTH, MOUSE_SPEED, MOUSE_NAV_BUTTONS, LOCAL_MOUSE_CURSOR,
             TRACKPAD_SPEED, LOCAL_CURSOR_SPEED, ACCELERATION_CURVE,
+            PreferenceConfiguration.THREE_FINGER_TAP_PREF_STRING, PreferenceConfiguration.FOUR_FINGER_TAP_PREF_STRING,
+            PreferenceConfiguration.TRACKPAD_SCROLL_SPEED_PREF_STRING, PreferenceConfiguration.RIGHT_ALT_AS_META_PREF_STRING,
             MOMENTUM_GLIDE, TRACKPAD_AREA, FINGER_TAPS, FINGER_TAP_ON_CANCEL, PINCH_TO_ZOOM, TRACKPAD_SENSITIVITY_X, TRACKPAD_SENSITIVITY_Y, TRACKPAD_SWAP_AXIS, NATIVE_TOUCHPAD,
             STYLUS_BUTTON_PRIMARY, STYLUS_BUTTON_SECONDARY, STYLUS_BUTTON_TERTIARY, STYLUS_BUTTON_TAIL,
             BACK_AS_META, PreferenceConfiguration.SOUND_AS_MEDIA_PREF_STRING, OVERLAY_POSITION, OVERLAY_SIZE, OVERLAY_OPACITY,
             SCREEN2_RESOLUTION,
+            PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING,
+            PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING,
             IGDB_SECRET);
 
     /**
-     * Rows always shown, because the stream menu or a PC's, game's or profile's settings can make them act: Automatic
-     * quality's minimums (the stream menu's choice for a PC or one stream) and the sharpness (their upscaler). While
-     * the main settings leave them nothing to do they say why (whenReason).
+     * Rows that belong to another row and leave with it, as {@link #WHEN_ROWS} do, with the reason their tag gives
+     * ({@link #unusedReason}). Only a row whose page for a PC, game or profile offers it too, or that nothing there can
+     * make act, may be here; the others (HDR maximum brightness, Fractional V-Sync, Display phase lock, the Vulkan front
+     * buffer, Mute on focus loss) stay and say why.
+     */
+    static final java.util.List<String> TAGGED_ROWS = java.util.Arrays.asList(
+            HdrFormatChoice.PREF_KEY, "checkbox_onscreen_own_player");
+
+    /**
+     * Rows always shown, because the stream menu turns Automatic quality on for a PC or one stream, which then uses
+     * these minimums: they say why while the main settings leave them nothing to do.
      */
     static final java.util.List<String> NOTE_ROWS = java.util.Arrays.asList(
-            ADAPTIVE_QUALITY_MIN_RESOLUTION, ADAPTIVE_QUALITY_MIN_FPS, PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING,
-            PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING);
+            ADAPTIVE_QUALITY_MIN_RESOLUTION, ADAPTIVE_QUALITY_MIN_FPS);
+
+    /** Whether the row {@code key} leaves the list while it does nothing. */
+    static boolean leavesWhenIdle(String key) {
+        return WHEN_ROWS.contains(key) || TAGGED_ROWS.contains(key);
+    }
+
+    /** Whether a row that can leave the list ({@link #leavesWhenIdle}) does nothing now. */
+    static boolean idle(Context context, String key, SharedPreferences prefs, SettingDevices devices) {
+        // Beside a chosen FSR or SGSR it stays and says why, as Upscaling does (upscalingShown).
+        if (PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING.equals(key)) return !sharpeningChosen(prefs);
+        if (WHEN_ROWS.contains(key)) return !whenApplies(context, key, prefs, devices);
+        if (!TAGGED_ROWS.contains(key)) return false;
+        return unusedReason(context, key, prefs) != null;
+    }
+
+    /** Whether a tap with three or four fingers does something (GameFingerTouchHandler.handleFingerTapGesture). */
+    private static boolean fingerTapChosen(SharedPreferences prefs) {
+        return !"none".equals(prefs.getString(PreferenceConfiguration.THREE_FINGER_TAP_PREF_STRING, "keyboard"))
+                || !"none".equals(prefs.getString(PreferenceConfiguration.FOUR_FINGER_TAP_PREF_STRING, "none"));
+    }
 
     /** The IGDB client ID, kept apart from the settings (GameInfo.keyPrefs). */
     private static boolean igdbClientIdSet(Context context) {
@@ -534,7 +587,7 @@ final class SettingRules {
             case ADAPTIVE_QUALITY_MIN_FPS:
                 return qualityLimitsApply(prefs);
             case PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING:
-                return upscalingUsesSharpness(prefs);
+                return upscalingUsesSharpness(context, prefs);
             case VIBRATE_STRENGTH:
                 return prefs.getBoolean("checkbox_vibrate_fallback", false);
             case MOUSE_SPEED:
@@ -549,13 +602,18 @@ final class SettingRules {
             case MOMENTUM_GLIDE:
             case TRACKPAD_AREA:
             case FINGER_TAPS:
-            case FINGER_TAP_ON_CANCEL:
             case PINCH_TO_ZOOM:
+            case PreferenceConfiguration.THREE_FINGER_TAP_PREF_STRING:
+            case PreferenceConfiguration.FOUR_FINGER_TAP_PREF_STRING:
                 // Not by the stored touch mode: an external display makes the screen a trackpad whatever it is
                 // (GameVideoOutput), the stream menu shows the on-screen controller (whose modern style has a pointer
                 // touchpad) without saving it, and the second screen picks its touch mode for its own stream. Only a
                 // device without a touch screen has nothing these act on.
                 return devices.touchscreen();
+            case FINGER_TAP_ON_CANCEL:
+                return devices.touchscreen() && fingerTapChosen(prefs);
+            case PreferenceConfiguration.TRACKPAD_SCROLL_SPEED_PREF_STRING:
+                return devices.touchscreen() || devices.touchpad();
             case TRACKPAD_SENSITIVITY_X:
             case TRACKPAD_SENSITIVITY_Y:
             case TRACKPAD_SWAP_AXIS:
@@ -567,6 +625,7 @@ final class SettingRules {
             case STYLUS_BUTTON_TAIL:
                 return devices.stylus();
             case BACK_AS_META:
+            case PreferenceConfiguration.RIGHT_ALT_AS_META_PREF_STRING:
                 return devices.keyboard();
             case PreferenceConfiguration.SOUND_AS_MEDIA_PREF_STRING:
                 return devices.leAudioEarbuds();
@@ -585,16 +644,20 @@ final class SettingRules {
         }
     }
 
-    /** Why a row of {@link #WHEN_ROWS} or {@link #NOTE_ROWS} does nothing now, in one short line; null while it applies. */
+    /**
+     * Why a row that leaves while it is idle ({@link #leavesWhenIdle}), or one of {@link #NOTE_ROWS}, does nothing now,
+     * in one short line; null while it applies.
+     */
     static String whenReason(Context context, String key, SharedPreferences prefs, SettingDevices devices) {
+        if (TAGGED_ROWS.contains(key)) return unusedReason(context, key, prefs);
         if (whenApplies(context, key, prefs, devices)) return null;
         switch (key) {
             case ADAPTIVE_QUALITY_MIN_RESOLUTION:
             case ADAPTIVE_QUALITY_MIN_FPS:
                 return context.getString(R.string.tag_unused_without, context.getString(R.string.title_adaptive_quality_setting));
             case PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING: {
-                int vulkan = vulkanPathTitle(prefs);
-                if (!upscalingApplies(prefs)) return unusedWith(context, vulkan != 0 ? vulkan : R.string.title_vulkan_render);
+                int vulkan = vulkanPathTitle(context, prefs);
+                if (!upscalingApplies(context, prefs)) return unusedWith(context, vulkan != 0 ? vulkan : R.string.title_vulkan_render);
                 String mode = prefs.getString(PreferenceConfiguration.UPSCALING_PREF_STRING, "off");
                 if ("off".equals(mode)) return context.getString(R.string.tag_unused_without, context.getString(R.string.title_upscaling));
                 return context.getString(R.string.tag_unused_with,
@@ -613,9 +676,15 @@ final class SettingRules {
             case MOMENTUM_GLIDE:
             case TRACKPAD_AREA:
             case FINGER_TAPS:
-            case FINGER_TAP_ON_CANCEL:
             case PINCH_TO_ZOOM:
+            case PreferenceConfiguration.THREE_FINGER_TAP_PREF_STRING:
+            case PreferenceConfiguration.FOUR_FINGER_TAP_PREF_STRING:
+            case PreferenceConfiguration.TRACKPAD_SCROLL_SPEED_PREF_STRING:
                 return context.getString(R.string.tag_unused_no_touchscreen);
+            case FINGER_TAP_ON_CANCEL:
+                return devices.touchscreen() ? context.getString(R.string.tag_unused_without_any,
+                        context.getString(R.string.title_three_finger_tap), context.getString(R.string.title_four_finger_tap))
+                        : context.getString(R.string.tag_unused_no_touchscreen);
             case TRACKPAD_SENSITIVITY_X:
             case TRACKPAD_SENSITIVITY_Y:
             case TRACKPAD_SWAP_AXIS:
@@ -627,6 +696,7 @@ final class SettingRules {
             case STYLUS_BUTTON_TAIL:
                 return context.getString(R.string.tag_unused_no_stylus);
             case BACK_AS_META:
+            case PreferenceConfiguration.RIGHT_ALT_AS_META_PREF_STRING:
                 return context.getString(R.string.tag_unused_no_keyboard);
             case PreferenceConfiguration.SOUND_AS_MEDIA_PREF_STRING:
                 return context.getString(R.string.tag_unused_no_le_earbuds);

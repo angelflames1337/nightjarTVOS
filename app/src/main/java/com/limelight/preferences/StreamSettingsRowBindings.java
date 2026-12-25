@@ -25,6 +25,7 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.input.touch.TouchMode;
 import com.limelight.binding.video.PyroWaveDecoderRenderer;
+import com.limelight.binding.video.VideoRendererChoice;
 import com.limelight.outside.GamesOutside;
 import com.limelight.pin.PinGate;
 import com.limelight.ui.AppTheme;
@@ -435,7 +436,11 @@ final class StreamSettingsRowBindings {
             StreamSettingsDisplayOptions.setAutomaticBitrate(settings, (Boolean) value);
             return true;
         });
-        fragment.findPreference("checkbox_phone_performance_hints").setEnabled(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) fragment.removeSetting("checkbox_phone_performance_hints");
+        if (Build.VERSION.SDK_INT < VideoRendererChoice.MIN_SDK) {
+            fragment.removeSetting(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING);
+            fragment.removeSetting(PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING);
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             fragment.removeSetting("list_decoder_cpu_warmup");
         }
@@ -484,6 +489,15 @@ final class StreamSettingsRowBindings {
         });
         hdr.setOnPreferenceChangeListener((preference, value) -> {
             StreamSettingsSearchAndSummaries.updateCodecSummary(fragment, codec, codec.getValue(), (Boolean) value);
+            return true;
+        });
+        ListPreference generation = (ListPreference) fragment.findPreference(PreferenceConfiguration.FRAME_GENERATION_PREF_STRING);
+        if (!FrameGenerationChoice.offered(activity, FrameGenerationChoice.fromPreference(generation.getValue()))
+                .contains(FrameGenerationChoice.CHIP)) {
+            StreamSettingsDisplayOptions.removeValue(fragment, generation.getKey(), FrameGenerationChoice.CHIP.value, () -> { });
+        }
+        generation.setOnPreferenceChangeListener((preference, value) -> {
+            if (FrameGenerationChoice.fromPreference((String) value).on()) offerItsPacing(fragment);
             return true;
         });
         // The screen row opens Video. Replacing custom video settings needs a separate confirmation.
@@ -916,5 +930,21 @@ final class StreamSettingsRowBindings {
                 fragment.dualSenseConsentShowing = false;
             }
         });
+    }
+
+    /** Frame generation was turned on: with a lowest-delay pacing it does nothing, so the switch is right here. */
+    private static void offerItsPacing(StreamSettingsFragment fragment) {
+        SharedPreferences prefs = fragment.getPreferenceManager().getSharedPreferences();
+        if (!SettingRules.showsAsTheyCome(prefs) || SettingRules.vrrOn(fragment.getActivity(), prefs)) return;
+        String pacing = fragment.getString(FramePacingChoice.isUltra(FramePacingChoice.read(prefs)) ?
+                R.string.pacing_ultra : R.string.pacing_latency);
+        new NavigationDialogBuilder(fragment.getActivity()).setTitle(R.string.title_frame_generation)
+                .setMessage(fragment.getString(R.string.frame_generation_pacing_message, pacing))
+                .setPositiveButton(R.string.frame_generation_pacing_switch, (dialog, which) -> {
+                    BalancedPacingNotice.nothingToAsk(fragment.getActivity());
+                    ((ListPreference) fragment.findPreference(PreferenceConfiguration.FRAME_PACING_PREF_STRING))
+                            .setValue(FramePacingChoice.BALANCED);
+                })
+                .setNegativeButton(android.R.string.cancel, null).show();
     }
 }

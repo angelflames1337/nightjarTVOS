@@ -146,9 +146,9 @@ pub(super) fn draw_controls_sections(
         |ui, s| toggle(ui, &mut s.pointer_region_lock),
     );
     // Automatic moves the PC's pointer as Captured does while a game holds it.
-    if s.mouse_mode == MouseMode::Absolute {
-        unused_with(rows, mouse_name(s.mouse_mode));
-    }
+    rows.unused(s.mouse_mode != MouseMode::Absolute, || {
+        not_used_with(mouse_name(s.mouse_mode))
+    });
     setting_row(
         ui,
         s,
@@ -305,7 +305,7 @@ pub(super) fn draw_controls_sections(
         target_os = "ios",
         target_os = "tvos"
     )) {
-        rows.unused(!s.swap_macos_modifiers, || {
+        rows.applies(!s.swap_macos_modifiers, || {
             trf("Not used with {}", &[&tr("Swap Command and Option keys")])
         });
     }
@@ -422,6 +422,17 @@ pub(super) fn draw_controls_sections(
                 "macOS scrolls sideways while Shift is held. Turn on for games that use Shift with the mouse wheel; programs on the PC then decide what Shift and the wheel do.",
             ),
             |ui, s| toggle(ui, &mut s.shift_wheel_vertical),
+        );
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["raw_mouse"],
+            en("Ignore the Mac's pointer acceleration"),
+            en(
+                "macOS moves the pointer further the faster the mouse moves, which makes aiming in a game uneven. Turn on to send the mouse's own motion; the Mac's tracking speed no longer applies then, so set the speed on the PC or in the game.",
+            ),
+            |ui, s| toggle(ui, &mut s.raw_mouse),
         );
     }
 
@@ -723,6 +734,7 @@ pub(super) fn draw_controls_sections(
         "Mutes stream playback on this device while keeping microphone forwarding and PC audio active.",
         |ui, s| toggle(ui, &mut s.mute_audio),
     );
+    rows.applies(!s.mute_audio, || not_used_with(tr("Mute audio")));
     setting_row(
         ui,
         s,
@@ -782,8 +794,8 @@ pub(super) fn draw_controls_sections(
                 .response
         },
     );
-    // Never left out: a PC's, game's or profile's settings can show the overlay for theirs.
-    rows.unused(s.overlay, || {
+    // The second screen's Control Center can show the overlay without saving it.
+    rows.applies(s.overlay || s.dual_screen, || {
         trf("Not used without {}", &[&tr("Performance overlay")])
     });
     setting_row(
@@ -804,7 +816,7 @@ pub(super) fn draw_controls_sections(
                 .response
         },
     );
-    rows.unused(s.overlay, || {
+    rows.applies(s.overlay || s.dual_screen, || {
         trf("Not used without {}", &[&tr("Performance overlay")])
     });
     setting_row(
@@ -820,7 +832,7 @@ pub(super) fn draw_controls_sections(
             overlay_size_list(ui, list, &mut s.overlay_size, on)
         },
     );
-    rows.unused(s.overlay, || {
+    rows.applies(s.overlay || s.dual_screen, || {
         trf("Not used without {}", &[&tr("Performance overlay")])
     });
     setting_row(
@@ -1004,9 +1016,14 @@ pub(super) fn draw_controls_sections(
         |ui, s| toggle(ui, &mut s.stream_tips),
     );
     rows.group("");
-    // Never left out: a PC's, game's or profile's settings can show the overlay for theirs.
-    rows.unused(s.overlay, || {
-        trf("Not used without {}", &[&tr("Performance overlay")])
+    let compact =
+        super::tv::overlay_mode(rows.tv, s.overlay_mode) == crate::config::OverlayMode::Compact;
+    rows.applies(s.overlay && compact || s.dual_screen, || {
+        if s.overlay {
+            not_used_with(tr(s.overlay_mode.label()))
+        } else {
+            trf("Not used without {}", &[&tr("Performance overlay")])
+        }
     });
     setting_row(
         ui,
@@ -1036,8 +1053,7 @@ pub(super) fn draw_controls_sections(
         "Mirror the stream onto a connected second screen (audio and controllers stay on the main screen). Requires PC support.",
         |ui, s| toggle(ui, &mut s.dual_screen),
     );
-    // Never left out: a PC's, game's or profile's settings can turn Dual screen mode on for theirs.
-    rows.unused(s.dual_screen, || {
+    rows.applies(s.dual_screen, || {
         trf("Not used without {}", &[&tr("Dual screen mode")])
     });
     let own_size = tr("Second screen’s own size");

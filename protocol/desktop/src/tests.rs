@@ -213,6 +213,7 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
     settings.upscaling = config::Upscaling::Fsr1;
     settings.frame_warp = true;
     settings.motion_cover = true;
+    settings.frame_generation = config::FrameGeneration::Automatic;
     super::small_stream(&mut settings);
     assert!(
         !settings.prefer_yuv444 && !settings.sdr_10bit,
@@ -224,8 +225,8 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
         "nor upscaling"
     );
     assert!(
-        !settings.frame_warp && !settings.motion_cover,
-        "nor Frame Warp or Smooth over lost frames"
+        !settings.frame_warp && !settings.motion_cover && !settings.frame_generation.on(),
+        "nor Frame Warp, Smooth over lost frames or Frame generation"
     );
     assert_eq!(
         (
@@ -255,14 +256,15 @@ fn a_session_nobody_sees_needs_no_gpu_renderer() {
         codec: config::CodecPreference::PyroWave,
         frame_warp: true,
         motion_cover: true,
+        frame_generation: config::FrameGeneration::Automatic,
         ..Default::default()
     };
     assert!(settings.needs_gpu());
     super::input_only_settings(&mut settings);
     assert_eq!(settings.gpu_need(), None);
     assert!(
-        !settings.frame_warp && !settings.motion_cover,
-        "no picture to shift"
+        !settings.frame_warp && !settings.motion_cover && !settings.frame_generation.on(),
+        "no picture to shift or to predict"
     );
     assert_eq!(
         (
@@ -441,6 +443,79 @@ fn the_overlay_sits_in_its_corner() {
         super::overlay_anchor(OverlayCorner::TopLeft, camera, look),
         (egui::Align2::LEFT_TOP, egui::vec2(100.0, 16.0))
     );
+}
+
+/// Long languages: Statistics and the Compact line stay on the screen.
+#[test]
+fn the_translated_overlay_fits_the_screen() {
+    use nightjar_desktop_config::strings::{Lang, with_lang};
+    use nightjar_desktop_media::stream::overlay::{Measures, compact, statistics};
+    use ui::stream_hud::{Stats, StatsLook, stats};
+    let measures = Measures {
+        rendered_fps: Some(60.0),
+        received_fps: Some(120.0),
+        refresh_hz: Some(60.0),
+        video_mbps: Some(198.2),
+        wire_mbps: Some(218.4),
+        loss_percent: Some(10.55),
+        network_ms: Some(118.0),
+        variance_ms: Some(12.0),
+        host_ms: Some(14.4),
+        host_to_network_ms: Some(16.8),
+        capture_ms: Some(12.1),
+        decode_ms: Some(10.15),
+        render_ms: Some(10.42),
+        decoder_sw: Some(true),
+        decoder_drops: Some(125),
+        bit_depth: Some(10),
+        chroma: Some("4:4:4"),
+        ..Measures::default()
+    };
+    for lang in [Lang::De, Lang::Ru, Lang::Pl] {
+        with_lang(lang, || {
+            let lines = statistics("3840x2160 120 fps, AV1", &measures);
+            let line = compact(&measures);
+            let title = &lines[0].1;
+            let ctx = egui::Context::default();
+            nightjar_desktop_ui::theme::apply(&ctx);
+            for (size, what) in [
+                (
+                    egui::vec2(640.0, 480.0),
+                    Stats::Lines {
+                        title,
+                        lines: &lines[1..],
+                    },
+                ),
+                (
+                    egui::vec2(1280.0, 720.0),
+                    Stats::Compact {
+                        mark: "●",
+                        health: [255; 3],
+                        text: &line.text,
+                        notice: None,
+                    },
+                ),
+            ] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                let mut rect = egui::Rect::NOTHING;
+                for _ in 0..3 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    ctx.run_ui(input, |ui| {
+                        let ctx = ui.ctx().clone();
+                        let corner = egui::Align2::LEFT_TOP;
+                        let gap = egui::Vec2::splat(8.0);
+                        rect = stats(&ctx, corner, gap, what, StatsLook::default());
+                    })
+                    .textures_delta
+                    .clear();
+                }
+                assert!(screen.contains_rect(rect), "{lang:?}: {rect:?} in {size}");
+            }
+        });
+    }
 }
 
 /// The Control Center is drawn at a size of its own, with the overlay in the same pass: opening it

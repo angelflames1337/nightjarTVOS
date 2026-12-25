@@ -366,6 +366,7 @@ impl Streaming {
             .set_menu(false, false, self.curtain_down())
             .unwrap_or(false);
         other.menu_visible = true;
+        other.menu_turn.goes_on(&mut self.menu_turn);
         other.refresh_host_audio();
         other.text_field.apply(window, true);
         // Only what was captured before is kept: nothing is captured while the menu is up.
@@ -519,6 +520,7 @@ impl Streaming {
             } else if self.texture.upload_take(renderer, &mut p.decoded) {
                 p.uploaded = true;
                 self.uploaded_epoch = self.texture.destroy_epoch();
+                self.frame_gen_uploaded(p.decoded.number);
                 fresh = true;
                 self.unshown.shown();
                 self.first_frame = true;
