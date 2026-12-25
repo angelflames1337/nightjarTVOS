@@ -7,6 +7,8 @@
 //! `Connection.c`, the thread and socket parts of `VideoStream.c`, `AudioStream.c` and
 //! `ControlStream.c`, with Nightjar's `android_connection.c` (input-only sessions, the
 //! microphone with the last stage), its network grace and video receive buffer patches.
+//! Modified 2026-12-24 by RamazanKara and contributors for [Rubylight](https://github.com/RamazanKara/Rubylight)
+//! to read packet and frame counters together.
 //!
 //! Applications plug in a [`VideoDecoder`], an [`AudioRenderer`] and a [`Listener`]; the
 //! session never decodes, renders or plays anything itself. It is platform-neutral: the
@@ -363,6 +365,9 @@ pub trait Listener: Send + Sync {
     /// name why a 10-bit packed request streams 8-bit, and so the client can remember them for
     /// its next launch (which comes before DESCRIBE).
     fn host_packed444_modes(&self, _modes: u8) {}
+    /// The Dolby codecs the host would send for this stream's channels (`RtspOutcome::host_dolby`),
+    /// so the client can suggest passthrough only where it works.
+    fn host_dolby(&self, _codecs: u8) {}
     /// The HDR format this stream's ANNOUNCE asked for (one `rubylight_protocol::hdr` bit, 0 for
     /// stock HDR), with the `hdr::DV_81_FULL_RANGE` flag beside a Dolby Vision 8.1 asked for full
     /// range and `hdr::PACKED_HDR10_PLUS` on a packed 4:4:4 stream asked for with HDR10+; called
@@ -868,7 +873,7 @@ impl Session {
             ..Default::default()
         };
         if let Some(video) = &self.parts.video_shared {
-            stats.video = *video.stats.lock().unwrap_or_else(|p| p.into_inner());
+            stats.video = video.stats();
             stats.frames_submitted = video.counters.submitted.load(Ordering::Relaxed);
             stats.frames_need_idr = video.counters.need_idr.load(Ordering::Relaxed);
             stats.decode_queue_overflows = video.counters.queue_overflows.load(Ordering::Relaxed);

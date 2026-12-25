@@ -5,6 +5,10 @@ import static org.junit.Assert.*;
 import com.limelight.nvstream.jni.MoonBridge;
 
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+import org.robolectric.util.ReflectionHelpers;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -12,6 +16,7 @@ import java.nio.ByteOrder;
 import java.util.Random;
 
 /** Made-up HEVC access units shaped like the Rubylight host's: slice, then the RPU, then FEC padding. */
+@RunWith(RobolectricTestRunner.class)
 public class HdrBitstreamTest {
     /** NAL type 62, layer 0, TemporalId 0; an RPU ends with 0x80. */
     private static byte[] rpu() {
@@ -179,6 +184,31 @@ public class HdrBitstreamTest {
     }
 
     @Test
+    public void aDolbyVisionFrameLosesItsHdr10PlusSeiToo() {
+        byte[] hdr10Plus = t35Sei(HDR10_PLUS, 20);
+        byte[] vivid = t35Sei(VIVID, 300);
+        byte[][] metadata = {concat(hdr10Plus, vivid), concat(vivid, hdr10Plus), hdr10Plus, vivid};
+        for (byte[] units : metadata) {
+            byte[] au = concat(AUD, units, slice(), rpu());
+            int[] range = new int[2];
+            int[] direct = new int[2];
+            assertTrue(HdrBitstream.findVividSei(au, au.length, true, range));
+            assertTrue(HdrBitstream.findVividSei(direct(au, 50), au.length, true, direct));
+            assertArrayEquals(new int[] {AUD.length, AUD.length + units.length}, range);
+            assertArrayEquals(range, direct);
+        }
+        // Another unit ends the run, and a frame that ends after its metadata still counts.
+        byte[] apart = concat(hdr10Plus, AUD, vivid, slice());
+        int[] range = new int[2];
+        assertTrue(HdrBitstream.findVividSei(apart, apart.length, true, range));
+        assertArrayEquals(new int[] {0, hdr10Plus.length}, range);
+        assertTrue(HdrBitstream.findVividSei(hdr10Plus, hdr10Plus.length, true, range));
+        assertArrayEquals(new int[] {0, hdr10Plus.length}, range);
+        byte[] none = concat(AUD, slice(), rpu());
+        assertFalse(HdrBitstream.findVividSei(none, none.length, true, range));
+    }
+
+    @Test
     public void aVividSeiWithoutAnythingBeforeItIsFound() {
         byte[] vivid = t35Sei(VIVID, 10);
         byte[] au = concat(vivid, slice());
@@ -238,6 +268,22 @@ public class HdrBitstreamTest {
         for (String other : new String[] {"c2.qti.hevc.decoder", "OMX.amlogic.hevc.decoder.awesome2",
                 "c2.exynos.hevc.decoder", "c2.android.hevc.decoder", "OMX.Nvidia.h265.decode"}) {
             assertFalse(other, HdrBitstream.dropsVivid(other, hevc));
+        }
+    }
+
+    @Test
+    @Config(sdk = 34)
+    public void dolbysOwnDecoderLosesVividOnMediaTekChipsOnly() {
+        int hevc = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
+        for (String maker : new String[] {"Mediatek", " MediaTek Inc. ", "MTK"}) {
+            ReflectionHelpers.setStaticField(android.os.Build.class, "SOC_MANUFACTURER", maker);
+            assertTrue(maker, HdrBitstream.dropsVivid("c2.dolby.vision.decoder", hevc));
+            assertFalse(maker, HdrBitstream.dropsVivid("c2.dolby.vision.decoder", MoonBridge.VIDEO_FORMAT_AV1_MAIN10));
+            assertFalse(maker, HdrBitstream.dropsVivid("c2.android.hevc.decoder", hevc));
+        }
+        for (String maker : new String[] {"QTI", "Qualcomm", "Samsung", "Google", "Amlogic", "unknown", null}) {
+            ReflectionHelpers.setStaticField(android.os.Build.class, "SOC_MANUFACTURER", maker);
+            assertFalse(maker, HdrBitstream.dropsVivid("c2.dolby.vision.decoder", hevc));
         }
     }
 

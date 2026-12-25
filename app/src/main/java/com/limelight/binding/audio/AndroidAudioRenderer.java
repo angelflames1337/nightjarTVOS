@@ -11,6 +11,7 @@ import android.os.SystemClock;
 import androidx.annotation.RequiresApi;
 
 import com.limelight.LimeLog;
+import com.limelight.R;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.utils.ProblemReport;
@@ -200,6 +201,27 @@ public class AndroidAudioRenderer implements AudioRenderer {
         } catch (RuntimeException unavailable) {
             return false;
         }
+    }
+
+    /** What to say when the output mixes surround down to stereo, 0 for nothing. hostDolby: {@link MoonBridge#getHostDolby}. */
+    public int stereoOutputMessage(int channels, int hostDolby) {
+        if (channels <= 2 || isSoundPlaced()) return 0;
+        int playable = AudioPassthrough.playableCodecs(channels);
+        boolean stereo = AudioOutputSupport.playsStereoOnly(context, audioOutputDevice, asMedia,
+                (playable & AudioPassthrough.CODEC_PCM) != 0);
+        LimeLog.info("Audio output: " + (stereo ? "stereo only" : "surround, or it doesn't say") + " for " + channels
+                + " channels; takes " + AudioPassthrough.names(playable) + " directly, the PC offers "
+                + AudioPassthrough.names(hostDolby));
+        if (!stereo) return 0;
+        for (int codec : new int[] {AudioPassthrough.CODEC_AC3, AudioPassthrough.CODEC_EAC3}) {
+            if (!preferredOutputSupports(codec, channels)) playable &= ~codec;
+        }
+        return stereoOnlyMessage(playable, hostDolby);
+    }
+
+    /** For an output that plays stereo only: Dolby helps where both the output and the PC have it. */
+    static int stereoOnlyMessage(int playable, int hostDolby) {
+        return (playable & hostDolby) != 0 ? R.string.audio_output_dolby_only : R.string.audio_output_stereo_only;
     }
 
     /** Who places this stream's sound around the player, known before {@link #setup}; null with Spatial sound off. */

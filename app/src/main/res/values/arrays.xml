@@ -155,12 +155,14 @@
 
     <!-- Frame pacing's row: stored in frame_pacing. -->
     <string-array name="frame_pacing_choice_names">
+        <item>@string/pacing_ultra</item>
         <item>@string/pacing_latency</item>
         <item>@string/pacing_balanced</item>
         <item>@string/pacing_balanced_alt</item>
         <item>@string/pacing_smoothness</item>
     </string-array>
     <string-array name="frame_pacing_choice_values" translatable="false">
+        <item>ultra</item>
         <item>latency</item>
         <item>balanced</item>
         <item>cap-fps</item>
@@ -294,11 +296,13 @@
         <item>@string/mtk_low_latency_auto</item>
         <item>@string/mtk_low_latency_boost</item>
         <item>@string/mtk_low_latency_off</item>
+        <item>@string/mtk_low_latency_tv_full_rate</item>
     </string-array>
     <string-array name="mtk_low_latency_mode_values" translatable="false">
         <item>auto</item>
         <item>boost</item>
         <item>off</item>
+        <item>tv_full_rate</item>
     </string-array>
     <string-array name="low_latency_release_mode_names">
         <item>@string/low_latency_release_standard</item>

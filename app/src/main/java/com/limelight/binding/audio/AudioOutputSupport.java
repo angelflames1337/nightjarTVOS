@@ -11,14 +11,18 @@ import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioProfile;
 import android.media.AudioTrack;
 import android.media.audiofx.AudioEffect;
 import android.os.Build;
 
 import com.limelight.LimeLog;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
@@ -452,6 +456,8 @@ final class AudioOutputSupport {
                     firstSurround = 2 + side;
                 } else {
                     if (channels >= 3) mix += 0.7071f * input[base + 2];
+                    // The subwoofer's channel, 9 dB down on each side.
+                    if (channels >= 6) mix += 0.3536f * input[base + 3];
                     firstSurround = 4 + side;
                 }
                 for (int c = firstSurround; c < channels; c += 2) mix += 0.7071f * input[base + c];
@@ -514,6 +520,72 @@ final class AudioOutputSupport {
         } catch (RuntimeException e) {
             return new int[0][];
         }
+    }
+
+    /**
+     * Every output the stream's sound can go to has two channels at most, and Android places no surround there.
+     * directPcm: the route takes the stream's channels as PCM without Android's mixer.
+     */
+    static boolean playsStereoOnly(Context context, String preference, boolean asMedia, boolean directPcm) {
+        if (context == null) return false;
+        try {
+            AudioManager manager = (AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
+            if (manager == null) return false;
+            AudioAttributes sound = pcmAttributes(false, false, asMedia);
+            AudioDeviceInfo chosen = findPreferredOutputDevice(context, preference);
+            boolean knowsRoute = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
+            List<AudioDeviceInfo> route = knowsRoute ? manager.getAudioDevicesForAttributes(sound)
+                    : Arrays.asList(manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS));
+            // directPcm is about Android's own route, which a chosen output needn't be.
+            boolean direct = directPcm && (chosen == null
+                    || knowsRoute && route.stream().allMatch(output -> output.getId() == chosen.getId()));
+            List<AudioDeviceInfo> outputs = new ArrayList<>(chosen != null ? Collections.singletonList(chosen) : route);
+            outputs.removeIf(output -> isForCalls(output.getType()));
+            PackageManager pm = context.getPackageManager();
+            boolean tv = pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+                    || pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+            if (direct && !outputs.stream().allMatch(output -> hasTwoSpeakers(output.getType(), tv))) return false;
+            return stereoOnly(outputs.stream().mapToInt(AudioOutputSupport::pcmChannels).toArray())
+                    && (SpatialSound.read(context, preference, sound) & SpatialSound.RENDERS) == 0;
+        } catch (RuntimeException e) {
+            LimeLog.warning("Could not read the audio output's channels: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** Before Android 13 a phone lists these among its outputs, though a stream never plays there. */
+    static boolean isForCalls(int type) {
+        return type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || type == AudioDeviceInfo.TYPE_TELEPHONY;
+    }
+
+    /**
+     * An output that can't have more than two speakers. Phones take 5.1 PCM directly for these too (Qualcomm's
+     * direct_pcm) and mix it down in the sound chip; anywhere else a direct 5.1 path means surround.
+     */
+    static boolean hasTwoSpeakers(int type, boolean tv) {
+        return SpatialSound.kind(type) == SpatialSound.HEADPHONES
+                || !tv && (type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || type == 24); // 24: the speaker at a safe volume
+    }
+
+    /** {@code most}: each output's channels, 0 where it doesn't say, which leaves the answer open. */
+    static boolean stereoOnly(int[] most) {
+        for (int channels : most) if (channels < 1 || channels > 2) return false;
+        return most.length > 0;
+    }
+
+    /** The most PCM channels an output lists, 0 when it lists none. Before Android 12 Dolby's count is among them. */
+    private static int pcmChannels(AudioDeviceInfo output) {
+        int most = 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            for (AudioProfile profile : output.getAudioProfiles()) {
+                if (profile.getFormat() != AudioFormat.ENCODING_PCM_16BIT) continue;
+                for (int mask : profile.getChannelMasks()) most = Math.max(most, Integer.bitCount(mask));
+                for (int mask : profile.getChannelIndexMasks()) most = Math.max(most, Integer.bitCount(mask));
+            }
+            return most;
+        }
+        for (int count : output.getChannelCounts()) most = Math.max(most, count);
+        return most;
     }
 
     static void sendAudioFxSession(Context context, AudioTrack track, boolean open) {

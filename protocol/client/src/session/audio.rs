@@ -5,6 +5,8 @@
 //!
 //! Ported from moonlight-common-c's `AudioStream.c` (GPL-3.0, Cameron Gutman and
 //! contributors).
+//! Modified 2026-12-24 by RamazanKara and contributors for [Rubylight](https://github.com/RamazanKara/Rubylight)
+//! to measure startup audio progress on the socket read clock.
 
 use std::collections::VecDeque;
 use std::net::UdpSocket;
@@ -587,8 +589,10 @@ fn receive_thread(
                 break;
             }
         };
+        let pending = receiver.startup_packets();
+        let read_us = (pending != 0).then(now_us);
         session.received((0..count).map(|i| batch.length(i)).sum());
-        let mut fallback_now = None;
+        let mut fallback_now = read_us;
         for i in 0..count {
             let datagram = batch.datagram(i);
             let arrival = batch
@@ -634,6 +638,9 @@ fn receive_thread(
                     }
                 }
             });
+        }
+        if let Some(read_us) = read_us {
+            receiver.finish_startup_read(pending, read_us);
         }
         *lock(&shared.stats) = receiver.stats();
     }

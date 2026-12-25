@@ -302,7 +302,7 @@ fn changing_one_recommended_row_never_wipes_manual_bitrate_or_mode() {
         (2560, 1440, 165, 150_000, CodecPreference::Hevc)
     );
     // Changing Stream smoothness must also keep manual bitrate, resolution, FPS, codec, and HDR intact,
-    // while turning VRR off for Balanced and turning V-Sync + fractional V-Sync off for Lowest delay.
+    // while turning VRR off for Balanced and turning V-Sync + fractional V-Sync off for Low delay.
     simple_apply_row(
         &mut s,
         &display,
@@ -666,7 +666,7 @@ fn a_hand_change_that_equals_another_profile_reads_as_custom() {
     );
 }
 
-/// An install from before Balanced was the default keeps Lowest latency, and its row still reads Auto.
+/// An install from before Balanced was the default keeps Low latency, and its row still reads Auto.
 #[test]
 fn a_lowest_latency_kept_from_before_reads_as_auto() {
     use crate::ui::settings::{SimpleRow, simple_row_custom};
@@ -1058,10 +1058,8 @@ fn row_counts_at_defaults() {
 /// The main settings' rows at their defaults, every fold open, the new "Show debug settings" included.
 /// Each platform lists only the rows its build can use, so the number is its own: macOS has none of
 /// Linux' renderer and display output rows; Windows has rows of its own in their place.
-const ROWS_AT_DEFAULTS: usize = if cfg!(windows) {
+const ROWS_AT_DEFAULTS: usize = if cfg!(any(windows, target_os = "macos")) {
     138
-} else if cfg!(target_os = "macos") {
-    137
 } else {
     139
 };

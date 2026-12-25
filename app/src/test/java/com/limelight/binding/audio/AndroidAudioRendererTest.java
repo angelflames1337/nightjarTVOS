@@ -3,7 +3,10 @@ package com.limelight.binding.audio;
 import android.app.Application;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.media.AudioDeviceInfo;
 import android.media.AudioTrack;
+
+import com.limelight.R;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -42,9 +45,9 @@ public class AndroidAudioRendererTest {
         assertEquals(2, AndroidAudioRenderer.reserveStarvations(stats));
     }
 
-    @Test public void headsetMixKeepsLeftRightAndCenterInTheirCorrectChannels() {
+    @Test public void headsetMixKeepsEveryChannelInItsPlace() {
         for (int channels : new int[] {6, 8}) {
-            short[][] expected = {{1000, 0}, {0, 1000}, {707, 707}, {0, 0},
+            short[][] expected = {{1000, 0}, {0, 1000}, {707, 707}, {354, 354},
                     {707, 0}, {0, 707}, {707, 0}, {0, 707}};
             for (int channel = 0; channel < channels; channel++) {
                 short[] input = new short[channels];
@@ -54,6 +57,32 @@ public class AndroidAudioRendererTest {
                 assertArrayEquals(expected[channel], stereo);
             }
         }
+    }
+
+    @Test public void surroundOnAnOutputKnownToBeStereoIsSaid() {
+        assertTrue(AudioOutputSupport.stereoOnly(new int[] {2}));
+        assertTrue(AudioOutputSupport.stereoOnly(new int[] {1, 2}));
+        assertFalse("a receiver", AudioOutputSupport.stereoOnly(new int[] {6}));
+        assertFalse("one of them doesn't say", AudioOutputSupport.stereoOnly(new int[] {2, 0}));
+        assertFalse(AudioOutputSupport.stereoOnly(new int[0]));
+        int pcm = AudioPassthrough.CODEC_PCM, ac3 = AudioPassthrough.CODEC_AC3, eac3 = AudioPassthrough.CODEC_EAC3;
+        assertEquals(R.string.audio_output_stereo_only, AndroidAudioRenderer.stereoOnlyMessage(0, ac3 | eac3));
+        assertEquals(R.string.audio_output_dolby_only, AndroidAudioRenderer.stereoOnlyMessage(ac3, ac3 | eac3));
+        assertEquals("the PC can't send Dolby",
+                R.string.audio_output_stereo_only, AndroidAudioRenderer.stereoOnlyMessage(ac3 | eac3, 0));
+        assertEquals("the PC sends only the other one",
+                R.string.audio_output_stereo_only, AndroidAudioRenderer.stereoOnlyMessage(ac3, eac3));
+        assertEquals(R.string.audio_output_stereo_only, AndroidAudioRenderer.stereoOnlyMessage(pcm, ac3));
+        // 5.1 PCM taken directly means surround, but not on a phone's speaker or on headphones.
+        assertTrue(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, false));
+        assertTrue(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, true));
+        assertFalse(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, true));
+        assertFalse(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_HDMI, false));
+        assertFalse(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_HDMI_ARC, true));
+        for (int calls : new int[] {AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_TELEPHONY}) {
+            assertTrue(AudioOutputSupport.isForCalls(calls));
+        }
+        assertFalse(AudioOutputSupport.isForCalls(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER));
     }
 
     @Test public void headsetMixKeepsBothRearChannelsOfAFourChannelStream() {

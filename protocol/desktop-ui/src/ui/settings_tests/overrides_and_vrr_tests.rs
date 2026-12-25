@@ -87,6 +87,7 @@ fn the_section_key_table_is_what_the_page_draws() {
             target_os = "ios",
             target_os = "tvos"
         )),
+        "shift_wheel_vertical" => cfg!(target_os = "macos"),
         "graphics_card" => graphics_card_here(),
         other if crate::ui::settings::ios::is_ios_only(other) => cfg!(target_os = "ios"),
         _ => true,
@@ -382,6 +383,29 @@ fn the_vrr_rows_follow_their_own_gates() {
         "{:?}",
         windowed.drawn
     );
+    // Nothing is held for Ultra low latency there either, and Fractional V-Sync says so.
+    #[cfg(not(target_vendor = "apple"))]
+    for (vrr, window_mode) in [
+        (true, crate::config::WindowMode::Windowed),
+        (false, crate::config::WindowMode::Borderless),
+    ] {
+        let ultra = display(
+            Settings {
+                vrr,
+                window_mode,
+                vsync: true,
+                fps: 60,
+                frame_pacing: crate::config::FramePacing::Ultra,
+                ..Settings::default()
+            },
+            true,
+        );
+        assert!(
+            shows(&ultra, "Not used with Ultra low latency"),
+            "VRR {vrr}: {:?}",
+            ultra.drawn
+        );
+    }
     if crate::ui::settings::vrr_tear_free_applies() {
         let mut f = display(Settings::default(), true);
         assert!(

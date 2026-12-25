@@ -358,6 +358,8 @@ public final class DecoderBenchmark {
             base = base + "|mtk-low-latency-boost";
         } else if (mtkLowLatencyMode == PreferenceConfiguration.MTK_LOW_LATENCY_OFF) {
             base = base + "|mtk-low-latency-off";
+        } else if (mtkLowLatencyMode == PreferenceConfiguration.MTK_LOW_LATENCY_TV_FULL_RATE) {
+            base = base + "|mtk-low-latency-tv-full-rate";
         }
         if (quarantinedDecoders != null && !quarantinedDecoders.isEmpty()) {
             base = base + "|vendor-hangs=" + quarantinedDecoders;
@@ -371,6 +373,7 @@ public final class DecoderBenchmark {
     private static long[] measure(Context context, MediaCodecInfo decoder, String mime, String clip,
                                 int hevcLowLatencyMode, int mtkLowLatencyMode, boolean androidLowLatency,
                                 boolean vendorLowLatency, boolean writtenTimes) {
+        String how = decoder.getName() + (writtenTimes ? " with an image reader" : "");
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec codec = null;
         SurfaceTexture texture = null;
@@ -429,7 +432,7 @@ public final class DecoderBenchmark {
                 for (int i = 0; i < frames.size(); i++) {
                     ByteBuffer frame = frames.get(i);
                     int input = codec.dequeueInputBuffer(TIMEOUT_US);
-                    if (input < 0) return new long[2];
+                    if (input < 0) return gaveUp(how, "no input buffer", round, i);
                     ByteBuffer buffer = codec.getInputBuffer(input);
                     buffer.clear();
                     buffer.put(frame.duplicate());
@@ -440,7 +443,7 @@ public final class DecoderBenchmark {
                     do {
                         output = codec.dequeueOutputBuffer(info, TIMEOUT_US);
                     } while (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || output == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED);
-                    if (output < 0) return new long[2];
+                    if (output < 0) return gaveUp(how, "no picture", round, i);
                     long elapsed = (System.nanoTime() - start) / 1000;
                     codec.releaseOutputBuffer(output, true);
                     // Consume the rendered frame so the queue never backs up and throttles the
@@ -448,7 +451,7 @@ public final class DecoderBenchmark {
                     long writtenNs = 0;
                     if (reader != null) {
                         writtenNs = takeWritten(reader);
-                        if (writtenNs == 0) return new long[2];
+                        if (writtenNs == 0) return gaveUp(how, "picture never written", round, i);
                     } else {
                         try {
                             texture.updateTexImage();
@@ -465,8 +468,7 @@ public final class DecoderBenchmark {
             }
             return new long[] {median(samples), median(written)};
         } catch (Exception e) {
-            LimeLog.warning("Decoder benchmark " + decoder.getName() +
-                    (writtenTimes ? " with an image reader" : "") + " failed: " + e);
+            LimeLog.warning("Decoder benchmark " + how + " failed: " + e);
             return new long[2];
         } finally {
             if (codec != null) {
@@ -481,6 +483,11 @@ public final class DecoderBenchmark {
             if (reader != null) reader.close();
             extractor.release();
         }
+    }
+
+    private static long[] gaveUp(String how, String what, int round, int frame) {
+        LimeLog.warning("Decoder benchmark " + how + ": " + what + " in round " + (round + 1) + ", frame " + (frame + 1));
+        return new long[2];
     }
 
     /** Waits for the next picture and gives it back at once: when it was written, or 0 when none came. */

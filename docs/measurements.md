@@ -6,6 +6,7 @@ The guides say what each feature does and what it costs; this note keeps the mea
 them, with their conditions. Each records the build and the devices it was taken on, so a later
 build can differ. Measurements of the host and of both together are in Rubylight's
 [measurement record](https://github.com/RamazanKara/Rubylight/blob/main/rust/PERFORMANCE.md).
+The frame pacing **Low latency** was called Lowest latency up to 8.1.2; it is the same mode.
 
 ## Real VRR
 
@@ -89,18 +90,53 @@ frames that then waited for a refresh to end were shown 1.1 to 1.5 ms late, so i
 
 ## PyroWave records decoded while they arrive
 
-Measured on a Retroid Pocket 6 (1080p60, 400 Mbps, Lowest latency pacing, 50 s per arm in the order off, on, on, off): the median from the frame's last packet to its completed decode went from 3.5 and 3.8 ms to 3.0 ms (p95 from 6.0 to 3.4 ms), and the native submit per frame from 1.8 to 0.8 ms. The median picture age went from 29.2 and 30.2 ms to 28.2 and 28.8 ms (p95 from 33.6 and 35.8 ms to 33.0 and 33.2 ms). Every frame arrived early, and no frame was pushed whole.
+Measured on a Retroid Pocket 6 (1080p60, 400 Mbps, Low latency pacing, 50 s per arm in the order off, on, on, off): the median from the frame's last packet to its completed decode went from 3.5 and 3.8 ms to 3.0 ms (p95 from 6.0 to 3.4 ms), and the native submit per frame from 1.8 to 0.8 ms. The median picture age went from 29.2 and 30.2 ms to 28.2 and 28.8 ms (p95 from 33.6 and 35.8 ms to 33.0 and 33.2 ms). Every frame arrived early, and no frame was pushed whole.
 
 ## A PyroWave decoder slower than the stream
 
 On a Radeon 780M laptop with a stream its decoder could not keep up with (7168x4032 at 120 fps), the median delay from the PC's frame to the present fell from 88 to 90 ms to 34 ms. Skipped frames count as **Decoder drops**.
+
+## Low latency, Ultra low latency and Balanced
+
+Measured on 2026-12-25 with release builds on a Retroid Pocket 6 (120 Hz screen): HEVC 1080p at 32 Mbps over
+Wi-Fi from a Rubylight 8.1.2 host with a Radeon RX 7900 XT, a test animation at the stream's rate, 60 s a run,
+two runs each. One round a rate, in the order 8.1.2 (at 120 fps only), low, ultra, balanced and back again.
+Shown is when the picture reached the screen (SurfaceFlinger).
+
+| Stream and screen | Frame pacing | Received to shown, median | 95 % | Shown again, a minute | Never seen, a minute |
+|---|---|---|---|---|---|
+| 120 fps, 120 Hz | Low latency, 8.1.2 (then called Lowest latency) | 21.6 ms | 27.2 ms | 351 | 346 |
+| | Low latency | 21.8 ms | 27.5 ms | 358 | 353 |
+| | Ultra low latency | 17.4 ms | 21.9 ms | 750 | 747 |
+| | Balanced | 25.5 ms | 30.7 ms | 94 | 52 |
+| 60 fps, 60 Hz | Low latency | 30.9 ms | 38.7 ms | 184 | 189 |
+| | Ultra low latency | 30.7 ms | 38.0 ms | 206 | 211 |
+| | Balanced | 37.4 ms | 49.9 ms | 48 | 45 |
+
+At 120 fps Ultra low latency saves 4.4 ms for about twice the uneven pictures. On a 60 Hz screen it hardly
+differs from Low latency, which holds a picture there only after repeated conflicts. Balanced has a fifth of
+Low latency's uneven pictures at 120 fps for 3.7 ms more, and a quarter at 60 fps for 6.5 ms more.
+
+Single runs differ a lot: at 120 fps Low latency had 452 and 969 uneven pictures, and 1043 and 351 in 8.1.2.
+That it is the same mode is shown by a replay instead: the arrivals of 13 recorded runs, played through the
+pacing of 8.1.2 and of this version, give the same decision for every picture.
+
+At 60 fps on 120 Hz there are runs with debug builds only, from the day before and with another PC. Low latency
+with Fractional V-Sync took 27.2 ms (95 %: 30.9 ms), with 43 pictures a minute shown again and 5 never seen;
+Ultra low latency 24.8 ms (30.8 ms), with 72 and 22; Balanced 30.6 ms (35.7 ms), with 46 and 23. While single
+packets came 10 to 60 ms late at 120 fps, Balanced was no more even than Low latency there: 567 uneven pictures
+a minute against 532.
+
+On Windows and Linux only a replay of recorded arrivals compares them so far, at the display's own rate. In
+a composed window Ultra low latency took 3.5 ms less on average at 60 Hz and 1.6 ms at 120 Hz, for 2.4 and
+1.6 times the pictures never seen. Shown directly it was 0.2 to 0.3 ms, and under KMS 0.6 to 0.7 ms.
 
 ## Balanced on the next free refresh
 
 In the Android app, from a host that takes phase-lock reports and a stream within 2 % of the
 panel's rate, **Balanced** gives each frame the next free refresh: 0.10 % of display intervals off
 expected at 120 fps on a 120 Hz screen, against 7.73 % without it, for about one refresh more delay
-than **Lowest latency** (25 against 17 ms receive to present, medians).
+than **Low latency** (25 against 17 ms receive to present, medians).
 
 **Frames shown twice at 120 fps on a 120 Hz screen**
 ([#291](https://github.com/RamazanKara/Rubylight/issues/291)). Up to 8.1.0 **Balanced** and **Smoothest
@@ -176,8 +212,8 @@ of these runs at 20 positions in the refresh gives 8.6, 5.8 and 2.5 ms more on a
 rows, and at no position more repeats than before.
 
 The limit for the third row, set before the run, was 2.1 ms more. It measured 4.1 ms: the limit was missed.
-The change was accepted all the same, because this mode is one the user chooses for even motion (the
-default is **Lowest latency**), a connection without late frames pays almost nothing (0.2 ms in the last
+The change was accepted all the same, because this mode is one the user chose for even motion (the
+default was **Low latency** then), a connection without late frames pays almost nothing (0.2 ms in the last
 row), and on the busy Wi-Fi 55 % fewer frames were shown twice at 60 Hz and 39 % fewer at 120 Hz. With the
 TV stick's arrival times it was 18 % on this handheld; the TV stick itself wasn't measured.
 
@@ -234,7 +270,7 @@ With 8 loops, Decoder priority for receiving had a p95 receive-to-release of 3.2
 
 ## Speed up frame hand-off at the app's defaults
 
-Measured on 2026-11-26 with a debug build of main (`88fe00458e`): HEVC 1080p60 at 20 Mbps from an isolated test host on this PC over Wi-Fi, Lowest latency pacing, Decoder priority for receiving, Direct submit and Prioritize stream traffic on (the defaults), 90 s per leg in the order off, on, on, off (`tools/hw/settings_ab.py run --setting submit --defaults`). Receive to release from Nightjar's latency CSV after the first 5 s.
+Measured on 2026-11-26 with a debug build of main (`88fe00458e`): HEVC 1080p60 at 20 Mbps from an isolated test host on this PC over Wi-Fi, Low latency pacing, Decoder priority for receiving, Direct submit and Prioritize stream traffic on (the defaults), 90 s per leg in the order off, on, on, off (`tools/hw/settings_ab.py run --setting submit --defaults`). Receive to release from Nightjar's latency CSV after the first 5 s.
 
 | Device | Load | Off p50 / p95 ms (each leg) | On p50 / p95 ms (each leg) |
 | --- | --- | --- | --- |
@@ -257,7 +293,7 @@ On the TCL both legs with the dot beat both legs without it: 1.0 to 1.4 ms off t
 
 ## Zero-dot `SurfaceControl` keepalive at 1 Hz
 
-Measured on 2026-11-26 on the same two devices (`checkbox_submit_hint` on, Lowest latency pacing, HEVC 20 Mbps over Wi-Fi, 60 s per leg, metrics after 10 s warmup) comparing off against a `1×1` transparent child `SurfaceControl` (`PixelFormat.RGBA_8888`, `PorterDuff.Mode.CLEAR`, `NightjarCompositorKeepalive`) ticked off the UI thread at `1000 ms` (1 Hz) or `100 ms` (10 Hz).
+Measured on 2026-11-26 on the same two devices (`checkbox_submit_hint` on, Low latency pacing, HEVC 20 Mbps over Wi-Fi, 60 s per leg, metrics after 10 s warmup) comparing off against a `1×1` transparent child `SurfaceControl` (`PixelFormat.RGBA_8888`, `PorterDuff.Mode.CLEAR`, `NightjarCompositorKeepalive`) ticked off the UI thread at `1000 ms` (1 Hz) or `100 ms` (10 Hz).
 
 - **TCL Smart TV Pro (MediaTek MT9689, Android 14, 60 Hz panel, `resolution_follows_screen` negotiated `3840x2160` 60 fps)**:
   - Off (`tv=false`, `baseline-off-r1`): `0.0%` `rendered` callbacks (`1077` `render_unobserved`, `0` `rendered`), `r2r p50 / p95 = 13.96 / 18.39 ms`, `669` release gaps `> 25 ms`. (A second baseline leg and `view_black` control leg were interrupted when remote Back input stopped launch before RTSP.)
@@ -270,7 +306,7 @@ Measured on 2026-11-26 on the same two devices (`checkbox_submit_hint` on, Lowes
 
 ## MediaTek Android TV decoder, pacing and full-range sweep (exploratory debug builds)
 
-Measured on 2026-12-21 with debug APKs (exploratory A/B comparisons within one session, not release-build performance benchmarks) on a TCL Smart TV Pro (MediaTek MT9689 / `mt5896`, Android 14, `armeabi-v7a`, `3840x2160@60 Hz`, Mali-G52) against an isolated Windows Rubylight host running a 60 fps motion probe over Wi-Fi (45 s per leg, first 10 s warmup excluded; Lowest latency pacing, `checkbox_submit_hint` on, direct `SurfaceView` unless noted).
+Measured on 2026-12-21 with debug APKs (exploratory A/B comparisons within one session, not release-build performance benchmarks) on a TCL Smart TV Pro (MediaTek MT9689 / `mt5896`, Android 14, `armeabi-v7a`, `3840x2160@60 Hz`, Mali-G52) against an isolated Windows Rubylight host running a 60 fps motion probe over Wi-Fi (45 s per leg, first 10 s warmup excluded; Low latency pacing, `checkbox_submit_hint` on, direct `SurfaceView` unless noted).
 
 | Leg | Stream / mode | Decode (`input_to_output`) p50 / p95 ms | `output_to_render` p50 / p95 ms | Render gaps > 33.3 ms | `rendered` CB % | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -294,3 +330,28 @@ Key takeaways applied to defaults (exploratory debug-APK evidence; release-build
 - **Boost configure fallback ladder**: `c2.mtk.hevc.decoder` rejects `operating-rate=32767` combined with `priority=0` in `configure()`. Boost try 1 now drops `operating-rate=32767` while keeping `KEY_LOW_LATENCY=1` and `KEY_PRIORITY=0` instead of falling through to try 3 without either flag.
 - **Never set `vendor.mtk-codec2.game-mode=1` on MediaTek TVs**: the driver drops `vendor.mtk-codec2.low-latency-mode` back to `0` ~1 s into playback.
 
+## Picture stall when the keepalive starts late on a MediaTek TV
+
+Read on 2026-12-24 from the logs of 14 streams (HEVC and Dolby Vision, 1080p60 and 4K, one at 30 fps) on a TCL Smart TV Pro (`merak`, Android 14, debug builds, isolated host). Once the connecting screen is gone the video is the only layer, `OnFrameRendered` stops, and in some streams the display driver's own queue (`HWComposerDisplayHalMiRender::osdDisplayWorkThread: OSD display queue size is N`) grows by about 30 entries a second. The first new layer waits until that queue is worked off, one entry per refresh, and the video with it.
+
+| Queue when the keepalive started | Until the driver showed the layer | Gap on screen at that moment |
+| ---: | ---: | ---: |
+| 96 | 1.63 s | 1665 ms |
+| 60 | 1.04 s | 1060 ms |
+| 31 | 0.56 s | 576 ms |
+| 0 to 2 (the other 11) | 0.01 to 0.05 s | below 100 ms |
+
+The callbacks stopped 0.6 to 0.8 s into the SDR streams (about 6 s in Dolby Vision), the keepalive came at 6.6 to 6.9 s (9.7 s). In all 14 the queue was still empty half a second after the last frame that got a callback; working callbacks paused for at most 0.21 s apart from one 0.67 s pause at a stream start. TCL TVs with this chip (`mt5896`) therefore keep the layer from the stream's start to its end, so the video is never their only layer.
+
+Run on the same TV on 2026-12-25 (3840x2160 at 60 fps, HEVC SDR, 80 Mbit/s, the app's data cleared before every stream, 11 streams of each kind in mixed order, the first 9 s of each):
+
+| | Layer after 6.6 s, as in 8.1.2 | Without a layer | Layer from the start |
+| --- | ---: | ---: | ---: |
+| Largest queue in a stream, median (highest) | 7 (60) | 7 (94) | 0 (2) |
+| Longest gap in a stream, median (highest) | 117 ms (1033 ms) | 117 ms (167 ms) | 100 ms (183 ms) |
+| Streams with a gap above 0.5 s | 3 | 0 | 0 |
+| Pictures with a callback, median | 25 % | 0 % | 90 % |
+
+The three long gaps (527, 881 and 1033 ms) came with the late layer, at queues of 29, 52 and 60. The hardware composer took the video itself (`DEVICE`) in every stream, in Dolby Vision too; only the 2x2 pixel layer is drawn by the GPU. From the release of a picture to SurfaceFlinger's latch the layer changed 0.2 ms within the same stream (95 % interval -1.8 to 2.4 ms) and -0.2 ms between streams (-2.6 to 2.1 ms); from there to the display driver it took 2.9 instead of 2.0 ms in two traces each. Without a layer this driver does not report when the video is on the panel, so that time cannot be compared.
+
+The TV's own volume bar one minute into a stream, one run each: without a layer the picture stood still for 3.98 s (queue 263), with the layer from the start the longest gap was 33 ms (queue 0). In the stream with the layer, the stream menu then opened after three minutes with a longest gap of 50 ms. In two further streams the layer came back with the picture after a trip to the home screen, and it stayed on screen over a 2560x1080 picture cropped to fill (queue 0 in both).

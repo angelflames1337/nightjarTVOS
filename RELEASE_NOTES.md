@@ -8,6 +8,49 @@ When `release.yml` publishes a tag `vX.Y.Z`, `scripts/extract_release_notes.py` 
 - Structure each `## New in X.Y.Z` section into three tiers: a 1–2 sentence upgrade summary, `## What's new` / `## Fixes` (with contributor credits `Thanks to **Name** (@login, #N).` above the fold), and `<details><summary>Under the hood</summary>`.
 - Use full GitHub URLs (`https://github.com/RamazanKara/Rubylight/issues/N`) whenever referencing an issue or PR in the Rubylight host repository.
 
+## New in 8.1.3
+
+**The smoothest Nightjar yet on Android: Balanced gives you wonderfully even motion from the first start, and the new Ultra low latency is there when every millisecond counts.** And your next streaming PC can run Linux: [Rubylight 8.1.3](https://github.com/RamazanKara/Rubylight/releases/tag/v8.1.3) makes it happen.
+
+### Thank you!
+
+- **Lenny** (@lennybakkalian) wrote the setting that keeps the mouse wheel vertical on a Mac while Shift is held ([Rubylight #368](https://github.com/RamazanKara/Rubylight/pull/368)). A first contribution. Welcome!
+- **Karan Misra** (@kidoman) brought PyroWave's Metal decoder to Nightjar for Mac ([Rubylight #301](https://github.com/RamazanKara/Rubylight/pull/301), [#314](https://github.com/RamazanKara/Rubylight/pull/314)). Now it is the default on Apple silicon.
+- **harleybong** (@harleybong) measured Nightjar's decoder switches on the Exynos 1380 and found the one that helps ([#455](https://github.com/RamazanKara/nightjar/pull/455)).
+- **@VirtualGIT20** looked closely at the TV app and sent the photos that made the focus frame easy to fix ([#445](https://github.com/RamazanKara/nightjar/issues/445)).
+- **@what9000**, **@Dur-K** ([Rubylight #291](https://github.com/RamazanKara/Rubylight/issues/291)) and **@malcommoniz** ([#456](https://github.com/RamazanKara/nightjar/issues/456)) compared frame pacing on their own devices, over and over, and helped Balanced become as good as it is.
+- And one player had just switched from Moonlight and asked about a weak subwoofer. That question led us to the missing bass.
+
+Joar Fogler and ouryuk brought Rubylight to Linux, and [its notes](https://github.com/RamazanKara/Rubylight/releases/tag/v8.1.3) thank them. Found something yourself? [Tell us](https://github.com/RamazanKara/nightjar/issues/new/choose), the next version may well have your name in it.
+
+### What's new
+
+- **Smooth from the first start.** Balanced is the new default frame pacing on Android and Android TV. In our measurements it cut uneven pictures to a fifth at 120 fps and to a quarter at 60 fps, for about 4 and 6.5 ms more delay. Already using Nightjar? Your setting stays, and Nightjar asks you once if you want to switch.
+- **Ultra low latency, for those who feel every millisecond.** Nothing is held back: each picture goes off to the screen the moment it is ready, in our measurements on Android about 4 ms sooner than with Low latency at 120 fps, with motion that is less even. On Android, Android TV, Windows and Linux. What was called Lowest latency is now **Low latency** and works as before, and Lowest delay under **Stream smoothness** is now **Low delay**.
+- **PyroWave takes off on the Mac.** It now decodes on the graphics chip of every Apple silicon Mac: in our measurements at 4K and 120 fps, a picture was on its way to the screen after 8 ms instead of 29. Macs that already use Nightjar switch once, and **PyroWave decoder** takes you back to the CPU.
+- **No more guessing about surround.** Turn **Hide connection warnings** off, and Nightjar tells you when 5.1 or 7.1 ends up on an output that can only do stereo, and on Android also when **Audio passthrough** would bring it back.
+- **MediaTek TV showing only half the pictures?** Try **Full frame rate (TV)** under **MediaTek decoder tuning**, made for exactly that. It can add delay, so return to **Auto** if a game feels slower.
+- **Shift and scroll on a Mac.** Switch on **Keep the mouse wheel vertical with Shift**, made for games where you sprint or sneak while you scroll, for all of them or just one. Thanks to **Lenny** (@lennybakkalian, [Rubylight #368](https://github.com/RamazanKara/Rubylight/pull/368)).
+- **Update your Linux PC from the sofa.** Nightjar installs new versions of Rubylight there, just as it does on Windows.
+
+### Fixes
+
+- **No more standstill on TCL Google TVs.** On some of them the picture stopped for up to a second shortly after the start. Now it keeps running.
+- **Faster on the Exynos 1380.** Samsung devices such as the Galaxy Tab S9 FE decode H.264 and HEVC sooner. Thanks to **harleybong** (@harleybong, #455).
+- **A focus frame you can't miss.** On TVs and with a controller it is whole and equally thick in menus, dialogs, lists and Home, and every PC that is online has its red button ([#445](https://github.com/RamazanKara/nightjar/issues/445)).
+- **The bass is back.** The subwoofer's channel no longer goes missing when surround plays on a controller's headset or an LG TV's stereo output.
+- **Dolby Vision on MediaTek TVs.** Nightjar leaves out the HDR10+ data that can keep the picture black when a stream uses HEVC.
+- **MediaTek TVs on Auto** no longer push the video decoder to its highest speed, which not every one of these TVs keeps up with.
+- **Sound from the first moment.** Nightjar no longer throws away half a second of sound at the start when it has already caught up with the PC.
+- **Playback on computers** has less to wait for when several pictures arrive at once.
+
+<details><summary>Under the hood</summary>
+
+- PyroWave early decoding now uses the parser's record count to avoid looking up every block a second time. Missing blocks can still be recovered from the previous picture.
+- Nightjar updates the packet count separately when the other video statistics stay the same. The performance overlay still receives the full set of counters.
+
+</details>
+
 ## New in 8.1.2
 
 **The performance overlay is much smaller, and you choose its size. On Android, Smoothest video repeats fewer pictures on a busy Wi-Fi, and split screen keeps every controller, bitrate and place.** For games in the background, update your PC to [Rubylight 8.1.2](https://github.com/RamazanKara/Rubylight/releases/tag/v8.1.2) too.
@@ -154,8 +197,8 @@ Update your PC too: what is marked with **PC** needs [Rubylight 8.1](https://git
 - **A new look:** Home opens with the game you played last, its art fills the screen, and one button resumes or starts it. Every game has its own page. While a stream starts, you see how far it is, and if it can't start, why and what helps. It works the same with touch, a controller and a remote, in dark, light, OLED black and high contrast.
 - **A clearer Control Center:** Eight sections, Quick, Picture, Audio, Clips, PC, Controller, Guests and Power, with large tiles for what one press does. It also says what is wrong with a stream and what you can do.
 - **Steadier controls on a poor connection (PC):** A lost packet no longer holds up a button press or freezes the sticks until it was sent again. The next one, a few milliseconds later, brings what is missing, for mouse and keyboard too. After a short network dropout, presses also reach the game sooner.
-- **Keep pressing, it still reconnects:** Buttons you press as the connection drops no longer cancel reconnecting. On our Retroid handheld, after 10 and after 30 seconds without Wi-Fi, the stream came back by itself 6 to 10 seconds after the Wi-Fi did, and the buttons worked from the first picture. To stop reconnecting, let go for a second, then press Back.
-- **Streams start sooner (PC):** Nightjar and the PC now prepare more at the same time. On our Retroid handheld over Wi-Fi, with a PC with AMD graphics and everything already running, the first picture came 0.53 seconds after **Play**, instead of 0.72 with 8.0.2. The sound starts sooner by as much.
+- **Keep pressing, it still reconnects:** Buttons you press as the connection drops no longer cancel reconnecting. In our tests, after 10 and after 30 seconds without Wi-Fi, the stream came back by itself 6 to 10 seconds after the Wi-Fi did, and the buttons worked from the first picture. To stop reconnecting, let go for a second, then press Back.
+- **Streams start sooner (PC):** Nightjar and the PC now prepare more at the same time. In our tests over Wi-Fi, with everything already running, the first picture came 0.53 seconds after **Play**, instead of 0.72 with 8.0.2. The sound starts sooner by as much.
 - **Back at your PC sooner away from home ([#440](https://github.com/RamazanKara/nightjar/issues/440)):** With **Play over the internet** on, on the PC and in Nightjar, it looks for the PC over the internet from the first second, no longer only after several failed tries, and the PC's row says so. Phones, tablets and TVs that only ever connect through a VPN such as Tailscale are now set up for it too ([Rubylight #336](https://github.com/RamazanKara/Rubylight/issues/336)).
 - **Shortcuts from your controller ([#381](https://github.com/RamazanKara/nightjar/issues/381)):** Give a saved keyboard shortcut a combo such as Select + X. You can also choose what sits in each of the eight places of the Hold Start wheel.
 - **Magnifier ([#309](https://github.com/RamazanKara/nightjar/issues/309)):** A small window over the stream shows one part of the picture larger, such as a minimap. Drag it, zoom it and resize it. On Android it works when Nightjar draws the stream on the GPU, for example with **Render through Vulkan**. LG TVs and Apple TV don't have it.
@@ -165,8 +208,8 @@ Update your PC too: what is marked with **PC** needs [Rubylight 8.1](https://git
 
 ### 30 fps games on Android
 
-- **Games that hold 30 fps move more evenly on Android:** With 8.0.2, they were less even than with 7.9.7. With **Balanced** and **Smoothest**, on screens of up to about 60 Hz, Nightjar now keeps their rhythm itself. On our Retroid handheld at 60 Hz with **Balanced**, 106 pictures a minute were uneven with it and 169 without, in two streams one right after the other. The Wi-Fi in this test has short stalls of its own, and they are included in both numbers. With it, the pictures showed about 3 ms later on average, about as late as with 7.9.7 and 8.0.1. **Lowest latency**, the default on Android, stays as it is, so choose **Balanced** under **Settings → Display & image → Frame pacing** if you play games at 30 fps. [How it works](https://github.com/RamazanKara/nightjar/blob/main/docs/video-and-latency.md#games-at-30-fps-in-a-60-fps-stream).
-- **If Nightjar can't find a game's rhythm, the PC helps (PC):** It then sends the game's latest picture again in between. A test source with an emulator's rhythm, 30 fps in uneven steps, moved more evenly with it on the Retroid with **Balanced**, and showed about 4 ms later.
+- **Games that hold 30 fps move more evenly on Android:** With 8.0.2, they were less even than with 7.9.7. With **Balanced** and **Smoothest**, on screens of up to about 60 Hz, Nightjar now keeps their rhythm itself. In our measurements at 60 Hz with **Balanced**, 106 pictures a minute were uneven with it and 169 without, in two streams one right after the other. The Wi-Fi in this test has short stalls of its own, and they are included in both numbers. With it, the pictures showed about 3 ms later on average, about as late as with 7.9.7 and 8.0.1. **Lowest latency**, the default on Android, stays as it is, so choose **Balanced** under **Settings → Display & image → Frame pacing** if you play games at 30 fps. [How it works](https://github.com/RamazanKara/nightjar/blob/main/docs/video-and-latency.md#games-at-30-fps-in-a-60-fps-stream).
+- **If Nightjar can't find a game's rhythm, the PC helps (PC):** It then sends the game's latest picture again in between. In our tests, a test source with an emulator's rhythm, 30 fps in uneven steps, moved more evenly with it on Android with **Balanced**, and showed about 4 ms later.
 
 ### Also new
 
@@ -181,7 +224,7 @@ Update your PC too: what is marked with **PC** needs [Rubylight 8.1](https://git
 - **A link to a game:** **Copy link** on a game's page makes a link for a note, an NFC tag or another app. It opens the page and never starts a game by itself.
 - **HDR10+ together with 4:4:4 full color (PC, [#315](https://github.com/RamazanKara/nightjar/issues/315)):** Linux and macOS now also follow the brightness of each scene in HDR10+ streams.
 - **Router trouble has a name:** The Stream Doctor recognises a Wi-Fi router that keeps leaving its channel, says how long the Wi-Fi pauses, and what stops it.
-- **Smoother streams on TVs that interrupt their own Wi-Fi (Android TV):** Some TVs keep listening for screen sharing and wireless speakers, and each time their Wi-Fi leaves the stream for a moment, about once a second. Nightjar notices it, stops the listening and tells you once. On a TCL TV, the pauses fell from 54 to 3 a minute, and the breaks in the sound from 54 to 2. It needs Android 13 or newer. [What it means for your TV](https://github.com/RamazanKara/nightjar/blob/main/docs/stream-health.md#a-tv-that-listens-for-other-devices).
+- **Smoother streams on TVs that interrupt their own Wi-Fi (Android TV):** Some TVs keep listening for screen sharing and wireless speakers, and each time their Wi-Fi leaves the stream for a moment, about once a second. Nightjar notices it, stops the listening and tells you once. On one TV, the pauses fell from 54 to 3 a minute, and the breaks in the sound from 54 to 2. It needs Android 13 or newer. [What it means for your TV](https://github.com/RamazanKara/nightjar/blob/main/docs/stream-health.md#a-tv-that-listens-for-other-devices).
 - **Rumble for more GameSir controllers (Android, [#320](https://github.com/RamazanKara/nightjar/issues/320)):** For models Nightjar doesn't know yet, such as the Lenovo Legion G9, **Controller test** has **Try rumble**. If you felt it, the controller rumbles in streams too.
 
 #### Windows, Linux, Mac and Steam Deck

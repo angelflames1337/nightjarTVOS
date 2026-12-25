@@ -61,6 +61,7 @@ pub const DESKTOP_SETTING_KEYS: &[&str] = &[
     "native_touchpad",
     "right_alt_as_meta",
     "swap_macos_modifiers",
+    "shift_wheel_vertical",
     "capture_system_keys",
     "system_keys_fullscreen_only",
     "controllers",
@@ -253,6 +254,7 @@ pub const DESKTOP_OVERRIDE_KEYS: &[&str] = &[
     "native_touchpad",
     "right_alt_as_meta",
     "swap_macos_modifiers",
+    "shift_wheel_vertical",
     "capture_system_keys",
     "system_keys_fullscreen_only",
     "controllers",
@@ -350,7 +352,7 @@ pub const DESKTOP_OVERRIDE_KEYS: &[&str] = &[
 /// Generated default values for [`Settings`].
 pub(super) fn default_settings() -> Settings {
     Settings {
-        settings_version: 5,
+        settings_version: 6,
         width: 0,
         height: 0,
         native_scale: 100,
@@ -395,6 +397,7 @@ pub(super) fn default_settings() -> Settings {
         native_touchpad: false,
         right_alt_as_meta: false,
         swap_macos_modifiers: false,
+        shift_wheel_vertical: false,
         capture_system_keys: true,
         system_keys_fullscreen_only: false,
         controllers: true,
