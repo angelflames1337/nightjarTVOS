@@ -78,13 +78,3 @@ jobs:
             curl -fsS "${AUTH[@]}" -d "tvOS $TAG is ready: https://github.com/$GH_REPO/releases/tag/$TAG" \
               "$URL" || echo "::warning::ntfy alert failed"
           fi
-
-      - name: Alert on failure
-        if: failure()
-        run: |
-          URL=$NTFY_TOPIC
-          [ -n "$URL" ] || exit 0
-          [[ $URL == http* ]] || URL="https://ntfy.sh/$URL"
-          AUTH=()
-          if [ -n "$NTFY_TOKEN" ]; then AUTH=(-H "Authorization: Bearer $NTFY_TOKEN"); fi
-          curl -fsS "${AUTH[@]}" -d "Nightjar-tvOS auto release FAILED: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$URL"
